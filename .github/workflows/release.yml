@@ -75,10 +75,13 @@ jobs:
             runuser -u builder -- ./scripts/aur-sync.sh
             cd packaging/aur
             runuser -u builder -- env SRCDEST=/home/builder/dist PKGDEST=/home/builder/dist makepkg -d --noconfirm
-            cp /home/builder/dist/*.pkg.tar.zst /out/
+            cp /home/builder/dist/ytm-tui-bin-[0-9]*.pkg.tar.zst /out/
             cp PKGBUILD .SRCINFO /out/
           '
-          (cd dist && sha256sum *.pkg.tar.zst > "$(basename *.pkg.tar.zst).sha256")
+          cd dist
+          packages=(*.pkg.tar.zst)
+          test "${#packages[@]}" -eq 1
+          sha256sum "${packages[0]}" > "${packages[0]}.sha256"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -140,6 +143,7 @@ jobs:
         run: |
           cd artifacts
           cat *.sha256 | tr -d '\r' > SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 4
           sha256sum -c SHA256SUMS.txt
 
       - name: Create GitHub Release

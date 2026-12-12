@@ -15,6 +15,9 @@ license=('MIT')
 depends=('alsa-lib' 'yt-dlp')
 provides=('ytm-tui')
 conflicts=('ytm-tui')
+# The release executable is already stripped. Keep it byte-for-byte intact
+# and avoid generating an empty split debug package.
+options=('!strip' '!debug')
 source=("${url}/releases/download/v${pkgver}/ytm-tui-v${pkgver}-${CARCH}-linux.tar.gz"
         'LICENSE')
 sha256sums=('7bd8ba3b6965135dca81078d082787efe2794fe5842483ea33bf54992b7665ac'
