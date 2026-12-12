@@ -485,6 +485,10 @@ impl ArtCache {
         self.palettes.get(url).copied()
     }
 
+    pub fn is_failed(&self, url: &str) -> bool {
+        self.failed.contains(url)
+    }
+
     pub fn get_row(&self, url: &str) -> Option<&StatefulProtocol> {
         self.rows.get(url)
     }
@@ -555,6 +559,7 @@ impl ArtCache {
     /// Sample each cover once. Without a picker only its colors are kept.
     pub fn insert(&mut self, url: &str, image: image::DynamicImage, light: bool) {
         self.in_flight.remove(url);
+        self.failed.remove(url);
         let palette = Theme::adaptive_from_image(&image, light);
         if let Some(picker) = self.picker.as_ref() {
             self.images
@@ -794,6 +799,20 @@ mod tests {
         }
         assert!(c.palette("u1").is_none());
         assert!(c.should_fetch("u1"));
+    }
+
+    #[test]
+    fn failed_art_state_is_tracked_and_cleared_on_recovery() {
+        let mut c = ArtCache::disabled();
+        assert!(!c.is_failed("u1"));
+        c.mark_failed("u1");
+        assert!(c.is_failed("u1"));
+        c.insert("u1", tiny(1), false);
+        assert!(!c.is_failed("u1"));
+        c.mark_failed("u2");
+        assert!(c.is_failed("u2"));
+        c.clear_failed();
+        assert!(!c.is_failed("u2"));
     }
 
     #[test]

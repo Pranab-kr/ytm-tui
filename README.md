@@ -8,7 +8,7 @@ A keyboard-first YouTube Music player for **Windows and Linux**. Search for a so
 
 - **Listen as a guest** or sign in to browse Home, playlists, liked songs, albums and followed artists. Search by title, artist or lyric.
 - **Follow the lyrics** in the side panel or a compact overlay. Press `y` to show or hide lyrics and `Y` to switch between the original script and an approximate pronunciation in Latin letters. Romanization runs locally and preserves timing.
-- **Choose your colors.** Neutral keeps a charcoal background and soft white highlights. Press `T` for colors drawn from the current cover or `t` to cycle presets.
+- **Match the cover** with the default Adaptive theme. Without artwork it falls back to Neutral on dark terminals or Dawn on light ones. Press `T` for cover colors or `t` to cycle presets.
 - **Control playback** with Vim keys, arrow keys, the mouse or system media controls through MPRIS on Linux and SMTC on Windows.
 - **Keep the music going** with a built-in Rust audio engine, gapless preloading, volume normalization toward −14 LUFS and optional radio autoplay. Streams fill a bounded cache as you listen. Press `d` to keep a permanent download.
 - **See album art** in Kitty, iTerm2 and Sixel-capable terminals, including supported versions of Windows Terminal. Other terminals use text blocks.
@@ -175,16 +175,16 @@ Run `ytm-tui config` or press `,` in the player to open the [documented configur
 - Linux uses `~/.config/ytm-tui/config.toml` by default.
 - Windows uses `%APPDATA%\ytm-tui\config\config.toml`.
 
-Builds from the current source start in Neutral. The v0.4.0 downloads start in Adaptive. If you already have a theme set, the app keeps it. To use Neutral after upgrading, edit the existing `[ui]` section.
+To enable the new defaults in an older config, edit the existing `[ui]` section.
 
 ```toml
 [ui]
-theme = "neutral"
+theme = "adaptive"
 lyrics = true
 romanize_lyrics = true
 ```
 
-Set `theme = "adaptive"` to follow the playing track’s cover even when `album_art = false`. Without artwork it falls back to Tokyo Night on dark terminals or Dawn on light ones. Use `theme = "auto"` for that light/dark choice on every track, or choose a preset such as `tokyonight`, `nord`, `gruvbox`, `dracula` or `paper`. A custom `theme_file` takes priority. Set `romanize_lyrics = false` to start with the original script.
+Adaptive follows the playing track’s cover even when `album_art = false`, keeping the previous song’s colors until the next cover loads. Without artwork it falls back to Neutral on dark terminals or Dawn on light ones. Use `theme = "auto"` for that light/dark choice on every track, or choose a preset such as `neutral`, `tokyonight`, `nord`, `gruvbox`, `dracula` or `paper`. A custom `theme_file` takes priority. Set `romanize_lyrics = false` to start with the original script.
 
 Coming from `v0.1.x`? That release read `~/.config/ytm-cli`. Move it once with `mv ~/.config/ytm-cli ~/.config/ytm-tui`, otherwise the app starts signed out.
 

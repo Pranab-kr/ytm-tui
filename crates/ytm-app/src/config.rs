@@ -95,7 +95,7 @@ pub enum ThemeChoice {
 
 impl Default for ThemeChoice {
     fn default() -> Self {
-        Self::Named(ytm_tui::theme::DEFAULT_PRESET.into())
+        Self::Named("adaptive".into())
     }
 }
 
@@ -362,7 +362,11 @@ pub fn resolve_theme(cfg: &Config) -> Result<(ytm_tui::theme::Theme, String), Co
         ThemeChoice::Auto => auto_theme_name(),
         ThemeChoice::Named(n) => ytm_tui::theme::configured_preset_name(n).to_owned(),
     };
-    let mut theme = Theme::preset(&name).ok_or_else(|| ConfigError::UnknownTheme(name.clone()))?;
+    let mut theme = if name == "adaptive" {
+        Theme::adaptive_base(auto_theme_name() == "dawn")
+    } else {
+        Theme::preset(&name).ok_or_else(|| ConfigError::UnknownTheme(name.clone()))?
+    };
     // An explicit accent still overrides whichever theme was chosen.
     if let Some(hex) = &cfg.ui.accent {
         theme.accent =
@@ -371,19 +375,21 @@ pub fn resolve_theme(cfg: &Config) -> Result<(ytm_tui::theme::Theme, String), Co
     Ok((theme, name))
 }
 
+fn auto_theme_name_from_colorfgbg(colorfgbg: Option<&str>) -> &'static str {
+    const DARK: &str = ytm_tui::theme::DEFAULT_PRESET;
+    const LIGHT: &str = "dawn";
+    match colorfgbg.and_then(|v| v.rsplit(';').next()).map(str::trim) {
+        Some("7") | Some("15") => LIGHT,
+        _ => DARK,
+    }
+}
+
 /// Guess light or dark from the terminal itself. `COLORFGBG` is the only widely
 /// supported hint needing no query round trip; its last field is the background
 /// index, 7 and 15 being light. Everything else falls back to dark, the safer guess.
 pub fn auto_theme_name() -> String {
-    const DARK: &str = "tokyonight";
-    const LIGHT: &str = "dawn";
-    match std::env::var("COLORFGBG") {
-        Ok(v) => match v.rsplit(';').next().map(str::trim) {
-            Some("7") | Some("15") => LIGHT.to_owned(),
-            _ => DARK.to_owned(),
-        },
-        Err(_) => DARK.to_owned(),
-    }
+    let env = std::env::var("COLORFGBG").ok();
+    auto_theme_name_from_colorfgbg(env.as_deref()).to_owned()
 }
 
 pub mod paths {
@@ -608,12 +614,14 @@ mod tests {
     }
 
     #[test]
-    fn theme_defaults_to_neutral_and_respects_explicit_choices() {
+    fn theme_defaults_to_adaptive_and_respects_explicit_choices() {
         let (theme, name) = resolve_theme(&Config::default()).unwrap();
-        assert_eq!(name, "neutral");
-        assert_eq!(theme.bg, ytm_tui::theme::Theme::default().bg);
-        let adaptive = Config::from_toml_str("[ui]\ntheme = \"adaptive\"").unwrap();
-        assert_eq!(resolve_theme(&adaptive).unwrap().1, "adaptive");
+        assert_eq!(name, "adaptive");
+        let expected_base = ytm_tui::theme::Theme::adaptive_base(auto_theme_name() == "dawn");
+        assert_eq!(theme.bg, expected_base.bg);
+        assert_eq!(theme.roles(), expected_base.roles());
+        let neutral = Config::from_toml_str("[ui]\ntheme = \"neutral\"").unwrap();
+        assert_eq!(resolve_theme(&neutral).unwrap().1, "neutral");
         let auto = Config::from_toml_str("[ui]\ntheme = \"auto\"").unwrap();
         assert_eq!(resolve_theme(&auto).unwrap().1, auto_theme_name());
         let c = Config::from_toml_str(
@@ -636,24 +644,22 @@ theme = "gruvbox""#,
         let c = Config::from_toml_str("[playback]\nvolume = 40").unwrap();
         assert_eq!(c.playback.volume, 40);
         assert_eq!(c.behaviour.seek_step_secs, 5);
-        assert_eq!(c.ui.theme, ThemeChoice::Named("neutral".into()));
+        assert_eq!(c.ui.theme, ThemeChoice::Named("adaptive".into()));
         assert!(c.keys.is_empty());
     }
 
     #[test]
     fn auto_theme_reads_a_light_terminal_background_from_colorfgbg() {
-        // COLORFGBG's last field is the background index; 7 and 15 are light.
-        // Not a #[test] on the env var itself — tests share a process, so this
-        // checks the parse the way the function does.
-        for (v, want_light) in [
-            ("15;7", true),
-            ("0;15", true),
-            ("15;0", false),
-            ("default;default", false),
+        // COLORFGBG's last field is the background index; 7 and 15 are light,
+        // everything else falls back to neutral.
+        for (v, want) in [
+            (Some("15;7"), "dawn"),
+            (Some("0;15"), "dawn"),
+            (Some("15;0"), "neutral"),
+            (Some("default;default"), "neutral"),
+            (None, "neutral"),
         ] {
-            let last = v.rsplit(';').next().map(str::trim);
-            let is_light = matches!(last, Some("7") | Some("15"));
-            assert_eq!(is_light, want_light, "COLORFGBG={v}");
+            assert_eq!(auto_theme_name_from_colorfgbg(v), want, "COLORFGBG={v:?}");
         }
     }
 

@@ -66,20 +66,19 @@ pub fn configured_preset_name(name: &str) -> &str {
     }
 }
 
+const NEUTRAL_SPEC: ThemeSpec = ThemeSpec {
+    accent: 0xe1dfe2,
+    fg: 0xdedce0,
+    fg_dim: 0xaca6b0,
+    fg_bright: 0xfafafa,
+    bg: Some(0x1a181b),
+    bg_sel: 0x3d383f,
+    error: 0xff9a9e,
+    success: 0xf2f1f2,
+};
+
 const PRESETS: [(&str, ThemeSpec); 8] = [
-    (
-        DEFAULT_PRESET,
-        ThemeSpec {
-            accent: 0xe1dfe2,
-            fg: 0xdedce0,
-            fg_dim: 0xaca6b0,
-            fg_bright: 0xfafafa,
-            bg: Some(0x1a181b),
-            bg_sel: 0x3d383f,
-            error: 0xff9a9e,
-            success: 0xf2f1f2,
-        },
-    ),
+    (DEFAULT_PRESET, NEUTRAL_SPEC),
     (
         "tokyonight",
         ThemeSpec {
@@ -132,19 +131,7 @@ const PRESETS: [(&str, ThemeSpec); 8] = [
             success: 0x50fa7b,
         },
     ),
-    (
-        "adaptive",
-        ThemeSpec {
-            accent: 0x7aa2f7,
-            fg: 0xc0caf5,
-            fg_dim: 0x565f89,
-            fg_bright: 0xffffff,
-            bg: None,
-            bg_sel: 0x2a2f41,
-            error: 0xf7768e,
-            success: 0x9ece6a,
-        },
-    ),
+    ("adaptive", NEUTRAL_SPEC),
     (
         "dawn",
         ThemeSpec {
@@ -322,7 +309,11 @@ impl Theme {
     }
 
     pub fn adaptive_base(light: bool) -> Self {
-        Self::preset(if light { "dawn" } else { "tokyonight" }).unwrap_or_default()
+        if light {
+            Self::preset("dawn").unwrap_or_default()
+        } else {
+            Self::default()
+        }
     }
 
     /// Use the cover's dominant hues, or its brightness and tint for muted art.
@@ -670,6 +661,22 @@ accent = "#ff0000""##,
             assert_eq!(silver.is_light(), light);
             assert!(matches!(silver.accent, Color::Rgb(_, g, b) if b > g && b - g < 20));
         }
+    }
+
+    #[test]
+    fn adaptive_preset_and_dark_base_fall_back_to_neutral() {
+        let neutral = Theme::preset("neutral").unwrap();
+        let adaptive = Theme::preset("adaptive").unwrap();
+        let dark_base = Theme::adaptive_base(false);
+        let light_base = Theme::adaptive_base(true);
+        let dawn = Theme::preset("dawn").unwrap();
+
+        assert_eq!(adaptive.bg, neutral.bg);
+        assert_eq!(adaptive.roles(), neutral.roles());
+        assert_eq!(dark_base.bg, neutral.bg);
+        assert_eq!(dark_base.roles(), neutral.roles());
+        assert_eq!(light_base.bg, dawn.bg);
+        assert_eq!(light_base.roles(), dawn.roles());
     }
 
     #[test]

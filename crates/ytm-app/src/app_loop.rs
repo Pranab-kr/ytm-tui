@@ -1659,12 +1659,14 @@ fn send(player: &impl Player, cmd: PlayerCommand) {
 }
 
 /// Keep the selected static colors intact while the cover controls the screen.
-/// Going back to a cached track needs no new ArtLoaded event.
+/// Going back to a cached track needs no new ArtLoaded event, and moving to an
+/// uncached track holds the previous cover's palette until the new one arrives.
 struct SessionTheme {
     name: String,
     colors: Theme,
     adaptive: bool,
     light: bool,
+    last_adaptive: Option<Theme>,
 }
 
 impl SessionTheme {
@@ -1681,6 +1683,7 @@ impl SessionTheme {
             },
             adaptive,
             light,
+            last_adaptive: None,
         }
     }
 
@@ -1692,22 +1695,40 @@ impl SessionTheme {
         }
     }
 
+    fn toggle_adaptive(&mut self) {
+        self.adaptive = !self.adaptive;
+        if !self.adaptive {
+            self.last_adaptive = None;
+        }
+    }
+
     fn cycle(&mut self, custom: Option<Theme>) {
         let next = Theme::next_preset_with_custom(self.current_name(), custom.is_some());
         self.adaptive = next == "adaptive";
         if !self.adaptive {
+            self.last_adaptive = None;
             self.name = next.into();
             self.colors = Theme::preset(next).or(custom).unwrap_or_default();
         }
     }
 
-    fn for_track(&self, state: &AppState, art: &ytm_tui::widgets::art::ArtCache) -> Theme {
+    fn for_track(&mut self, state: &AppState, art: &ytm_tui::widgets::art::ArtCache) -> Theme {
         if !self.adaptive {
             return self.colors;
         }
-        state
-            .art_url()
-            .and_then(|url| art.palette(&url))
+        let Some(url) = state.art_url() else {
+            self.last_adaptive = None;
+            return Theme::adaptive_base(self.light);
+        };
+        if let Some(palette) = art.palette(&url) {
+            self.last_adaptive = Some(palette);
+            return palette;
+        }
+        if art.is_failed(&url) {
+            self.last_adaptive = None;
+            return Theme::adaptive_base(self.light);
+        }
+        self.last_adaptive
             .unwrap_or_else(|| Theme::adaptive_base(self.light))
     }
 }
@@ -1996,9 +2017,19 @@ pub async fn run(
                             match a {
                                 InputAction::CycleTheme | InputAction::ToggleAdaptive if state.modal.is_none() => {
                                     if a == InputAction::ToggleAdaptive {
-                                        theme.adaptive = !theme.adaptive;
+                                        theme.toggle_adaptive();
                                     } else {
                                         theme.cycle(custom_theme);
+                                    }
+                                    if theme.adaptive {
+                                        maybe_fetch_art(
+                                            &mut art,
+                                            &state,
+                                            true,
+                                            &http_client,
+                                            &app_tx,
+                                            &disk_art,
+                                        );
                                     }
                                     state.push_toast(
                                         ToastKind::Info,
@@ -2068,6 +2099,16 @@ pub async fn run(
                                         Ok(Some(reloaded)) => {
                                             keymap = reloaded.keymap;
                                             theme = SessionTheme::new(reloaded.theme_name, reloaded.theme);
+                                            if theme.adaptive {
+                                                maybe_fetch_art(
+                                                    &mut art,
+                                                    &state,
+                                                    true,
+                                                    &http_client,
+                                                    &app_tx,
+                                                    &disk_art,
+                                                );
+                                            }
                                             behaviour = reloaded.behaviour;
                                             custom_theme = reloaded.custom_theme;
                                             theme_file = reloaded.theme_file;
@@ -2152,10 +2193,12 @@ pub async fn run(
             // Player actor (drain burst events before redrawing)
             Some(first_pe) = player_events.recv() => {
                 let mut pe = first_pe;
+                let mut track_changed = false;
                 loop {
                     match &pe {
                         ytm_player::player::PlayerEvent::TrackChanged(next_track) => {
                             dirty = true;
+                            track_changed = true;
                             let next_cloned = next_track.clone();
                             state.apply(AppEvent::Player(pe));
                             if let Some(c) = media.as_mut() {
@@ -2241,6 +2284,16 @@ pub async fn run(
                         Ok(next) => pe = next,
                         Err(_) => break,
                     }
+                }
+                if track_changed {
+                    maybe_fetch_art(
+                        &mut art,
+                        &state,
+                        theme.adaptive,
+                        &http_client,
+                        &app_tx,
+                        &disk_art,
+                    );
                 }
             }
 
@@ -2341,6 +2394,14 @@ pub async fn run(
                     Ok(src) => {
                         source_ready(&mut state, src.is_authenticated());
                         art.clear_failed();
+                        maybe_fetch_art(
+                            &mut art,
+                            &state,
+                            theme.adaptive,
+                            &http_client,
+                            &app_tx,
+                            &disk_art,
+                        );
                         source = Some(src);
                         if let Some(task) = pane_task(&state) {
                             // Downloads reads the local cache, including on initial startup.
@@ -2403,17 +2464,14 @@ pub async fn run(
                         cache_writer.as_ref(),
                     );
                 }
-                if (art.is_enabled() || theme.adaptive)
-                    && let Some(url) = art_tick(&mut art, &state)
-                {
-                    spawn_art_fetch(
-                        http_client.clone(),
-                        url,
-                        app_tx.clone(),
-                        disk_art.clone(),
-                        state.offline,
-                    );
-                }
+                maybe_fetch_art(
+                    &mut art,
+                    &state,
+                    theme.adaptive,
+                    &http_client,
+                    &app_tx,
+                    &disk_art,
+                );
                 if art.is_enabled() {
                     for url in row_art_tick(&mut art, &state) {
                         spawn_row_art_fetch(
@@ -2739,12 +2797,34 @@ pub fn spawn_cache_writer(cache: ytm_core::cache::Cache) -> std::sync::mpsc::Sen
 /// one tick spawning twenty requests at once.
 const ROW_FETCH_PER_TICK: usize = 4;
 
-/// The URL to fetch art for, if any, exactly once per URL. From the tick arm, not
-/// `TrackChanged`, so a track whose art failed or that started before the picker
-/// finished probing still gets one attempt; `should_fetch` keeps that cheap.
+/// The URL to fetch art for, if any, exactly once per URL. Called immediately on
+/// track or adaptive-theme changes and again on ticks as a safety net (for tracks
+/// that started before the picker probed or after `clear_failed`); `should_fetch`
+/// keeps repeated checks cheap.
 fn art_tick(art: &mut ytm_tui::widgets::art::ArtCache, state: &AppState) -> Option<String> {
     let url = state.art_url()?;
     art.should_fetch(&url).then_some(url)
+}
+
+fn maybe_fetch_art(
+    art: &mut ytm_tui::widgets::art::ArtCache,
+    state: &AppState,
+    adaptive: bool,
+    http_client: &reqwest::Client,
+    app_tx: &mpsc::UnboundedSender<AppEvent>,
+    disk_art: &DiskArtCache,
+) {
+    if (art.is_enabled() || adaptive)
+        && let Some(url) = art_tick(art, state)
+    {
+        spawn_art_fetch(
+            http_client.clone(),
+            url,
+            app_tx.clone(),
+            disk_art.clone(),
+            state.offline,
+        );
+    }
 }
 
 /// Up to [`ROW_FETCH_PER_TICK`] row covers that are visible and not already
@@ -4746,7 +4826,7 @@ mod tests {
         let first = song("https://example.com/a.jpg");
         let second = song("https://example.com/b.jpg");
         let original = theme.for_track(&first, &art);
-        theme.adaptive = true;
+        theme.toggle_adaptive();
         art.insert(
             &second.art_url().unwrap(),
             cover([10, 30, 210]),
@@ -4760,8 +4840,113 @@ mod tests {
             theme.for_track(&AppState::default(), &art).bg,
             Theme::adaptive_base(theme.light).bg
         );
-        theme.adaptive = false;
+        theme.toggle_adaptive();
         assert_eq!(theme.for_track(&first, &art).accent, original.accent);
+    }
+
+    #[test]
+    fn adaptive_keeps_previous_song_theme_until_next_cover_loads() {
+        let mut art = ytm_tui::widgets::art::ArtCache::disabled();
+        let mut theme = SessionTheme::new("adaptive".into(), Theme::preset("adaptive").unwrap());
+        let song = |url: Option<&str>| AppState {
+            now_playing: Some(ytm_core::Track {
+                thumbnail_url: url.map(str::to_owned),
+                ..ytm_core::Track::stub(url.unwrap_or("no-art"), "T")
+            }),
+            ..Default::default()
+        };
+        let cover = |rgb| {
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(32, 32, image::Rgb(rgb)))
+        };
+        let base = Theme::adaptive_base(theme.light);
+
+        let first = song(Some("https://example.com/first.jpg"));
+        let second = song(Some("https://example.com/second.jpg"));
+        let third = song(Some("https://example.com/third.jpg"));
+
+        // Before the first song's artwork arrives, adaptive falls back to the base theme.
+        assert_eq!(theme.for_track(&first, &art).roles(), base.roles());
+        assert_eq!(theme.for_track(&first, &art).bg, base.bg);
+
+        // Once the first song's cover loads, its palette becomes active.
+        art.insert(&first.art_url().unwrap(), cover([220, 40, 20]), theme.light);
+        let red = theme.for_track(&first, &art);
+        assert_ne!(red.accent, base.accent);
+
+        // Moving to the next song while its cover is still loading keeps the previous song's theme.
+        let while_loading = theme.for_track(&second, &art);
+        assert_eq!(while_loading.bg, red.bg);
+        assert_eq!(while_loading.roles(), red.roles());
+
+        // Skipping ahead to a third song ignores a late arrival or late failure for skipped ones.
+        let skipped_failed = song(Some("https://example.com/skipped-failed.jpg"));
+        let still_red = theme.for_track(&third, &art);
+        assert_eq!(still_red.roles(), red.roles());
+        art.insert(
+            &second.art_url().unwrap(),
+            cover([20, 190, 60]),
+            theme.light,
+        );
+        art.mark_failed(&skipped_failed.art_url().unwrap());
+        assert_eq!(theme.for_track(&third, &art).roles(), red.roles());
+
+        // Once the current song's cover loads, the UI switches directly to it.
+        art.insert(&third.art_url().unwrap(), cover([20, 80, 230]), theme.light);
+        let blue = theme.for_track(&third, &art);
+        assert_ne!(blue.accent, red.accent);
+        assert_ne!(blue.accent, base.accent);
+
+        // Moving to a track whose artwork fails falls back to the neutral/light base.
+        let broken = song(Some("https://example.com/broken.jpg"));
+        assert_eq!(theme.for_track(&broken, &art).roles(), blue.roles());
+        art.mark_failed(&broken.art_url().unwrap());
+        let after_fail = theme.for_track(&broken, &art);
+        assert_eq!(after_fail.bg, base.bg);
+        assert_eq!(after_fail.roles(), base.roles());
+
+        // Moving from a loaded track to a track with no cover URL falls back immediately.
+        assert_eq!(theme.for_track(&third, &art).roles(), blue.roles());
+        let no_art = song(None);
+        let after_none = theme.for_track(&no_art, &art);
+        assert_eq!(after_none.bg, base.bg);
+        assert_eq!(after_none.roles(), base.roles());
+    }
+
+    #[test]
+    fn toggling_adaptive_off_clears_held_palette_and_uses_fallback() {
+        let mut art = ytm_tui::widgets::art::ArtCache::disabled();
+        let mut theme = SessionTheme::new("adaptive".into(), Theme::preset("adaptive").unwrap());
+        let song = |url: &str| AppState {
+            now_playing: Some(ytm_core::Track {
+                thumbnail_url: Some(url.into()),
+                ..ytm_core::Track::stub(url, "T")
+            }),
+            ..Default::default()
+        };
+        let cover = |rgb| {
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(32, 32, image::Rgb(rgb)))
+        };
+        let first = song("https://example.com/one.jpg");
+        let second = song("https://example.com/two.jpg");
+        let base = Theme::adaptive_base(theme.light);
+
+        art.insert(&first.art_url().unwrap(), cover([220, 40, 20]), theme.light);
+        let red = theme.for_track(&first, &art);
+        assert_ne!(red.accent, base.accent);
+
+        // Turning adaptive off restores the fallback static theme (neutral on dark terminals).
+        theme.toggle_adaptive();
+        assert_eq!(
+            theme.current_name(),
+            if theme.light { "dawn" } else { "neutral" }
+        );
+        assert_eq!(theme.for_track(&first, &art).bg, base.bg);
+        assert_eq!(theme.for_track(&first, &art).roles(), base.roles());
+
+        // Re-enabling adaptive on a different uncached track does not flash the stale earlier song.
+        theme.toggle_adaptive();
+        assert_eq!(theme.for_track(&second, &art).bg, base.bg);
+        assert_eq!(theme.for_track(&second, &art).roles(), base.roles());
     }
 
     #[test]

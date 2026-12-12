@@ -158,7 +158,7 @@ fn settings_absent_from_a_section_that_exists_are_written_into_it() {
         String::from_utf8_lossy(&out.stderr)
     );
     for line in [
-        "# theme = \"neutral\"",
+        "# theme = \"adaptive\"",
         "# mouse = true",
         "# start_pane = \"playlists\"",
         "# tick_ms = 250",
@@ -173,7 +173,7 @@ fn settings_absent_from_a_section_that_exists_are_written_into_it() {
         .find("\n[")
         .map_or(after.len(), |i| ui + 4 + i);
     assert!(
-        after[ui..next].contains("# theme = \"neutral\""),
+        after[ui..next].contains("# theme = \"adaptive\""),
         "the settings landed outside [ui]:\n{after}"
     );
 
