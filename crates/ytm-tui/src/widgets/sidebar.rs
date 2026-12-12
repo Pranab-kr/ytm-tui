@@ -3,6 +3,8 @@
 
 use crate::{
     app::{AppState, Focus, Pane},
+    event::InputAction,
+    keymap::KeyMap,
     theme::Theme,
     util::text::pad_to_width,
 };
@@ -11,7 +13,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Paragraph},
 };
 
 /// Display order of the sources, top to bottom.
@@ -65,9 +67,18 @@ pub fn source_at_row(row: usize) -> Option<usize> {
     }
 }
 
-/// Columns the marker and the number take before the label: `▎` (or a space),
-/// one digit, and a trailing space.
-const PREFIX_WIDTH: usize = 3;
+// Leave a line between destinations when there is room for all eight.
+// The two labels occupy rows 6 and 16 in those gaps.
+const NAV_ROWS: [u16; SOURCES.len()] = [4, 8, 10, 12, 14, 18, 20, 22];
+const ICONS: [&str; SOURCES.len()] = ["⌂", "≡", "♡", "◎", "♫", "⌕", "≣", "↓"];
+
+pub fn source_at(row: u16, height: u16) -> Option<usize> {
+    if height >= 24 {
+        NAV_ROWS.iter().position(|&y| y == row)
+    } else {
+        source_at_row(row as usize)
+    }
+}
 
 /// The label colour for one source row. A guest cannot enter the account panes,
 /// so they read as dimmed rather than selectable; everything else keeps the
@@ -87,50 +98,86 @@ pub fn source_label_color(
     }
 }
 
-pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
-    if area.width == 0 || area.height == 0 {
+pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap) {
+    if area.is_empty() {
         return;
     }
-
-    let w = area.width as usize;
-    let label_w = w.saturating_sub(PREFIX_WIDTH);
-    let lines: Vec<Line> = LAYOUT
-        .iter()
-        .take(area.height as usize)
-        .map(|slot| match slot {
-            SidebarRow::Spacer => Line::from(""),
-            SidebarRow::Source(i) => {
-                let (pane, label) = SOURCES[*i];
-                let selected = *i == s.sidebar_selected;
-                let active = pane == s.pane;
-                // The cursor and the active pane can land on the same row, so each
-                // needs its own signal: the reversed bg says "the cursor is here",
-                // the bold accent bar says "this is the pane you're in".
-                let on_cursor = selected && s.focus == Focus::Sidebar;
-                let is_highlighted = active || on_cursor;
-                let bg = |st: Style| if is_highlighted { st.bg(t.bg_sel) } else { st };
-
-                let mut label_style = Style::default().fg(source_label_color(pane, active, s, t));
-                if active {
-                    label_style = label_style.add_modifier(Modifier::BOLD);
+    let spacious = area.height >= 24;
+    let dim = Style::default().fg(t.fg_dim);
+    let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let bright = Style::default()
+        .fg(t.fg_bright)
+        .add_modifier(Modifier::BOLD);
+    f.render_widget(
+        Block::default().style(Style::default().bg(t.surface())),
+        area,
+    );
+    let mut lines = vec![Line::default(); area.height as usize];
+    if spacious {
+        lines[1] = Line::from(vec![
+            Span::styled("  ▂▅█", accent),
+            Span::styled("▃▆▂  ", Style::default().fg(t.success)),
+            Span::styled("ytm-tui", bright),
+        ]);
+        lines[6] = Line::styled("  LIBRARY", dim);
+        lines[16] = Line::styled("  PLAYER", dim);
+        if area.height >= 32 {
+            let start = area.height as usize - 7;
+            for (n, (action, label)) in [
+                (InputAction::OpenFilter, "Filter"),
+                (InputAction::CycleTheme, "Theme"),
+                (InputAction::ToggleAdaptive, "Cover colors"),
+                (InputAction::OpenHelp, "Help"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if let Some(key) = km.shortcut(action) {
+                    lines[start + n * 2] = Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(format!(" {key} "), accent.bg(t.bg_sel)),
+                        Span::styled(format!("  {label}"), dim),
+                    ]);
                 }
-                // The number is the key that jumps here (`1`-`7`); dim so it
-                // reads as a hint beside the label, not as part of it.
-                let num_style = Style::default().fg(t.fg_dim);
-                let marker_style = Style::default().fg(if active { t.accent } else { t.fg_dim });
-                // U+258E LEFT ONE QUARTER BLOCK: a thin accent rule, not a '>'
-                // marker (spec §6 keeps selection to the reversed background).
-                let marker = if active { "\u{258E}" } else { " " };
-
-                Line::from(vec![
-                    Span::styled(marker, bg(marker_style)),
-                    Span::styled(format!("{} ", i + 1), bg(num_style)),
-                    Span::styled(pad_to_width(label, label_w), bg(label_style)),
-                ])
             }
-        })
-        .collect();
+        }
+    }
 
+    for (y, line) in lines.iter_mut().enumerate() {
+        let Some(i) = source_at(y as u16, area.height) else {
+            continue;
+        };
+        let (pane, label) = SOURCES[i];
+        let active = pane == s.pane;
+        let cursor = s.focus == Focus::Sidebar && i == s.sidebar_selected;
+        let mut label_style = Style::default().fg(source_label_color(pane, active, s, t));
+        if active {
+            label_style = label_style.add_modifier(Modifier::BOLD);
+        }
+        let icon_style = if active || cursor { accent } else { dim };
+        let mut source = Line::from(vec![
+            Span::styled(
+                if cursor {
+                    "▌ "
+                } else if active {
+                    "▎ "
+                } else {
+                    "  "
+                },
+                accent,
+            ),
+            Span::styled(format!("{}  ", ICONS[i]), icon_style),
+            Span::styled(
+                pad_to_width(label, usize::from(area.width.saturating_sub(8))),
+                label_style,
+            ),
+            Span::styled(format!("{}  ", i + 1), icon_style),
+        ]);
+        if active || cursor {
+            source = source.style(Style::default().bg(t.bg_sel));
+        }
+        *line = source;
+    }
     f.render_widget(Paragraph::new(lines), area);
 }
 
@@ -222,7 +269,7 @@ mod tests {
         let backend = ratatui::backend::TestBackend::new(20, 10);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
-            .draw(|f| draw(f, f.area(), &state, &theme))
+            .draw(|f| draw(f, f.area(), &state, &theme, &KeyMap::default()))
             .unwrap();
 
         let buffer = terminal.backend().buffer();

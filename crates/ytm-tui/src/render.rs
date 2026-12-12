@@ -41,6 +41,8 @@ const ART_WIDTH: u16 = 24;
 const ART_WIDTH_WIDE: u16 = 32;
 /// Main-container width threshold at which the right panel expands to `ART_WIDTH_WIDE`.
 const ART_WIDE_THRESHOLD: u16 = 110;
+const ART_LARGE_THRESHOLD: u16 = 150;
+const ART_WIDTH_LARGE: u16 = 40;
 /// Columns between the track list and the right-side art/lyrics panel:
 /// 1 space of padding, 1 vertical `│` rule matching the left sidebar divider,
 /// and 1 space of padding before the art/lyrics panel.
@@ -126,7 +128,7 @@ pub fn click_target_with_panel(
     let sw = sidebar_width_for(area.width);
     if sw > 0 {
         if col < sw {
-            return match sidebar::source_at_row(row as usize) {
+            return match sidebar::source_at(row, body.height) {
                 Some(i) => ClickTarget::Source(i),
                 None => ClickTarget::Nothing,
             };
@@ -162,10 +164,11 @@ pub fn click_target_with_panel(
         }
         return ClickTarget::Nothing;
     }
-    if col >= main_area.x + main_area.width {
+    let list = list_bounds(main_area, spacious(area));
+    if col < list.x || col >= list.right() {
         return ClickTarget::Nothing;
     }
-    let top = list_top_for(search_row, filter_row, header_row);
+    let top = list_start(area, search_row, filter_row, header_row);
     let visible_items = list_rows_for(area, search_row, filter_row, header_row);
     match row.checked_sub(top) {
         // Items are two content lines tall separated by a 1-row blank gap.
@@ -195,17 +198,32 @@ pub fn list_top_for(search_row: bool, filter_row: bool, header_row: bool) -> u16
     1 + u16::from(search_row) + u16::from(filter_row) + u16::from(header_row)
 }
 
+// Spacious layouts add a top margin, a column heading and two lines of
+// breathing room. Drawing, scrolling and hit testing all use this boundary.
+pub(crate) fn spacious(area: Rect) -> bool {
+    area.width >= 100 && area.height >= 30
+}
+
+fn list_start(area: Rect, search: bool, filter: bool, header: bool) -> u16 {
+    list_top_for(search, filter, header) + if spacious(area) { 4 } else { 0 }
+}
+
+fn list_bounds(area: Rect, roomy: bool) -> Rect {
+    if roomy {
+        Rect::new(
+            area.x + 2,
+            area.y,
+            area.width.saturating_sub(3),
+            area.height,
+        )
+    } else {
+        area
+    }
+}
+
 pub fn list_rows_for(area: Rect, search_row: bool, filter_row: bool, header_row: bool) -> usize {
-    // Now-playing bar, then the pane heading inside the main area. The
-    // compatibility `header_row` flag still costs a line, but the two-line row
-    // replaced the separate column header. Return item slots, not text lines.
-    let body = area.height.saturating_sub(NOWPLAYING_HEIGHT);
-    let lines = body
-        .saturating_sub(1)
-        .saturating_sub(u16::from(search_row))
-        .saturating_sub(u16::from(filter_row))
-        .saturating_sub(u16::from(header_row));
-    row::capacity(lines)
+    let top = list_start(area, search_row, filter_row, header_row);
+    row::capacity(area.height.saturating_sub(NOWPLAYING_HEIGHT + top))
 }
 
 /// The body area and the now-playing bar below it. Shared with the click handler:
@@ -224,7 +242,9 @@ pub fn side_panel_width_for(container_width: u16) -> Option<u16> {
     if container_width < MAIN_MIN_WIDTH + ART_WIDTH + ART_GAP {
         return None;
     }
-    if container_width >= ART_WIDE_THRESHOLD {
+    if container_width >= ART_LARGE_THRESHOLD {
+        Some(ART_WIDTH_LARGE)
+    } else if container_width >= ART_WIDE_THRESHOLD {
         Some(ART_WIDTH_WIDE)
     } else {
         Some(ART_WIDTH)
@@ -253,16 +273,22 @@ pub fn split_for_art(area: Rect, panel_enabled: bool, _has_art: bool) -> (Rect, 
     let Some(panel_w) = side_panel_width_for(area.width) else {
         return (area, None);
     };
+    let padded = panel_w == ART_WIDTH_LARGE && area.height >= 25;
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Min(0),
             Constraint::Length(ART_GAP),
             Constraint::Length(panel_w),
+            Constraint::Length(if padded { 2 } else { 0 }),
         ])
         .split(area);
-    // cols[1] is the gap: deliberately left unpainted.
-    (cols[0], Some(cols[2]))
+    let mut panel = cols[2];
+    if padded {
+        panel.y += 1;
+        panel.height -= 1;
+    }
+    (cols[0], Some(panel))
 }
 
 /// Split the right-side panel vertically into the top square album-art region
@@ -302,7 +328,6 @@ pub fn render(f: &mut Frame, s: &AppState, t: &Theme, km: &KeyMap, art: &mut art
     }
 
     let (body, np) = body_and_nowplaying(area);
-    let rows = [body, np];
 
     let sw = sidebar_width_for(area.width);
     let (sidebar_area, rule_area, main_container) = if sw > 0 {
@@ -313,10 +338,10 @@ pub fn render(f: &mut Frame, s: &AppState, t: &Theme, km: &KeyMap, art: &mut art
                 Constraint::Length(1),
                 Constraint::Min(0),
             ])
-            .split(rows[0]);
+            .split(body);
         (Some(cols[0]), Some(cols[1]), cols[2])
     } else {
-        (None, None, rows[0])
+        (None, None, body)
     };
 
     // Always reserve the right-side panel when art or lyrics are active and the
@@ -326,37 +351,39 @@ pub fn render(f: &mut Frame, s: &AppState, t: &Theme, km: &KeyMap, art: &mut art
     let (main_area, panel_area) = split_for_art(main_container, panel_enabled, true);
 
     if let Some(sa) = sidebar_area {
-        sidebar::draw(f, sa, s, t);
+        sidebar::draw(f, sa, s, t, km);
     }
     if let Some(ra) = rule_area {
         draw_rule(f, ra, t);
     }
     draw_main(f, main_area, s, t, art);
+    let mut right_divider = None;
     if let Some(panel) = panel_area {
-        let right_rule = Rect::new(main_area.x + main_area.width + 1, panel.y, 1, panel.height);
+        let right_rule = Rect::new(main_area.right() + 1, body.y, 1, body.height);
         draw_rule(f, right_rule, t);
+        right_divider = Some(right_rule.x);
         let square_h = if art.is_enabled() {
             art.square_art_height(panel.width)
         } else {
             0
         };
         let (art_rect, lyrics_rect) = split_art_and_lyrics(panel, square_h);
-        art::draw(f, art_rect, art_url.as_deref(), art);
+        art::draw(f, art_rect, art_url.as_deref(), art, t);
         if let Some(lr) = lyrics_rect {
-            lyrics::draw_panel(f, lr, s, t);
+            lyrics::draw_panel(f, lr, s, t, km);
         }
     }
-    nowplaying::draw(f, rows[1], s, t);
+    nowplaying::draw(f, np, s, t, km, right_divider);
 
     // Overlays go last, over everything they describe.
     match &s.modal {
-        Some(Modal::Help) => help::draw(f, area, km, t),
+        Some(Modal::Help) => help::draw(f, area, km, t, s.help_page),
         Some(Modal::Lyrics { .. }) => lyrics::draw(f, area, s, t),
         Some(_) => modal::draw(f, area, s, t),
         None => {}
     }
-    // Anchor toasts inside `body` so they never overlap the Now-Playing bar.
-    toast::draw(f, body, s, t);
+    // Keep notifications off the cover, lyrics and playback controls.
+    toast::draw(f, main_area, s, t);
 }
 
 /// A single dim vertical rule between sidebar and main. No heavy boxes.
@@ -365,7 +392,7 @@ fn draw_rule(f: &mut Frame, area: Rect, t: &Theme) {
         return;
     }
     let lines: Vec<Line> = (0..area.height)
-        .map(|_| Line::from(Span::styled("│", Style::default().fg(t.fg_dim))))
+        .map(|_| Line::from(Span::styled("│", Style::default().fg(t.divider()))))
         .collect();
     f.render_widget(Paragraph::new(lines), area);
 }
@@ -377,6 +404,8 @@ fn draw_main(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let roomy = spacious(f.area());
+    let area = list_bounds(area, roomy);
     let w = area.width as usize;
 
     // A filter row above the list whenever one is being typed or is narrowing
@@ -387,18 +416,22 @@ fn draw_main(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::
     // Artists borrows the same field for `S`. Owning it in one place is what
     // keeps the layout, the click math, and `list_top_for` in agreement.
     let show_search = s.search_row_visible();
-    // The two-line row is its own header, so there is no separate column-header
-    // row between the filter and the list any more.
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(u16::from(show_search)),
-            Constraint::Length(u16::from(show_filter)),
-            Constraint::Min(0),
-        ])
-        .split(area);
-    let (search_row, filter_row, list_row) = (rows[1], rows[2], rows[3]);
+    let top = list_start(f.area(), show_search, show_filter, false);
+    let heading_y = area.y + u16::from(roomy);
+    let heading_row = Rect::new(area.x, heading_y, area.width, 1);
+    let search_row = Rect::new(area.x, heading_y + 1, area.width, 1);
+    let filter_row = Rect::new(area.x, search_row.y + u16::from(show_search), area.width, 1);
+    let list_row = Rect::new(
+        area.x,
+        area.y + top,
+        area.width,
+        area.height.saturating_sub(top),
+    );
+    let count = if roomy { s.list_len() } else { 0 };
+    if count > 0 {
+        let labels = Rect::new(area.x, list_row.y - 2, area.width, 1);
+        row::draw_header(f, labels, s, t);
+    }
 
     let (heading, badge, offline) = heading_parts(s, w);
     let mut spans = vec![Span::styled(
@@ -418,14 +451,26 @@ fn draw_main(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::
         // nothing about it needs the user's attention.
         spans.push(Span::styled(o, Style::default().fg(t.fg_dim)));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
-    // Top-right of the heading row: tied to the pane whose data is loading.
-    toast::draw_spinner(f, rows[0], s, t);
+    if count > 0 && s.pane != Pane::Home {
+        let count = row::count_label(s, count);
+        if spans.iter().map(Span::width).sum::<usize>() + display_width(&count) + 6 <= w {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                format!(" {count} "),
+                Style::default().bg(t.bg_sel).fg(t.accent),
+            ));
+        }
+    }
+    let heading = Line::from(spans);
+    let available = heading_row.width.saturating_sub(heading.width() as u16 + 1);
+    f.render_widget(Paragraph::new(heading), heading_row);
+    let status = Rect::new(heading_row.right() - available, heading_row.y, available, 1);
+    toast::draw_spinner(f, status, s, t);
 
-    if show_search {
+    if show_search && search_row.y < area.bottom() {
         search::draw_input(f, search_row, s, t);
     }
-    if show_filter {
+    if show_filter && filter_row.y < area.bottom() {
         search::draw_filter(f, filter_row, s, t);
     }
 
@@ -454,7 +499,7 @@ fn draw_search(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art
     }
     // "Searched and found nothing" must not look like "hasn't searched yet",
     // which is what `tracklist`'s generic empty state would say.
-    if s.search_results.is_empty() && !s.search_query.trim().is_empty() {
+    if !s.loading && s.search_results.is_empty() && !s.search_query.trim().is_empty() {
         search::draw_no_matches(f, area, t);
     } else {
         tracklist::draw(f, area, s, t, art);
@@ -1018,6 +1063,57 @@ mod tests {
             ClickTarget::Nothing,
             "the leftover line is not a row"
         );
+    }
+
+    #[test]
+    fn spacious_queue_aligns_metadata_and_keeps_playback_distinct_from_selection() {
+        let s = AppState {
+            pane: Pane::Queue,
+            queue: vec![
+                Track {
+                    artists: vec!["Boards of Canada".into()],
+                    album: Some("Geogaddi".into()),
+                    ..Track::stub("1", "Roygbiv")
+                },
+                Track::stub("2", "Next"),
+            ],
+            queue_current: Some(0),
+            selected: 1,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(209, 51)).unwrap();
+        let theme = Theme::preset("midnight").unwrap();
+        terminal
+            .draw(|f| render(f, &s, &theme, &KeyMap::default(), &mut ArtCache::for_test()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let line = |y| (0..209).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        let column = |y, label: &str| display_width(line(y).split_once(label).unwrap().0);
+        assert!(line(1).contains("2 tracks"));
+        assert_eq!(column(3, "TRACK"), column(5, "Roygbiv"));
+        assert_eq!(column(3, "ALBUM"), column(5, "Geogaddi"));
+        assert_eq!(column(3, "TIME"), column(5, "3:00"));
+        assert!(line(6).contains("Boards of Canada"));
+        assert_eq!(buf[(column(5, "▶") as u16, 5)].fg, theme.success);
+        assert_eq!(buf[(column(8, "Next") as u16, 8)].bg, theme.bg_sel);
+        assert_eq!(buf[(column(8, "▌") as u16, 8)].fg, theme.accent);
+    }
+
+    #[test]
+    fn spacious_click_targets_follow_headers_gaps_and_art_padding() {
+        let area = Rect::new(0, 0, 209, 51);
+        let click = |x, y| click_target_with_panel(area, x, y, false, true, false, true, Some(20));
+        assert_eq!(list_rows_for(area, false, true, false), 13);
+        assert_eq!(click(6, 20), ClickTarget::Source(6));
+        assert_eq!(click(6, 16), ClickTarget::Nothing);
+        assert_eq!(click(40, 4), ClickTarget::Nothing);
+        assert_eq!(click(40, 6), ClickTarget::Row(0));
+        assert_eq!(click(40, 7), ClickTarget::Row(0));
+        assert_eq!(click(40, 8), ClickTarget::Nothing);
+        assert_eq!(click(40, 9), ClickTarget::Row(1));
+        assert_eq!(click(180, 22), ClickTarget::ToggleLyrics);
+        assert_eq!(click(180, 23), ClickTarget::LyricsPanel);
+        assert_eq!(click(208, 22), ClickTarget::Nothing);
     }
 
     #[test]

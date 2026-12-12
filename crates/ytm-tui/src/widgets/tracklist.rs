@@ -38,33 +38,11 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::A
         let Some(track) = rows.get(idx) else {
             return row::Row::default();
         };
-        let is_sel = idx == s.selected;
         let is_now = s
             .now_playing
             .as_ref()
             .is_some_and(|n| n.video_id == track.video_id);
-        let marked = s.marked.contains(&track.video_id);
-        let subtitle = match track.album.as_deref().filter(|a| !a.is_empty()) {
-            Some(album) => format!("{} \u{2022} {album}", track.artist_display()),
-            None => track.artist_display(),
-        };
-
-        row::Row {
-            title: track.title.clone(),
-            subtitle,
-            right: track.duration.to_string(),
-            thumbnail: track.thumbnail_url.clone(),
-            marker: if marked {
-                "\u{2022} ".to_owned()
-            } else {
-                String::new()
-            },
-            accent: is_now,
-            // `draw_list` paints both lines for a marked row; the closure also
-            // includes selection so a selected unmarked row is highlighted.
-            marked: is_sel || marked,
-            heading: false,
-        }
+        row::Row::track(track, is_now, s.marked.contains(&track.video_id))
     });
 }
 

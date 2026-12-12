@@ -1,5 +1,4 @@
-//! One accent, three neutrals, plus error and success (spec §6). No more —
-//! extra colors are how a TUI starts looking accidental.
+//! Theme roles and the intermediate shades used for panels and dividers.
 
 use ratatui::style::Color;
 
@@ -66,11 +65,9 @@ struct ThemeFile {
     success: Option<String>,
 }
 
-/// The built-in themes, in cycle order. `bg` stays `Reset` on the dark ones so
-/// they inherit the terminal's own background; the light ones must paint it, or
-/// dark text lands on a dark terminal. `adaptive` starts from TokyoNight and
-/// dynamically tints `accent` + `bg_sel` from the playing track's album art.
-const PRESETS: [(&str, ThemeSpec); 7] = [
+/// Midnight and the light presets paint the canvas. Adaptive starts from
+/// the automatic theme and tints the canvas once a cover arrives.
+const PRESETS: [(&str, ThemeSpec); 8] = [
     (
         "tokyonight",
         ThemeSpec {
@@ -137,6 +134,19 @@ const PRESETS: [(&str, ThemeSpec); 7] = [
         },
     ),
     (
+        "midnight",
+        ThemeSpec {
+            accent: 0xb49aff,
+            fg: 0xd9dcef,
+            fg_dim: 0x949bbb,
+            fg_bright: 0xf6f5ff,
+            bg: Some(0x10111c),
+            bg_sel: 0x30294c,
+            error: 0xff879d,
+            success: 0x63e5d0,
+        },
+    ),
+    (
         "dawn",
         ThemeSpec {
             accent: 0x286983,
@@ -181,7 +191,30 @@ fn rgb(v: u32) -> Color {
     Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
+/// Interpolate two theme roles. Indexed terminal colors have no known RGB value.
+pub(crate) fn blend(from: Color, to: Color, amount: f32) -> Color {
+    match (from, to) {
+        (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) => {
+            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round() as u8;
+            Color::Rgb(mix(r, x), mix(g, y), mix(b, z))
+        }
+        _ => from,
+    }
+}
+
 impl Theme {
+    pub(crate) fn surface(&self) -> Color {
+        blend(self.bg, self.bg_sel, 0.32)
+    }
+
+    pub(crate) fn divider(&self) -> Color {
+        if self.bg == Color::Reset {
+            self.bg_sel
+        } else {
+            blend(self.bg, self.fg_dim, 0.3)
+        }
+    }
+
     /// Names of the built-in themes, in the order the toggle cycles them.
     pub fn preset_names() -> &'static [&'static str] {
         const NAMES: [&str; PRESETS.len()] = {
@@ -289,28 +322,37 @@ impl Theme {
         Ok(t)
     }
 
-    /// Derive an adaptive theme from album art (Sonora-inspired). Samples a
-    /// downscaled 32x32 grid, picks the most vibrant hue bucket weighted by
-    /// saturation and contrast, and adjusts luminance so text and selection
-    /// highlights stay legible on dark (or light) terminals.
-    pub fn adaptive_from_image(img: &image::DynamicImage, light: bool) -> Self {
-        let mut base = if light {
+    pub fn adaptive_base(light: bool) -> Self {
+        if light {
             Self::preset("dawn").unwrap_or_default()
         } else {
             Self::default()
-        };
+        }
+    }
 
-        let small = img.thumbnail(32, 32).to_rgb8();
+    /// Use the cover's dominant hues, or its brightness and tint for muted art.
+    pub fn adaptive_from_image(img: &image::DynamicImage, light: bool) -> Self {
+        let mut base = Self::adaptive_base(light);
+        let small = img.thumbnail(32, 32).to_rgba8();
         // 12 hue buckets (30 degrees each) summing weighted RGB + total weight.
         let mut buckets = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 12];
+        let mut totals = [0.0; 3];
+        let mut visible = 0.0;
         for p in small.pixels() {
+            if p[3] < 128 {
+                continue;
+            }
             let (r, g, b) = (
                 p[0] as f64 / 255.0,
                 p[1] as f64 / 255.0,
                 p[2] as f64 / 255.0,
             );
+            visible += 1.0;
+            totals[0] += r;
+            totals[1] += g;
+            totals[2] += b;
             let (h, s, l) = rgb_to_hsl(r, g, b);
-            // Ignore near-grayscale, near-black, and near-white pixels.
+            // Keep neutrals in the average, but out of the hue vote.
             if s < 0.18 || !(0.12..=0.88).contains(&l) {
                 continue;
             }
@@ -329,25 +371,53 @@ impl Theme {
         let Some(&(sr, sg, sb, w)) = best else {
             return base;
         };
-        if w <= 0.01 {
-            // Grayscale or monotone cover: keep the clean base theme.
+        if visible == 0.0 {
+            return base;
+        }
+        let shade = |hue, sat, dark_l, light_l| {
+            let (r, g, b) = hsl_to_rgb(hue, sat, if light { light_l } else { dark_l });
+            Color::Rgb(r, g, b)
+        };
+        // A stray colored pixel on a monochrome sleeve shouldn't tint the UI.
+        // Preserve a subtle cast and vary the contrast with the cover's tone.
+        if w < visible * 0.001 {
+            let [r, g, b] = totals.map(|sum| sum / visible);
+            let (h, _, tone) = rgb_to_hsl(r, g, b);
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            let tint = (chroma * 6.0).min(0.18);
+            let neutral = |dark, day| shade(h, tint, dark, day);
+            base.accent = neutral(0.68 + 0.22 * tone, 0.18 + 0.13 * tone);
+            base.success = neutral(0.82 + 0.14 * tone, 0.10 + 0.12 * tone);
+            base.bg = neutral(0.045 + 0.06 * tone, 0.93 + 0.05 * tone);
+            base.bg_sel = neutral(0.16 + 0.08 * tone, 0.81 + 0.06 * tone);
+            base.fg = neutral(0.87, 0.22);
+            base.fg_dim = neutral(0.67, 0.36);
+            base.fg_bright = neutral(0.98, 0.09);
             return base;
         }
 
-        let (h, s, l) = rgb_to_hsl(sr / w, sg / w, sb / w);
-        let accent_s = s.clamp(0.45, 0.85);
-        let accent_l = if light {
-            l.clamp(0.30, 0.45)
-        } else {
-            l.clamp(0.58, 0.74)
-        };
-        let (ar, ag, ab) = hsl_to_rgb(h, accent_s, accent_l);
-        base.accent = Color::Rgb(ar, ag, ab);
-
-        let sel_s = (accent_s * 0.45).clamp(0.15, 0.40);
-        let sel_l = if light { 0.86 } else { 0.21 };
-        let (br, bg, bb) = hsl_to_rgb(h, sel_s, sel_l);
-        base.bg_sel = Color::Rgb(br, bg, bb);
+        let (h, s, _) = rgb_to_hsl(sr / w, sg / w, sb / w);
+        // Reject neighboring bins and tiny flecks. For a single-color sleeve,
+        // use a lighter shade of the same hue for the playing track.
+        let (second_h, second_s) = buckets
+            .iter()
+            .filter(|b| b.3 >= w * 0.12)
+            .filter_map(|&(r, g, b, weight)| {
+                let (hue, sat, _) = rgb_to_hsl(r / weight, g / weight, b / weight);
+                let distance = (hue - h).abs();
+                (45.0..=315.0)
+                    .contains(&distance)
+                    .then_some((hue, sat, weight))
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .map_or((h, s * 0.7), |(hue, sat, _)| (hue, sat));
+        base.accent = shade(h, s.clamp(0.50, 0.85), 0.74, 0.25);
+        base.success = shade(second_h, second_s.clamp(0.40, 0.85), 0.81, 0.21);
+        base.bg = shade(h, 0.25, 0.075, 0.97);
+        base.bg_sel = shade(h, 0.32, 0.19, 0.87);
+        base.fg = shade(h, 0.20, 0.87, 0.22);
+        base.fg_dim = shade(h, 0.14, 0.65, 0.38);
+        base.fg_bright = shade(h, 0.18, 0.97, 0.09);
         base
     }
 }
@@ -561,16 +631,54 @@ accent = "#ff0000""##,
         let t_gray = Theme::adaptive_from_image(&gray_img, false);
 
         assert_ne!(t_red.accent, t_blue.accent);
-        assert_eq!(
-            t_gray.accent,
-            Theme::default().accent,
-            "grayscale art should fall back to default accent"
-        );
+        assert_ne!(t_red.bg, t_blue.bg);
+        assert_ne!(t_red.success, t_blue.success);
+        assert_ne!(t_red.bg_sel, t_blue.bg_sel);
+        assert!(Theme::adaptive_from_image(&red_img, true).is_light());
+        assert!(matches!(t_gray.accent, Color::Rgb(r, g, b) if r == g && g == b));
+        assert!(matches!(t_gray.success, Color::Rgb(r, g, b) if r == g && g == b));
         if let Color::Rgb(r, _, b) = t_red.accent {
             assert!(r > b, "red art should produce reddish accent");
         }
         if let Color::Rgb(r, _, b) = t_blue.accent {
             assert!(b > r, "blue art should produce bluish accent");
         }
+    }
+
+    #[test]
+    fn pale_covers_keep_their_tint_and_differ_from_dark_monochrome_art() {
+        let cover = |color| {
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(32, 32, image::Rgb(color)))
+        };
+        let pale = cover([234, 232, 235]);
+        let dark = cover([15, 15, 15]);
+        for light in [false, true] {
+            let silver = Theme::adaptive_from_image(&pale, light);
+            let graphite = Theme::adaptive_from_image(&dark, light);
+            assert_ne!(silver.accent, Theme::adaptive_base(light).accent);
+            assert_ne!(silver.accent, graphite.accent);
+            assert_ne!(silver.bg, graphite.bg);
+            assert_eq!(silver.is_light(), light);
+            assert!(matches!(silver.accent, Color::Rgb(_, g, b) if b > g && b - g < 20));
+        }
+    }
+
+    #[test]
+    fn transparent_art_keeps_the_terminal_palette() {
+        let empty = image::DynamicImage::new_rgba8(32, 32);
+        for light in [false, true] {
+            let theme = Theme::adaptive_from_image(&empty, light);
+            assert_eq!(theme.roles(), Theme::adaptive_base(light).roles());
+        }
+    }
+
+    #[test]
+    fn a_second_cover_color_drives_playback_highlights() {
+        let cover = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(32, 32, |x, _| {
+            image::Rgb(if x < 24 { [238, 60, 25] } else { [25, 60, 238] })
+        }));
+        let theme = Theme::adaptive_from_image(&cover, false);
+        assert!(matches!(theme.accent, Color::Rgb(r, _, b) if r > b));
+        assert!(matches!(theme.success, Color::Rgb(r, _, b) if b > r));
     }
 }

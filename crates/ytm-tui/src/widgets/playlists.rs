@@ -44,6 +44,7 @@ pub fn draw_home(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut a
                 row::Row {
                     title: i.title.clone(),
                     subtitle: i.subtitle.clone(),
+                    album: None,
                     right: i.kind_label().to_owned(),
                     thumbnail: i.thumbnail_url.clone(),
                     marker: if marked {

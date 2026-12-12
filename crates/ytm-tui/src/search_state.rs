@@ -23,6 +23,11 @@ impl SearchDebounce {
 
     /// Call on every keystroke. Restarts the timer.
     pub fn note_input(&mut self, query: &str, now_ms: u64) {
+        if query.trim().is_empty() {
+            self.last_fired = None;
+            self.pending = None;
+            return;
+        }
         self.pending = Some(query.to_owned());
         self.last_input_ms = now_ms;
     }

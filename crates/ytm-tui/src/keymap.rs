@@ -66,6 +66,7 @@ impl KeyMap {
             ('v', InputAction::ToggleMark),
             ('V', InputAction::ToggleVisual),
             ('t', InputAction::CycleTheme),
+            ('T', InputAction::ToggleAdaptive),
             (',', InputAction::EditConfig),
             ('e', InputAction::PlayNext),
             ('J', InputAction::MoveEntryDown),
@@ -74,6 +75,7 @@ impl KeyMap {
             ('L', InputAction::Refresh),
             ('d', InputAction::Download),
             ('y', InputAction::OpenLyrics),
+            ('Y', InputAction::ToggleRomanization),
         ] {
             chars.insert(c, a);
         }
@@ -174,6 +176,8 @@ impl KeyMap {
 
         if focus == Focus::SearchInput {
             return match key.code {
+                KeyCode::Tab => Some(InputAction::NextPane),
+                KeyCode::BackTab => Some(InputAction::PrevPane),
                 KeyCode::Char(c) => Some(InputAction::Char(c)),
                 KeyCode::Backspace => Some(InputAction::Backspace),
                 KeyCode::Esc => Some(InputAction::Cancel),
@@ -208,6 +212,16 @@ impl KeyMap {
             KeyCode::BackTab => Some(InputAction::PrevPane),
             _ => None,
         }
+    }
+
+    /// Look up a shortcut for an on-screen hint, respecting user overrides.
+    pub(crate) fn shortcut(&self, action: InputAction) -> Option<String> {
+        let key = self.chars.iter().find(|(_, a)| **a == action)?.0;
+        Some(if *key == ' ' {
+            "space".into()
+        } else {
+            key.to_string()
+        })
     }
 
     /// For the help overlay, sorted for stable display.
@@ -271,12 +285,14 @@ const ACTION_NAMES: &[&str] = &[
     "open_queue",
     "open_help",
     "open_lyrics",
+    "toggle_romanization",
     "move_entry_up",
     "move_entry_down",
     "clear_queue",
     "toggle_mark",
     "toggle_visual",
     "cycle_theme",
+    "toggle_adaptive",
     "edit_config",
     "add_to_queue",
     "play_next",
@@ -315,12 +331,14 @@ fn action_from_name(n: &str) -> Option<InputAction> {
         "open_queue" => InputAction::OpenQueue,
         "open_help" => InputAction::OpenHelp,
         "open_lyrics" => InputAction::OpenLyrics,
+        "toggle_romanization" => InputAction::ToggleRomanization,
         "move_entry_up" => InputAction::MoveEntryUp,
         "move_entry_down" => InputAction::MoveEntryDown,
         "clear_queue" => InputAction::ClearQueue,
         "toggle_mark" => InputAction::ToggleMark,
         "toggle_visual" => InputAction::ToggleVisual,
         "cycle_theme" => InputAction::CycleTheme,
+        "toggle_adaptive" => InputAction::ToggleAdaptive,
         "edit_config" => InputAction::EditConfig,
         "add_to_queue" => InputAction::AddToQueue,
         "play_next" => InputAction::PlayNext,
@@ -746,6 +764,14 @@ mod tests {
             Some(InputAction::CycleTheme)
         );
         assert_eq!(
+            m.resolve(key('T'), Focus::Main),
+            Some(InputAction::ToggleAdaptive)
+        );
+        assert_eq!(
+            m.resolve(key('T'), Focus::SearchInput),
+            Some(InputAction::Char('T'))
+        );
+        assert_eq!(
             m.resolve(key(','), Focus::Main),
             Some(InputAction::EditConfig)
         );
@@ -792,6 +818,14 @@ mod tests {
         assert_eq!(
             km.resolve(key('y'), Focus::Main),
             Some(InputAction::OpenLyrics)
+        );
+        assert_eq!(
+            km.resolve(key('Y'), Focus::Main),
+            Some(InputAction::ToggleRomanization)
+        );
+        assert_eq!(
+            km.resolve(key('Y'), Focus::SearchInput),
+            Some(InputAction::Char('Y'))
         );
         // CapsLock Ctrl+C still ForceQuits.
         let ctrl_upper_c = KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL);

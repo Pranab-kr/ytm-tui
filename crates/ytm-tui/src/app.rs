@@ -45,7 +45,7 @@ impl Pane {
     pub fn requires_auth(self) -> bool {
         matches!(
             self,
-            Self::Home | Self::Playlists | Self::Songs | Self::Albums | Self::Artists
+            Self::Home | Self::Playlists | Self::Songs | Self::Albums
         )
     }
 }
@@ -140,9 +140,10 @@ pub enum PromptAction {
 }
 
 /// Docked live-lyrics panel shown beneath the right-side album art (`y` toggles it).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct LyricsPanel {
     pub visible: bool,
+    pub romanized: bool,
     pub video_id: Option<VideoId>,
     pub loading: bool,
     pub lyrics: Option<ytm_core::lyrics::Lyrics>,
@@ -150,8 +151,24 @@ pub struct LyricsPanel {
     pub scroll: usize,
 }
 
+impl Default for LyricsPanel {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            romanized: true,
+            video_id: None,
+            loading: false,
+            lyrics: None,
+            error: None,
+            scroll: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AppState {
+    /// Signed page offset, wrapped to the number of help pages at render time.
+    pub help_page: isize,
     pub pane: Pane,
     pub focus: Focus,
     pub selected: usize,
@@ -192,6 +209,8 @@ pub struct AppState {
     ///
     /// Distinguishes online artist results from the followed-artist list.
     pub artist_search_active: bool,
+    /// Artist search borrows the input field without losing the song query.
+    pub saved_song_query: String,
 
     pub search_query: String,
     /// Byte offset of the caret within `search_query`. Bytes, not chars, so it
@@ -325,17 +344,19 @@ impl AppState {
                 self.end_load();
             }
             AppEvent::ArtistsLoaded(v) => {
-                self.artists = v;
+                if !self.guest && !self.artist_search_active {
+                    self.artists = v;
+                }
                 self.end_load();
             }
             AppEvent::ArtistSearchResults { query, artists } => {
+                self.end_load();
                 // Ignore results for a query the user has already moved past —
                 // the same rule the song search follows.
-                if query == self.search_query {
+                if self.artist_search_active && query == self.search_query {
                     self.artists = artists;
                     self.selected = 0;
                     self.scroll_offset = 0;
-                    self.end_load();
                 }
             }
             AppEvent::HomeLoaded(shelves) => {
@@ -343,6 +364,9 @@ impl AppState {
                 self.end_load();
             }
             AppEvent::ArtistTracksLoaded { id, name, tracks } => {
+                if self.pane == Pane::Artists {
+                    self.focus = Focus::Main;
+                }
                 self.open_artist = Some((id, name));
                 self.artist_tracks = tracks;
                 self.selected = 0;
@@ -364,12 +388,19 @@ impl AppState {
                 self.end_load();
             }
             AppEvent::SearchResults { query, tracks } => {
-                // Ignore results for a query the user has already moved past.
-                if query == self.search_query {
+                // Even a superseded query completes one outstanding request.
+                self.end_load();
+                let current = if self.artist_search_active {
+                    &self.saved_song_query
+                } else {
+                    &self.search_query
+                };
+                if &query == current {
                     self.search_results = tracks;
-                    self.selected = 0;
-                    self.scroll_offset = 0;
-                    self.end_load();
+                    if self.pane == Pane::Search {
+                        self.selected = 0;
+                        self.scroll_offset = 0;
+                    }
                 }
             }
 
@@ -441,6 +472,7 @@ impl AppState {
                 self.push_toast(ToastKind::Error, &message, self.elapsed_ms);
             }
 
+            AppEvent::DownloadFailed(m) => self.push_toast(ToastKind::Error, &m, self.elapsed_ms),
             AppEvent::Error(m) => {
                 self.end_load();
                 self.push_toast(ToastKind::Error, &m, self.elapsed_ms);
@@ -450,12 +482,43 @@ impl AppState {
     }
 
     fn apply_input(&mut self, a: InputAction) {
+        if a == InputAction::ToggleRomanization
+            && matches!(self.modal, None | Some(Modal::Lyrics { .. }))
+        {
+            self.lyrics.romanized = !self.lyrics.romanized;
+            let label = if self.lyrics.romanized {
+                "Romanized lyrics"
+            } else {
+                "Original lyrics"
+            };
+            self.push_toast(ToastKind::Info, label, self.elapsed_ms);
+            return;
+        }
         // A modal owns the keyboard while it is open. Note `Quit` is absent:
         // inside a prompt the keymap resolves `q` to `Char('q')`, and a confirm
         // must be answered or cancelled rather than quit out of.
         if let Some(modal) = self.modal.as_mut() {
             match (modal, a) {
                 (_, InputAction::Cancel) => self.modal = None,
+                (Modal::Help, InputAction::OpenHelp) => self.modal = None,
+                (
+                    Modal::Help,
+                    InputAction::NextPane
+                    | InputAction::Right
+                    | InputAction::Down
+                    | InputAction::PageDown
+                    | InputAction::ScrollDown,
+                ) => self.help_page += 1,
+                (
+                    Modal::Help,
+                    InputAction::PrevPane
+                    | InputAction::Left
+                    | InputAction::Up
+                    | InputAction::PageUp
+                    | InputAction::ScrollUp,
+                ) => self.help_page -= 1,
+                (Modal::Help, InputAction::Home) => self.help_page = 0,
+                (Modal::Help, InputAction::End) => self.help_page = -1,
                 (Modal::Prompt { value, .. }, InputAction::Char(c)) => value.push(c),
                 (
                     Modal::PickPlaylist {
@@ -746,16 +809,16 @@ impl AppState {
                 }
             }
             InputAction::ToggleVisual => self.toggle_visual(),
-            InputAction::OpenHelp => self.modal = Some(Modal::Help),
+            InputAction::OpenHelp => {
+                self.help_page = 0;
+                self.modal = Some(Modal::Help);
+            }
             InputAction::OpenSearch => {
                 // In the Artists pane, `S` searches *artists* and keeps the
                 // results in that pane — the library list holds only the artists
                 // you follow, so without this there is no way to reach any other.
                 if self.pane == Pane::Artists {
-                    self.close_open_artist();
-                    self.artist_search_active = true;
-                    self.focus = Focus::SearchInput;
-                    self.search_cursor = self.search_query.len();
+                    self.begin_artist_search();
                     return;
                 }
                 self.set_pane(Pane::Search);
@@ -797,7 +860,7 @@ impl AppState {
                 if self.close_open_playlist()
                     || self.close_open_artist()
                     || self.close_open_album()
-                    || self.close_artist_search()
+                    || (!self.guest && self.close_artist_search())
                 {
                     // Stay in the list: the user is navigating it, not leaving it.
                 } else {
@@ -922,7 +985,7 @@ impl AppState {
     pub fn input_focus(&self) -> Focus {
         match self.modal {
             Some(Modal::Prompt { .. }) | Some(Modal::Confirm { .. }) => Focus::SearchInput,
-            Some(Modal::PickPlaylist { .. }) | Some(Modal::Lyrics { .. }) => Focus::Main,
+            Some(Modal::PickPlaylist { .. } | Modal::Lyrics { .. } | Modal::Help) => Focus::Main,
             _ => self.focus,
         }
     }
@@ -1070,6 +1133,9 @@ impl AppState {
             Pane::Albums if self.open_album.is_some() => "No songs in this album",
             Pane::Albums => "No saved albums",
             Pane::Artists if self.open_artist.is_some() => "No tracks for this artist",
+            Pane::Artists if self.artist_search_active && self.search_query.trim().is_empty() => {
+                "Type an artist name to search YouTube Music"
+            }
             Pane::Artists if self.artist_search_active => "No artists found",
             Pane::Artists => "No followed artists — press S to search",
             Pane::Search if self.search_query.trim().is_empty() => "Type to search YouTube Music",
@@ -1388,6 +1454,19 @@ impl AppState {
         }
     }
 
+    pub fn begin_artist_search(&mut self) {
+        self.close_open_artist();
+        if !self.artist_search_active {
+            self.saved_song_query = std::mem::take(&mut self.search_query);
+            self.artist_search_active = true;
+            self.artists.clear();
+            self.selected = 0;
+            self.scroll_offset = 0;
+        }
+        self.focus = Focus::SearchInput;
+        self.search_cursor = self.search_query.len();
+    }
+
     /// Leave artist search so the next load restores followed artists.
     /// Returns false when no search was active.
     pub fn close_artist_search(&mut self) -> bool {
@@ -1396,8 +1475,8 @@ impl AppState {
         }
         self.artist_search_active = false;
         self.artists.clear();
-        self.search_query.clear();
-        self.search_cursor = 0;
+        self.search_query = std::mem::take(&mut self.saved_song_query);
+        self.search_cursor = self.search_query.len();
         self.selected = 0;
         self.scroll_offset = 0;
         self.focus = Focus::Main;
@@ -1653,10 +1732,12 @@ impl AppState {
         self.focus_list();
     }
 
-    /// Where a non-guest session lands its focus for the current pane: the
-    /// query field on Search, the list everywhere else. Mirrors `goto_source`
-    /// so startup behaves like pressing the start pane's number key.
+    /// Guests search public artist pages instead of loading followed artists.
     pub fn focus_list(&mut self) {
+        if self.guest && self.pane == Pane::Artists {
+            self.begin_artist_search();
+            return;
+        }
         self.focus = if self.pane == Pane::Search {
             // Otherwise letters would scroll instead of typing a query.
             Focus::SearchInput
@@ -1671,6 +1752,9 @@ impl AppState {
         }
         // Artists borrows Search's query buffer, so restore it when leaving.
         if self.pane == Pane::Artists && p != Pane::Artists {
+            if self.guest {
+                self.close_open_artist();
+            }
             self.close_artist_search();
         }
         self.pane = p;
@@ -1686,6 +1770,10 @@ impl AppState {
     }
 
     pub fn push_toast(&mut self, kind: ToastKind, text: &str, now_ms: u64) {
+        // A mode switch only describes the current state. Repeated messages
+        // refresh their timer without hiding distinct failures.
+        self.toasts
+            .retain(|old| old.kind != kind || (kind != ToastKind::Info && old.text != text));
         self.toasts.push(Toast {
             kind,
             text: text.to_owned(),
@@ -2124,7 +2212,12 @@ mod tests {
         state.apply_input(InputAction::NextPane);
         assert_eq!(state.pane, Pane::Downloads);
         state.apply_input(InputAction::NextPane);
+        assert_eq!(state.pane, Pane::Artists);
+        assert_eq!(state.focus, Focus::SearchInput);
+        state.apply_input(InputAction::NextPane);
         assert_eq!(state.pane, Pane::Search);
+        state.apply_input(InputAction::PrevPane);
+        assert_eq!(state.pane, Pane::Artists);
         state.apply_input(InputAction::PrevPane);
         assert_eq!(state.pane, Pane::Downloads);
         state.apply_input(InputAction::PrevPane);
@@ -2279,6 +2372,34 @@ mod tests {
 
         assert_eq!(s.focus, Focus::Main);
         assert_eq!(s.queue_index_of_selected(), Some(1));
+    }
+
+    #[test]
+    fn superseded_searches_finish_without_replacing_the_current_results() {
+        let mut s = AppState {
+            search_query: "latest".into(),
+            ..Default::default()
+        };
+        s.begin_load();
+        s.begin_load();
+        s.begin_load();
+        s.apply(AppEvent::SearchResults {
+            query: "latest".into(),
+            tracks: vec![Track::stub("v1", "Result")],
+        });
+        s.apply(AppEvent::SearchResults {
+            query: "old".into(),
+            tracks: vec![],
+        });
+        s.apply(AppEvent::DownloadFailed("unrelated".into()));
+        assert!(s.loading);
+        assert_eq!(s.in_flight_loads, 1);
+        s.apply(AppEvent::ArtistSearchResults {
+            query: "older".into(),
+            artists: vec![],
+        });
+        assert!(!s.loading);
+        assert_eq!(s.search_results[0].title, "Result");
     }
 
     #[test]

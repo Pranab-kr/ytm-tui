@@ -2,7 +2,9 @@
 
 use crate::{
     app::AppState,
-    theme::Theme,
+    event::InputAction,
+    keymap::KeyMap,
+    theme::{Theme, blend},
     util::text::{display_width, truncate_to_width},
 };
 use ratatui::{
@@ -10,7 +12,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Paragraph},
 };
 use ytm_player::player::{PlaybackState, RepeatMode};
 
@@ -52,12 +54,16 @@ pub fn bar_span(w: usize, s: &AppState) -> (usize, usize) {
     let (times, tail, flags) = chrome_parts(s);
     // Columns, not bytes: the flag glyphs are multi-byte but one column wide.
     let chrome = display_width(&times) + display_width(&tail) + display_width(&flags);
-    (display_width(&times), w.saturating_sub(chrome))
+    let extra = if w >= 100 { WIDE_EXTRA } else { 0 };
+    (
+        display_width(&times) + if w >= 100 { 2 } else { 0 },
+        w.saturating_sub(chrome + extra),
+    )
 }
 
-fn bar_width(w: usize, s: &AppState) -> usize {
-    bar_span(w, s).1
-}
+// Two columns of padding per side, a volume meter and its gap.
+const METER: usize = 8;
+const WIDE_EXTRA: usize = 4 + METER + 2;
 
 /// Which second a click at column `col` of the progress row means. `None` when
 /// the click misses the bar, or when nothing is playing and there is no duration
@@ -98,7 +104,38 @@ pub fn progress_bar(ratio: f64, width: usize) -> String {
     s
 }
 
-pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
+fn controls(km: &KeyMap, t: &Theme, playing: bool) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (action, label) in [
+        (InputAction::PrevTrack, "Prev"),
+        (
+            InputAction::TogglePause,
+            if playing { "Pause" } else { "Play" },
+        ),
+        (InputAction::NextTrack, "Next"),
+    ] {
+        if let Some(key) = km.shortcut(action) {
+            spans.push(Span::styled(
+                format!(" {key} "),
+                Style::default().bg(t.bg_sel).fg(t.accent),
+            ));
+            spans.push(Span::styled(
+                format!(" {label}  "),
+                Style::default().fg(t.fg),
+            ));
+        }
+    }
+    Line::from(spans)
+}
+
+pub fn draw(
+    f: &mut Frame,
+    area: Rect,
+    s: &AppState,
+    t: &Theme,
+    km: &KeyMap,
+    right_divider: Option<u16>,
+) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -120,36 +157,36 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
 
     let w = area.width as usize;
 
-    // Full width: a rule stopping at the sidebar reads as part of the list. The
-    // sidebar divider continues through the margin row and meets it in a
-    // `\u{2534}` junction — abutting lines read as two lines, not one frame.
-    let div = crate::render::sidebar_width_for(area.width) as usize;
+    // Continue both pane dividers through the margin to the transport rule.
+    let div = crate::render::sidebar_width_for(area.width);
+    let rule_style = Style::default().fg(t.divider());
     if area.height > RULE_ROW {
-        let mut rule: String = "\u{2500}".repeat(w);
-        if div > 0 && w > div {
-            rule = rule
-                .chars()
-                .enumerate()
-                .map(|(i, c)| if i == div { '\u{2534}' } else { c })
-                .collect();
-        }
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                rule,
-                Style::default().fg(t.fg_dim),
-            ))),
-            rows[RULE_ROW as usize],
-        );
-        // Only the divider crosses the margin; the list side stays empty, which
-        // is the breathing room the gap is for.
-        if div > 0 && w > div {
+        let rule = rows[RULE_ROW as usize];
+        f.render_widget(Paragraph::new("─".repeat(w)).style(rule_style), rule);
+        if div > 0 {
             f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::raw(" ".repeat(div)),
-                    Span::styled("\u{2502}", Style::default().fg(t.fg_dim)),
-                ])),
-                rows[0],
+                Block::default().style(Style::default().bg(t.surface())),
+                Rect::new(area.x, area.y, div, 1),
             );
+        }
+        for x in [(div > 0).then_some(area.x + div), right_divider]
+            .into_iter()
+            .flatten()
+        {
+            f.render_widget(Span::styled("│", rule_style), Rect::new(x, area.y, 1, 1));
+            f.render_widget(Span::styled("┴", rule_style), Rect::new(x, rule.y, 1, 1));
+        }
+    }
+
+    let wide = w >= 100;
+    let mut title_area = rows[TITLE_ROW as usize];
+    if wide {
+        title_area.x += 2;
+        title_area.width -= 4;
+        if s.now_playing.is_some() {
+            let hints = controls(km, t, s.playback == PlaybackState::Playing);
+            title_area.width = title_area.width.saturating_sub(hints.width() as u16 + 2);
+            f.render_widget(hints.right_aligned(), rows[TITLE_ROW as usize]);
         }
     }
 
@@ -161,24 +198,43 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
         )),
         Some(track) => {
             // Single-width glyphs across Windows Terminal, ConHost, and Linux terminals.
-            let glyph = match s.playback {
-                PlaybackState::Playing => "\u{25B6}",
-                PlaybackState::Paused => "\u{2016}",
-                PlaybackState::Loading => "\u{22EF}",
-                PlaybackState::Stopped => "\u{25A0}",
+            let (glyph, label) = match s.playback {
+                PlaybackState::Playing => ("▶", "PLAYING"),
+                PlaybackState::Paused => ("‖", "PAUSED"),
+                PlaybackState::Loading => ("⋯", "LOADING"),
+                PlaybackState::Stopped => ("■", "STOPPED"),
             };
-            let prefix_w = 2; // glyph + space
+            let color = if s.playback == PlaybackState::Playing {
+                t.success
+            } else {
+                t.accent
+            };
+            let prefix = if wide {
+                format!(" {glyph} {label} ")
+            } else {
+                glyph.to_owned()
+            };
+            let prefix_w = display_width(&prefix) + 1;
+            let badge = if wide {
+                Style::default()
+                    .fg(t.bg_sel)
+                    .bg(color)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color)
+            };
             let sep = " \u{2014} ";
             let sep_w = display_width(sep);
             let artist_raw = track.artist_display();
-            let avail = w.saturating_sub(prefix_w + sep_w);
+            let avail = usize::from(title_area.width).saturating_sub(prefix_w + sep_w);
             let title_budget =
                 (avail * 3 / 5).max(avail.saturating_sub(display_width(&artist_raw)));
             let title = truncate_to_width(&track.title, title_budget);
             let artist_budget = avail.saturating_sub(display_width(&title));
             let artist = truncate_to_width(&artist_raw, artist_budget);
             Line::from(vec![
-                Span::styled(format!("{glyph} "), Style::default().fg(t.accent)),
+                Span::styled(prefix, badge),
+                Span::raw(" "),
                 Span::styled(
                     title,
                     Style::default()
@@ -190,7 +246,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
             ])
         }
     };
-    f.render_widget(Paragraph::new(line), rows[TITLE_ROW as usize]);
+    f.render_widget(Paragraph::new(line), title_area);
 
     // Row 2: elapsed, bar, duration, then the mode flags.
     let pos = s.position.as_secs();
@@ -202,17 +258,46 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     };
 
     let (times, tail, _) = chrome_parts(s);
-    let bar_w = bar_width(w, s);
+    let (start, bar_w) = bar_span(w, s);
     let mut spans = vec![
-        Span::styled(times, Style::default().fg(t.fg_dim)),
-        Span::styled(progress_bar(ratio, bar_w), Style::default().fg(t.accent)),
+        Span::raw(if wide { "  " } else { "" }),
+        Span::styled(times, Style::default().fg(t.accent)),
+        Span::styled("─".repeat(bar_w), rule_style),
         Span::styled(tail, Style::default().fg(t.fg_dim)),
     ];
     spans.extend(flag_spans(s, t));
+    if wide {
+        let volume = if s.muted {
+            0.0
+        } else {
+            f64::from(s.volume) / 100.0
+        };
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            progress_bar(volume, METER),
+            Style::default().bg(t.divider()).fg(t.accent),
+        ));
+    }
     f.render_widget(
         Paragraph::new(Line::from(spans)),
         rows[PROGRESS_ROW as usize],
     );
+
+    // Color only the played portion. Keep a visible thumb even at the start.
+    let progress = rows[PROGRESS_ROW as usize];
+    if !progress.is_empty() && dur != 0 && bar_w != 0 {
+        let thumb = ((ratio * bar_w as f64).round() as usize).min(bar_w - 1);
+        let buf = f.buffer_mut();
+        for i in 0..=thumb {
+            let cell = &mut buf[(progress.x + (start + i) as u16, progress.y)];
+            if i == thumb {
+                cell.set_symbol("●").set_fg(t.fg_bright);
+            } else {
+                cell.set_symbol("━")
+                    .set_fg(blend(t.accent, t.success, i as f32 / thumb as f32));
+            }
+        }
+    }
 }
 
 /// The mode flags as separately styled spans: shuffle, repeat, and volume. The
@@ -433,6 +518,35 @@ mod tests {
             duration: TrackDuration::from_secs(120),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_drawn_thumb_matches_seek_geometry_at_both_layout_sizes() {
+        let state = AppState {
+            position: TrackDuration::from_secs(60),
+            shuffle: true,
+            repeat: RepeatMode::One,
+            ..playing_two_minutes()
+        };
+        for width in [80, 99, 100, 140, 209] {
+            let rows = buffer_rows(&state, width, 30);
+            let progress = rows.last().unwrap();
+            let thumb = progress.chars().position(|c| c == '●').unwrap();
+            let secs = seek_target_secs(width.into(), thumb, &state).unwrap();
+            assert!(secs.abs_diff(60) <= 1);
+            let (start, len) = bar_span(width.into(), &state);
+            assert_eq!(progress.chars().nth(start), Some('━'));
+            assert_eq!(progress.chars().nth(start + len - 1), Some('─'));
+            assert_eq!(progress.chars().nth(start + len), Some(' '));
+        }
+    }
+
+    #[test]
+    fn transport_hints_follow_key_overrides_and_playback() {
+        let km = KeyMap::from_toml_str("toggle_pause = \"P\"").unwrap();
+        let hints = controls(&km, &Theme::default(), false).to_string();
+        assert!(hints.contains(" P  Play"));
+        assert!(!hints.contains("space"));
     }
 
     #[test]

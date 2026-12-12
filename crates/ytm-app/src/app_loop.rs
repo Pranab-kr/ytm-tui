@@ -71,6 +71,7 @@ pub struct ReloadedConfig {
     pub theme_file: Option<std::path::PathBuf>,
     pub auto_reload_theme: bool,
     pub lyrics: bool,
+    pub romanize_lyrics: bool,
     pub normalize: bool,
     pub gapless: bool,
     pub autoplay: bool,
@@ -202,6 +203,7 @@ pub fn reload_config(text: &str) -> color_eyre::Result<ReloadedConfig> {
         theme_file,
         auto_reload_theme: cfg.ui.auto_reload_theme,
         lyrics: cfg.ui.lyrics,
+        romanize_lyrics: cfg.ui.romanize_lyrics,
         normalize: cfg.playback.normalize,
         gapless: cfg.playback.gapless,
         autoplay: cfg.playback.autoplay,
@@ -246,8 +248,7 @@ pub fn editor_command() -> Option<String> {
 }
 
 /// What a guest is told at startup, and again if a cookie turns out to be dead.
-pub const GUEST_NOTICE: &str =
-    "guest mode — search and queue are available; set auth.cookie_file for your library";
+pub const GUEST_NOTICE: &str = "guest mode — search songs and artists, sign in for your library";
 
 /// What an offline session is told at startup. Deliberately not an error: the
 /// cached library and downloads still play, and a transport dump is not
@@ -261,7 +262,16 @@ fn source_ready(state: &mut AppState, authenticated: bool) {
     state.guest = !authenticated;
     // A source exists, so whatever the last attempt said, there is a connection.
     state.offline = false;
-    if !state.guest || !state.pane.requires_auth() {
+    if !state.guest {
+        return;
+    }
+    if state.pane == Pane::Artists {
+        if !state.artist_search_active {
+            state.begin_artist_search();
+        }
+        return;
+    }
+    if !state.pane.requires_auth() {
         return;
     }
     // Cleared before the pane changes: these came from the cache, and they are
@@ -393,7 +403,7 @@ fn try_spawn(
                                 let _ = tx.send(AppEvent::DownloadedTrackSaved(track));
                             }
                             Err(e) => {
-                                let _ = tx.send(AppEvent::Error(format!(
+                                let _ = tx.send(AppEvent::DownloadFailed(format!(
                                     "Download failed for \"{}\": {}",
                                     track.title, e
                                 )));
@@ -456,7 +466,7 @@ fn try_spawn(
             && let Ok(tracks) = cache.load_playlist_tracks(&id)
             && !tracks.is_empty()
         {
-            state.end_load();
+            // The EnqueueTracks handler finishes the load for both cache and network.
             let where_to = if play_next {
                 "playing next"
             } else {
@@ -1433,7 +1443,7 @@ pub fn dispatch_input(
             {
                 Some(Task::OpenArtist { id, name })
             } else {
-                pane_task(state.pane)
+                pane_task(state)
             };
             return start(state, task?);
         }
@@ -1478,7 +1488,7 @@ pub fn dispatch_input(
         // A number key or Tab/Shift+Tab switches pane, so the new pane loads its rows.
         A::GoTo(n) => {
             state.apply(AppEvent::Input(A::GoTo(n)));
-            if let Some(task) = pane_task(state.pane) {
+            if let Some(task) = pane_task(state) {
                 return start(state, task);
             }
         }
@@ -1486,7 +1496,7 @@ pub fn dispatch_input(
             let prev = state.pane;
             state.apply(AppEvent::Input(action));
             if state.pane != prev
-                && let Some(task) = pane_task(state.pane)
+                && let Some(task) = pane_task(state)
             {
                 return start(state, task);
             }
@@ -1535,7 +1545,7 @@ fn handle_click_outcome(
                 return ClickOutcome::Missed;
             }
             state.apply(AppEvent::Input(InputAction::GoTo(n)));
-            ClickOutcome::SwitchedPane(pane_task(state.pane))
+            ClickOutcome::SwitchedPane(pane_task(state))
         }
         ClickTarget::Row(offset) => {
             let len = state.list_len();
@@ -1593,12 +1603,13 @@ fn handle_click(
 /// The fetch a pane needs to fill itself, or `None` when it has nothing to load.
 /// Queue is local state owned by the actor and Search waits for a query — a fetch
 /// for either would be a request the user never made.
-fn pane_task(pane: Pane) -> Option<Task> {
-    Some(match pane {
+fn pane_task(state: &AppState) -> Option<Task> {
+    Some(match state.pane {
         Pane::Home => Task::LoadHome,
         Pane::Playlists => Task::LoadPlaylists,
         Pane::Songs => Task::LoadSongs,
         Pane::Albums => Task::LoadAlbums,
+        Pane::Artists if state.guest || state.artist_search_active => return None,
         Pane::Artists => Task::LoadArtists,
         Pane::Downloads => Task::LoadDownloads,
         Pane::Search | Pane::Queue => return None,
@@ -1611,14 +1622,22 @@ fn pane_task(pane: Pane) -> Option<Task> {
 pub fn note_search_input(d: &mut SearchDebounce, state: &AppState, now_ms: u64) {
     // The Artists pane has its own search field, so typing there must debounce
     // too — otherwise the query built up and nothing was ever sent.
-    if state.pane == Pane::Search || (state.pane == Pane::Artists && state.artist_search_active) {
+    if state.search_row_visible() {
         d.note_input(&state.search_query, now_ms);
+    } else {
+        d.note_input("", now_ms);
     }
 }
 
 /// Call on every tick. Returns a search to run once typing has settled.
 pub fn search_tick(d: &mut SearchDebounce, state: &mut AppState, now_ms: u64) -> Option<Task> {
+    if !state.search_row_visible() {
+        return None;
+    }
     let q = d.should_fire(now_ms)?;
+    if q != state.search_query {
+        return None;
+    }
     // Which search fired depends on where the field is: the Artists pane's own
     // field looks for artists, and sending its query to `search_songs` would
     // fill the artist list with tracks.
@@ -1639,6 +1658,60 @@ fn send(player: &impl Player, cmd: PlayerCommand) {
     }
 }
 
+/// Keep the selected static colors intact while the cover controls the screen.
+/// Going back to a cached track needs no new ArtLoaded event.
+struct SessionTheme {
+    name: String,
+    colors: Theme,
+    adaptive: bool,
+    light: bool,
+}
+
+impl SessionTheme {
+    fn new(name: String, colors: Theme) -> Self {
+        let auto = crate::config::auto_theme_name();
+        let light = auto == "dawn";
+        let adaptive = name == "adaptive";
+        Self {
+            name: if adaptive { auto } else { name },
+            colors: if adaptive {
+                Theme::adaptive_base(light)
+            } else {
+                colors
+            },
+            adaptive,
+            light,
+        }
+    }
+
+    fn current_name(&self) -> &str {
+        if self.adaptive {
+            "adaptive"
+        } else {
+            &self.name
+        }
+    }
+
+    fn cycle(&mut self, custom: Option<Theme>) {
+        let next = Theme::next_preset_with_custom(self.current_name(), custom.is_some());
+        self.adaptive = next == "adaptive";
+        if !self.adaptive {
+            self.name = next.into();
+            self.colors = Theme::preset(next).or(custom).unwrap_or_default();
+        }
+    }
+
+    fn for_track(&self, state: &AppState, art: &ytm_tui::widgets::art::ArtCache) -> Theme {
+        if !self.adaptive {
+            return self.colors;
+        }
+        state
+            .art_url()
+            .and_then(|url| art.palette(&url))
+            .unwrap_or_else(|| Theme::adaptive_base(self.light))
+    }
+}
+
 /// Run until the user quits. Event-driven with dirty-flag rendering so idle CPU
 /// stays near zero; nothing here awaits slow network, SQLite, or decode I/O (NFR-2).
 #[allow(clippy::too_many_arguments)]
@@ -1652,7 +1725,7 @@ pub async fn run(
     player: impl Player,
     mut player_events: mpsc::UnboundedReceiver<ytm_player::player::PlayerEvent>,
     mut keymap: KeyMap,
-    mut theme: Theme,
+    theme: Theme,
     cache_reader: Option<ytm_core::cache::Cache>,
     cache_writer: Option<std::sync::mpsc::Sender<CacheWork>>,
     mut art: ytm_tui::widgets::art::ArtCache,
@@ -1671,7 +1744,7 @@ pub async fn run(
         mouse_enabled,
         mut autoplay,
         config_path,
-        mut theme_name,
+        theme_name,
         mut custom_theme,
         mut theme_file,
         mut auto_reload_theme,
@@ -1700,11 +1773,10 @@ pub async fn run(
     let mut last_click: Option<(usize, u64)> = None;
     let mut term_area: ratatui::layout::Rect = terminal.size()?.into();
     let mut last_spinner_step: u64 = 0;
-    // Per-session lyrics cache (Sonora #3) and last cover image for adaptive theme (Sonora #4).
+    // Per-session lyrics and theme selection.
     let mut lyrics_cache: HashMap<ytm_core::VideoId, Option<ytm_core::lyrics::Lyrics>> =
         HashMap::new();
-    let mut last_cover_image: Option<(String, Arc<image::DynamicImage>)> = None;
-    let terminal_is_light = crate::config::auto_theme_name() == "dawn";
+    let mut theme = SessionTheme::new(theme_name, theme);
 
     // Draw initial cached frame immediately (NFR-1).
     state.viewport_rows = ytm_tui::render::list_rows_for(
@@ -1713,7 +1785,8 @@ pub async fn run(
         state.filter_row_visible(),
         state.column_header_visible(),
     );
-    terminal.draw(|f| ytm_tui::render::render(f, &state, &theme, &keymap, &mut art))?;
+    let colors = theme.for_track(&state, &art);
+    terminal.draw(|f| ytm_tui::render::render(f, &state, &colors, &keymap, &mut art))?;
     state.begin_load();
 
     let mut source: Option<Arc<dyn MusicSource>> = None;
@@ -1729,7 +1802,8 @@ pub async fn run(
                 state.filter_row_visible(),
                 state.column_header_visible(),
             );
-            terminal.draw(|f| ytm_tui::render::render(f, &state, &theme, &keymap, &mut art))?;
+            let colors = theme.for_track(&state, &art);
+            terminal.draw(|f| ytm_tui::render::render(f, &state, &colors, &keymap, &mut art))?;
             dirty = false;
         }
 
@@ -1817,6 +1891,7 @@ pub async fn run(
                                 ) {
                                     ClickOutcome::SwitchedPane(task) => {
                                         dirty = true;
+                                        note_search_input(&mut debounce, &state, state.elapsed_ms);
                                         if let Some(task) = task
                                             && let Some(t) = start(&mut state, task)
                                         {
@@ -1919,26 +1994,15 @@ pub async fn run(
                         if let Some(a) = action {
                             dirty = true;
                             match a {
-                                InputAction::CycleTheme if state.modal.is_none() => {
-                                    theme_name = ytm_tui::theme::Theme::next_preset_with_custom(
-                                        &theme_name,
-                                        custom_theme.is_some(),
-                                    )
-                                    .to_owned();
-                                    theme = if theme_name == "custom" {
-                                        custom_theme.unwrap_or_default()
-                                    } else if theme_name == "adaptive" {
-                                        if let Some((_, img)) = &last_cover_image {
-                                            Theme::adaptive_from_image(img, terminal_is_light)
-                                        } else {
-                                            Theme::preset("adaptive").unwrap_or_default()
-                                        }
+                                InputAction::CycleTheme | InputAction::ToggleAdaptive if state.modal.is_none() => {
+                                    if a == InputAction::ToggleAdaptive {
+                                        theme.adaptive = !theme.adaptive;
                                     } else {
-                                        Theme::preset(&theme_name).unwrap_or_default()
-                                    };
+                                        theme.cycle(custom_theme);
+                                    }
                                     state.push_toast(
                                         ToastKind::Info,
-                                        &format!("theme: {theme_name}"),
+                                        &format!("theme: {}", theme.current_name()),
                                         state.elapsed_ms,
                                     );
                                 }
@@ -2003,14 +2067,14 @@ pub async fn run(
                                     ) {
                                         Ok(Some(reloaded)) => {
                                             keymap = reloaded.keymap;
-                                            theme = reloaded.theme;
-                                            theme_name = reloaded.theme_name;
+                                            theme = SessionTheme::new(reloaded.theme_name, reloaded.theme);
                                             behaviour = reloaded.behaviour;
                                             custom_theme = reloaded.custom_theme;
                                             theme_file = reloaded.theme_file;
                                             auto_reload_theme = reloaded.auto_reload_theme;
                                             autoplay = reloaded.autoplay;
                                             state.lyrics.visible = reloaded.lyrics;
+                                            state.lyrics.romanized = reloaded.romanize_lyrics;
                                             if state.lyrics.visible {
                                                 ensure_panel_lyrics_loaded(
                                                     &mut state,
@@ -2027,14 +2091,6 @@ pub async fn run(
                                                 &player,
                                                 PlayerCommand::SetGapless(reloaded.gapless),
                                             );
-                                            if theme_name == "adaptive"
-                                                && let Some((_, img)) = &last_cover_image
-                                            {
-                                                theme = Theme::adaptive_from_image(
-                                                    img,
-                                                    terminal_is_light,
-                                                );
-                                            }
                                             last_theme_mtime = theme_file
                                                 .as_ref()
                                                 .and_then(|p| std::fs::metadata(p).ok())
@@ -2208,8 +2264,8 @@ pub async fn run(
             Some((new_theme, mtime)) = theme_reload_rx.recv() => {
                 last_theme_mtime = Some(mtime);
                 custom_theme = Some(new_theme);
-                if theme_name == "custom" {
-                    theme = new_theme;
+                if theme.name == "custom" {
+                    theme.colors = new_theme;
                     state.push_toast(
                         ToastKind::Info,
                         "theme: custom (reloaded)",
@@ -2241,16 +2297,7 @@ pub async fn run(
                     match ae {
                         AppEvent::ArtFailed { url } => art.mark_failed(&url),
                         AppEvent::ArtLoaded { url, image } => {
-                            if state.art_url().as_deref() == Some(url.as_str()) {
-                                let shared = Arc::new(*image);
-                                if theme_name == "adaptive" {
-                                    theme = Theme::adaptive_from_image(&shared, terminal_is_light);
-                                }
-                                last_cover_image = Some((url.clone(), Arc::clone(&shared)));
-                                art.insert(&url, (*shared).clone());
-                            } else {
-                                art.insert(&url, *image);
-                            }
+                            art.insert(&url, *image, theme.light);
                         }
                         AppEvent::RowArtFailed { url } => art.mark_row_failed(&url),
                         AppEvent::RowArtLoaded { url, image } => art.insert_row(&url, *image),
@@ -2294,12 +2341,16 @@ pub async fn run(
                     Ok(src) => {
                         source_ready(&mut state, src.is_authenticated());
                         art.clear_failed();
-                        if let Some(task) = pane_task(state.pane) {
-                            spawn_task(task, src.clone(), app_tx.clone());
+                        source = Some(src);
+                        if let Some(task) = pane_task(&state) {
+                            // Downloads reads the local cache, including on initial startup.
+                            try_spawn(
+                                task, &source, &app_tx, &mut state, cache_reader.as_ref(),
+                                storage.as_ref(), cookie_file.as_deref(), cache_writer.as_ref(),
+                            );
                         } else {
                             state.end_load();
                         }
-                        source = Some(src);
                     }
                     Err(e) => {
                         source_failed(&mut state, &e);
@@ -2339,7 +2390,7 @@ pub async fn run(
                         }
                     });
                 }
-                if let Some(task) = search_tick(&mut debounce, &mut state, now_ms) {
+                if !pending_first_fetch && let Some(task) = search_tick(&mut debounce, &mut state, now_ms) {
                     dirty = true;
                     try_spawn(
                         task,
@@ -2352,7 +2403,7 @@ pub async fn run(
                         cache_writer.as_ref(),
                     );
                 }
-                if art.is_enabled()
+                if (art.is_enabled() || theme.adaptive)
                     && let Some(url) = art_tick(&mut art, &state)
                 {
                     spawn_art_fetch(
@@ -3144,6 +3195,85 @@ mod tests {
         source_ready(&mut state, false);
         assert!(state.guest);
         assert!(state.toasts.is_empty());
+    }
+
+    #[test]
+    fn guest_artists_search_opens_tracks_without_loading_a_library() {
+        let (_, player) = deps();
+        let mut state = AppState {
+            pane: Pane::Search,
+            focus: Focus::SearchInput,
+            guest: true,
+            search_query: "song".into(),
+            ..Default::default()
+        };
+        let mut debounce = SearchDebounce::default();
+        let dispatch = |a, state: &mut AppState| dispatch_input(a, state, &*player, &beh());
+        assert_eq!(dispatch(InputAction::PrevPane, &mut state), None);
+        assert_eq!(state.pane, Pane::Artists);
+        assert!(state.search_row_visible());
+        assert_eq!(state.focus, Focus::SearchInput);
+        assert!(state.search_query.is_empty());
+        assert!(!state.loading);
+        dispatch(InputAction::Char('A'), &mut state);
+        note_search_input(&mut debounce, &state, 10);
+        assert_eq!(
+            search_tick(&mut debounce, &mut state, 500),
+            Some(Task::SearchArtists("A".into()))
+        );
+        let id = ytm_core::ArtistId::from("UC1");
+        state.apply(AppEvent::ArtistSearchResults {
+            query: "A".into(),
+            artists: vec![ytm_core::Artist {
+                id: id.clone(),
+                name: "Artist".into(),
+                thumbnail_url: None,
+                subscribers: None,
+            }],
+        });
+        assert!(!state.loading);
+        assert_eq!(
+            dispatch(InputAction::Confirm, &mut state),
+            Some(Task::OpenArtist {
+                id: id.clone(),
+                name: "Artist".into()
+            })
+        );
+        state.apply(AppEvent::ArtistTracksLoaded {
+            id,
+            name: "Artist".into(),
+            tracks: vec![ytm_core::Track::stub("1", "Track")],
+        });
+        assert_eq!(state.focus, Focus::Main);
+        assert!(!state.search_row_visible());
+        assert_eq!(state.selected_track().unwrap().title, "Track");
+        dispatch(InputAction::Left, &mut state);
+        assert_eq!(state.selected_artist().unwrap().name, "Artist");
+        assert_eq!(dispatch(InputAction::Refresh, &mut state), None);
+        dispatch(InputAction::GoTo(6), &mut state);
+        assert_eq!(state.search_query, "song");
+        assert_eq!(dispatch(InputAction::GoTo(5), &mut state), None);
+        assert_eq!(state.pane, Pane::Artists);
+        assert!(state.search_query.is_empty());
+    }
+
+    #[test]
+    fn guest_handshake_in_artists_replaces_cached_library_with_public_search() {
+        let mut s = AppState {
+            pane: Pane::Artists,
+            artists: vec![ytm_core::Artist {
+                id: "UC1".into(),
+                name: "Cached".into(),
+                thumbnail_url: None,
+                subscribers: None,
+            }],
+            ..Default::default()
+        };
+        source_ready(&mut s, false);
+        assert!(s.artists.is_empty());
+        assert_eq!(s.focus, Focus::SearchInput);
+        assert!(s.search_row_visible());
+        assert_eq!(pane_task(&s), None);
     }
 
     #[test]
@@ -4600,6 +4730,41 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_colors_follow_replays_and_ignore_late_art() {
+        let mut art = ytm_tui::widgets::art::ArtCache::disabled();
+        let mut theme = SessionTheme::new("gruvbox".into(), Theme::preset("gruvbox").unwrap());
+        let song = |url: &str| AppState {
+            now_playing: Some(ytm_core::Track {
+                thumbnail_url: Some(url.into()),
+                ..ytm_core::Track::stub(url, "T")
+            }),
+            ..Default::default()
+        };
+        let cover = |rgb| {
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(32, 32, image::Rgb(rgb)))
+        };
+        let first = song("https://example.com/a.jpg");
+        let second = song("https://example.com/b.jpg");
+        let original = theme.for_track(&first, &art);
+        theme.adaptive = true;
+        art.insert(
+            &second.art_url().unwrap(),
+            cover([10, 30, 210]),
+            theme.light,
+        );
+        let blue = theme.for_track(&second, &art);
+        art.insert(&first.art_url().unwrap(), cover([220, 40, 20]), theme.light);
+        assert_eq!(theme.for_track(&second, &art).accent, blue.accent);
+        assert_ne!(theme.for_track(&first, &art).accent, blue.accent);
+        assert_eq!(
+            theme.for_track(&AppState::default(), &art).bg,
+            Theme::adaptive_base(theme.light).bg
+        );
+        theme.adaptive = false;
+        assert_eq!(theme.for_track(&first, &art).accent, original.accent);
+    }
+
+    #[test]
     fn art_is_fetched_once_for_the_playing_track() {
         let mut art = ytm_tui::widgets::art::ArtCache::disabled();
         let s = AppState {
@@ -5500,7 +5665,7 @@ mod tests {
             None,
         );
 
-        assert!(!state.loading);
+        assert!(state.loading, "the queued completion still owns the load");
         let ev = rx.try_recv().unwrap();
         match ev {
             AppEvent::EnqueueTracks {

@@ -1,4 +1,4 @@
-//! Overlays: toasts bottom-right, modals centered.
+//! Overlays: toasts above playback, modals centered.
 
 use crate::{
     app::{AppState, ToastKind},
@@ -39,52 +39,47 @@ pub fn centered_rect(pct_x: u16, pct_y: u16, area: Rect) -> Rect {
         .split(h[1])[1]
 }
 
-/// Stack the newest toasts upward from the bottom-right, one row each. The newest
-/// are kept rather than the oldest: the last thing that happened is what the user is
-/// trying to understand.
+/// A compact, opaque stack at the foot of the main list. Severity is readable
+/// without color and each message is clipped by display width.
 pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
-    if area.width == 0 || area.height == 0 || s.toasts.is_empty() {
+    let available = area.width.saturating_sub(MARGIN * 2).min(78) as usize;
+    if available == 0 || area.height <= MARGIN {
         return;
     }
-
-    let max_w = area.width.saturating_sub(MARGIN * 2) as usize;
-    if max_w == 0 {
-        return;
-    }
-
-    // Newest first, so index 0 is the bottom row.
-    let visible: Vec<_> = s.toasts.iter().rev().take(MAX_VISIBLE).collect();
-
-    for (i, toast) in visible.iter().enumerate() {
-        let row = area.bottom().saturating_sub(MARGIN + 1 + i as u16);
-        // Off the top of a short frame: stop rather than wrapping around.
-        if row < area.top() {
+    for (i, toast) in s.toasts.iter().rev().take(MAX_VISIBLE).enumerate() {
+        if i as u16 + MARGIN >= area.height {
             break;
         }
-
-        let text = truncate_to_width(&toast.text, max_w);
-        let w = display_width(&text) as u16;
-        let rect = Rect {
-            x: area.right().saturating_sub(MARGIN + w),
-            y: row,
-            width: w,
-            height: 1,
+        let (badge, color) = match toast.kind {
+            ToastKind::Error => (" ! Error ", t.error),
+            ToastKind::Success => (" ✓ Done ", t.success),
+            ToastKind::Info => (" i ", t.accent),
         };
-
-        let color = match toast.kind {
-            ToastKind::Error => t.error,
-            ToastKind::Success => t.success,
-            ToastKind::Info => t.fg,
-        };
-        // Clear first: a toast sits over the list, and leftover glyphs
-        // underneath would read as part of the message.
-        f.render_widget(Clear, rect);
-        let style = if t.bg != Color::Reset {
-            Style::default().fg(color).bg(t.bg)
+        let badge = if available < 22 { "" } else { badge };
+        let pad = if available > 4 { " " } else { "" };
+        let max_text = available - display_width(badge) - 2 * pad.len();
+        let text = truncate_to_width(&toast.text.replace(['\n', '\r', '\t'], " "), max_text);
+        let width = (display_width(badge) + display_width(&text) + pad.len() * 2) as u16;
+        let rect = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.bottom() - 1 - MARGIN - i as u16,
+            width,
+            1,
+        );
+        let ink = if t.is_light() {
+            Color::White
         } else {
-            Style::default().fg(color)
+            Color::Rgb(16, 17, 22)
         };
-        f.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), rect);
+        let line = Line::from(vec![
+            Span::styled(badge, Style::default().bg(color).fg(ink).bold()),
+            Span::styled(
+                format!("{pad}{text}{pad}"),
+                Style::default().bg(t.bg_sel).fg(t.fg_bright).bold(),
+            ),
+        ]);
+        f.render_widget(Clear, rect);
+        f.render_widget(line, rect);
     }
 }
 
@@ -102,11 +97,14 @@ pub fn draw_spinner(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     };
     let throbber = throbber_widgets_tui::Throbber::default().throbber_style(style);
     let mut state = throbber_widgets_tui::ThrobberState::default();
-    // Wrap inside positive i8 range so the spinner never reverses/jumps after 12.7s.
-    state.calc_step(((s.elapsed_ms / 100) % 120) as i8);
-
-    let span = throbber.to_symbol_span(&state);
-    let w = display_width(&span.content) as u16;
+    // A zero step randomizes this widget. Use positive frame indices instead.
+    state.calc_step(1 + ((s.elapsed_ms / 100) % 120) as i8);
+    let mut line = Line::from(throbber.to_symbol_span(&state));
+    // An empty list already displays its own loading message.
+    if area.width >= 11 && s.list_len() != 0 {
+        line.push_span(Span::styled("Loading", style.fg(t.fg_dim)));
+    }
+    let w = line.width() as u16;
     let rect = Rect {
         x: area.right().saturating_sub(w),
         y: area.top(),
@@ -114,7 +112,7 @@ pub fn draw_spinner(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
         height: 1,
     };
     f.render_widget(Clear, rect);
-    f.render_widget(Paragraph::new(Line::from(span)), rect);
+    f.render_widget(Paragraph::new(line), rect);
 }
 
 #[cfg(test)]
@@ -164,6 +162,56 @@ mod tests {
         let area = Rect::new(0, 0, 4, 3);
         let r = centered_rect(90, 90, area);
         assert!(r.width <= 4 && r.height <= 3, "got {r:?}");
+    }
+
+    #[test]
+    fn switching_lyrics_replaces_the_previous_notice_and_keeps_errors() {
+        use crate::event::{AppEvent, InputAction};
+        let mut s = AppState::default();
+        s.push_toast(ToastKind::Error, "Network timeout", 0);
+        for _ in 0..3 {
+            s.apply(AppEvent::Input(InputAction::ToggleRomanization));
+        }
+        let text = text_of(&s);
+        assert!(text.contains("Network timeout"));
+        assert_eq!(text.matches("Original lyrics").count(), 1);
+        assert!(!text.contains("Romanized lyrics"));
+    }
+
+    #[test]
+    fn notices_stay_inside_the_list_and_leave_the_lyrics_column_clear() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut s = AppState::default();
+        s.lyrics.visible = true;
+        s.push_toast(ToastKind::Success, "Added to queue", 0);
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let frame = terminal
+            .draw(|f| {
+                crate::render::render(
+                    f,
+                    &s,
+                    &Theme::default(),
+                    &crate::keymap::KeyMap::default(),
+                    &mut crate::widgets::art::ArtCache::for_test(),
+                )
+            })
+            .unwrap();
+        let rows: Vec<String> = frame
+            .buffer
+            .content()
+            .chunks(160)
+            .map(|cells| cells.iter().map(|c| c.symbol()).collect())
+            .collect();
+        let row = rows
+            .iter()
+            .find(|row| row.contains("Added to queue"))
+            .unwrap();
+        assert!(
+            row.chars()
+                .take(120)
+                .collect::<String>()
+                .contains("Done  Added to queue")
+        );
     }
 
     #[test]
@@ -228,12 +276,17 @@ mod tests {
         // FR-U4: a fetch in flight must be visible.
         let mut s = AppState {
             pane: crate::app::Pane::Songs,
+            tracks: vec![ytm_core::Track::stub("id", "Cached")],
             loading: true,
             ..Default::default()
         };
         let busy = text_of(&s);
+        assert!(busy.contains("Loading"));
+        s.elapsed_ms = 250;
+        assert_ne!(busy, text_of(&s), "spinner must advance between ticks");
         s.loading = false;
         let idle = text_of(&s);
+        assert!(!idle.contains("Loading"));
         assert_ne!(busy, idle, "the spinner must change the frame");
     }
 }

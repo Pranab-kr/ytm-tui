@@ -4,6 +4,8 @@
 
 use crate::{
     app::{AppState, Modal},
+    event::InputAction,
+    keymap::KeyMap,
     theme::Theme,
     util::text::{display_width, truncate_to_width, wrap_to_width},
 };
@@ -53,7 +55,8 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
         ""
     };
 
-    let heading = format!(" Lyrics{mode_tag}");
+    let script = script_label(lyrics.as_ref(), s.lyrics.romanized);
+    let heading = format!(" Lyrics{mode_tag}{script}");
     let mut block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(
@@ -129,10 +132,11 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
             let end = (start + body_h).min(total);
 
             for (idx, line) in l.lines.iter().enumerate().take(end).skip(start) {
-                let text = if line.text.is_empty() {
+                let lyric = line.display_text(s.lyrics.romanized);
+                let text = if lyric.is_empty() {
                     "\u{266A}".to_owned()
                 } else {
-                    truncate_to_width(&line.text, iw)
+                    truncate_to_width(lyric, iw)
                 };
                 let style = match active {
                     Some(a) if idx == a => base_bg.fg(t.accent).add_modifier(Modifier::BOLD),
@@ -146,7 +150,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
             let end = (start + body_h).min(total);
             for line in &l.lines[start..end] {
                 lines.push(Line::from(Span::styled(
-                    truncate_to_width(&line.text, iw),
+                    truncate_to_width(line.display_text(s.lyrics.romanized), iw),
                     base_bg.fg(t.fg),
                 )));
             }
@@ -192,12 +196,22 @@ fn push_centered_note(lines: &mut Vec<Line<'static>>, body_h: usize, msg: &str, 
     }
 }
 
+fn script_label(lyrics: Option<&ytm_core::lyrics::Lyrics>, romanized: bool) -> &'static str {
+    if !lyrics.is_some_and(|l| l.has_romanization()) {
+        ""
+    } else if romanized {
+        "· Romanized"
+    } else {
+        "· Original"
+    }
+}
+
 /// Docked live-lyrics panel rendered directly beneath the right-side album art.
 ///
 /// Row 0 is always the clickable toggle bar (`[y] lyrics` when hidden, or
 /// `Lyrics · synced   [y] hide` when shown) so users can toggle lyrics on/off
 /// without leaving the track list or shifting the layout.
-pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
+pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap) {
     if area.width < 6 || area.height == 0 {
         return;
     }
@@ -209,10 +223,14 @@ pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
         Style::default()
     };
 
+    let hint = km
+        .shortcut(InputAction::OpenLyrics)
+        .map(|key| format!("[{key}] "))
+        .unwrap_or_default();
     if !s.lyrics.visible {
         let toggle = Line::from(Span::styled(
-            truncate_to_width("[y] lyrics", iw),
-            base_bg.fg(t.fg_dim),
+            truncate_to_width(&format!("{hint}lyrics"), iw),
+            base_bg.fg(t.accent),
         ));
         f.render_widget(Paragraph::new(vec![toggle]).style(base_bg), area);
         return;
@@ -228,10 +246,15 @@ pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     } else {
         ""
     };
-    let toggle_label = "[y] hide";
-    let toggle_w = display_width(toggle_label);
+    let toggle_label = format!("{hint}hide");
+    let toggle_w = display_width(&toggle_label);
     let left_budget = iw.saturating_sub(toggle_w + 1);
-    let left_raw = format!("Lyrics{status_tag}");
+    let mut left_raw = format!("Lyrics{status_tag}");
+    let script = script_label(s.lyrics.lyrics.as_ref(), s.lyrics.romanized);
+    if !script.is_empty() && display_width(&left_raw) + 1 + display_width(script) <= left_budget {
+        left_raw.push(' ');
+        left_raw.push_str(script);
+    }
     let left_text = truncate_to_width(&left_raw, left_budget);
     let left_w = display_width(&left_text);
 
@@ -244,7 +267,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
                 title_part,
                 base_bg.fg(t.fg_bright).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(rest_part.to_owned(), base_bg.fg(t.fg_dim)),
+            Span::styled(rest_part.to_owned(), base_bg.fg(t.success)),
             Span::styled(" ".repeat(gap), base_bg),
             Span::styled(toggle_label, base_bg.fg(t.fg_dim)),
         ]));
@@ -263,7 +286,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     // Row 1: Subtle rule separating header from scrolling lyrics body.
     lines.push(Line::from(Span::styled(
         "\u{2500}".repeat(iw),
-        base_bg.fg(t.fg_dim),
+        base_bg.fg(t.divider()),
     )));
 
     let body_h = (area.height as usize).saturating_sub(2);
@@ -296,15 +319,14 @@ pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
         struct VisualRow {
             src_idx: Option<usize>,
             text: String,
-            continuation: bool,
         }
 
         // Expand logical lyric lines into display-width-wrapped visual rows,
         // adding a 1-row blank gap between consecutive lyric entries and
-        // centering wrapped 2nd+ continuation lines under their parent line.
+        // centering each wrapped segment beneath the cover.
         let mut visual: Vec<VisualRow> = Vec::with_capacity(l.lines.len() * 2);
         for (idx, line) in l.lines.iter().enumerate() {
-            let trimmed = line.text.trim();
+            let trimmed = line.display_text(s.lyrics.romanized).trim();
             let needs_gap = !visual.is_empty() && visual.last().is_some_and(|v| !v.text.is_empty());
             if trimmed.is_empty() {
                 if l.synced {
@@ -312,19 +334,16 @@ pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
                         visual.push(VisualRow {
                             src_idx: None,
                             text: String::new(),
-                            continuation: false,
                         });
                     }
                     visual.push(VisualRow {
                         src_idx: Some(idx),
                         text: "\u{266A}".to_owned(),
-                        continuation: true,
                     });
                 } else if needs_gap {
                     visual.push(VisualRow {
                         src_idx: None,
                         text: String::new(),
-                        continuation: false,
                     });
                 }
             } else {
@@ -332,14 +351,12 @@ pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
                     visual.push(VisualRow {
                         src_idx: None,
                         text: String::new(),
-                        continuation: false,
                     });
                 }
-                for (seg_idx, seg) in wrap_to_width(trimmed, iw).into_iter().enumerate() {
+                for seg in wrap_to_width(trimmed, iw) {
                     visual.push(VisualRow {
                         src_idx: Some(idx),
                         text: seg,
-                        continuation: seg_idx > 0,
                     });
                 }
             }
@@ -365,16 +382,14 @@ pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
                     continue;
                 };
                 let style = match active {
-                    Some(a) if src_idx == a => base_bg.fg(t.accent).add_modifier(Modifier::BOLD),
+                    Some(a) if src_idx == a => base_bg
+                        .bg(t.bg_sel)
+                        .fg(t.accent)
+                        .add_modifier(Modifier::BOLD),
                     Some(a) if src_idx < a => base_bg.fg(t.fg_dim),
                     _ => base_bg.fg(t.fg),
                 };
-                let line = Line::from(Span::styled(v.text.clone(), style));
-                lines.push(if v.continuation {
-                    line.alignment(Alignment::Center)
-                } else {
-                    line
-                });
+                lines.push(Line::styled(v.text.clone(), style).centered());
             }
         } else {
             let start = s.lyrics.scroll.min(total.saturating_sub(body_h));
@@ -384,12 +399,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
                     lines.push(Line::from(Span::styled("", base_bg)));
                     continue;
                 }
-                let line = Line::from(Span::styled(v.text.clone(), base_bg.fg(t.fg)));
-                lines.push(if v.continuation {
-                    line.alignment(Alignment::Center)
-                } else {
-                    line
-                });
+                lines.push(Line::styled(v.text.clone(), base_bg.fg(t.fg)).centered());
             }
         }
     } else {
@@ -410,7 +420,7 @@ fn push_panel_note(lines: &mut Vec<Line<'static>>, body_h: usize, msg: &str, sty
         lines.push(Line::from(""));
     }
     if body_h > 0 {
-        lines.push(Line::from(Span::styled(msg.to_owned(), style)));
+        lines.push(Line::styled(msg.to_owned(), style).centered());
     }
 }
 
@@ -444,21 +454,83 @@ mod tests {
     }
 
     #[test]
+    fn panel_can_switch_scripts_without_changing_sync_or_the_source() {
+        use crate::event::{AppEvent, InputAction};
+        let lyrics = Lyrics {
+            lines: ytm_core::lyrics::parse_lrc("[00:01.00]Hello\n[00:02.25][00:04.00]മഴ, हाँ"),
+            synced: true,
+            source: "LRCLIB".into(),
+        };
+        assert_eq!(lyrics.active_line_index(2250), Some(1));
+        assert_eq!(lyrics.lines[2].display_text(true), "mazha, haan");
+        let mut state = AppState {
+            now_playing: Some(ytm_core::Track::stub("v1", "Track")),
+            position_ms: 2250,
+            ..Default::default()
+        };
+        state.lyrics.visible = true;
+        state.lyrics.lyrics = Some(lyrics.clone());
+        let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        let mut render = |state: &AppState| {
+            terminal
+                .draw(|f| {
+                    super::draw_panel(f, f.area(), state, &Theme::default(), &KeyMap::default())
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let first = render(&state);
+        assert!(first.contains("Romanized") && first.contains("mazha, haan"));
+        state.apply(AppEvent::Input(InputAction::ToggleRomanization));
+        let original = render(&state);
+        assert!(original.contains("Original") && original.contains("മഴ"));
+        assert_eq!(state.lyrics.lyrics.as_ref(), Some(&lyrics));
+        assert_eq!(state.position_ms, 2250);
+        state.apply(AppEvent::Input(InputAction::ToggleRomanization));
+        assert_eq!(render(&state), first);
+    }
+
+    #[test]
+    fn plain_overlay_uses_the_same_script_switch() {
+        use crate::event::{AppEvent, InputAction};
+        let mut state = AppState {
+            modal: Some(Modal::Lyrics {
+                video_id: VideoId::from("v1"),
+                title: "Track".into(),
+                artist: String::new(),
+                loading: false,
+                lyrics: ytm_core::lyrics::from_plain("Hello, മഴ", "LRCLIB"),
+                error: None,
+                scroll: 0,
+                follow_sync: false,
+            }),
+            ..Default::default()
+        };
+        let render = |s: &AppState| {
+            render_lyrics(s, 80, 24)
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        assert!(render(&state).contains("Hello, mazha"));
+        state.apply(AppEvent::Input(InputAction::ToggleRomanization));
+        assert!(render(&state).contains("Hello, മഴ"));
+    }
+
+    #[test]
     fn synced_lyrics_highlight_active_line_in_accent_color() {
         let lyrics = Lyrics {
             lines: vec![
-                LyricLine {
-                    time_ms: Some(0),
-                    text: "First line".into(),
-                },
-                LyricLine {
-                    time_ms: Some(10_000),
-                    text: "Active chorus".into(),
-                },
-                LyricLine {
-                    time_ms: Some(20_000),
-                    text: "Next verse".into(),
-                },
+                LyricLine::new(Some(0), "First line"),
+                LyricLine::new(Some(10_000), "Active chorus"),
+                LyricLine::new(Some(20_000), "Next verse"),
             ],
             synced: true,
             source: "LRCLIB".into(),
@@ -518,18 +590,12 @@ mod tests {
 
         let lyrics = Lyrics {
             lines: vec![
-                LyricLine {
-                    time_ms: Some(0),
-                    text: "Intro line".into(),
-                },
-                LyricLine {
-                    time_ms: Some(10_200),
-                    text: "Subsecond precision chorus line that wraps cleanly".into(),
-                },
-                LyricLine {
-                    time_ms: Some(15_000),
-                    text: "Final verse".into(),
-                },
+                LyricLine::new(Some(0), "Intro line"),
+                LyricLine::new(
+                    Some(10_200),
+                    "Subsecond precision chorus line that wraps cleanly",
+                ),
+                LyricLine::new(Some(15_000), "Final verse"),
             ],
             synced: true,
             source: "LRCLIB".into(),
@@ -572,6 +638,7 @@ mod tests {
             position_ms: 10_250,
             lyrics: LyricsPanel {
                 visible: true,
+                romanized: true,
                 video_id: Some(VideoId::from("v1")),
                 loading: false,
                 lyrics: Some(lyrics),
@@ -618,7 +685,8 @@ mod tests {
             panel_rows[cont_idx + 1]
         );
         assert!(
-            panel_rows[cont_idx + 2].starts_with("Final verse"),
+            panel_rows[cont_idx + 2].trim() == "Final verse"
+                && panel_rows[cont_idx + 2].starts_with("   "),
             "next lyric should appear after the gap row, got {:?}",
             panel_rows[cont_idx + 2]
         );

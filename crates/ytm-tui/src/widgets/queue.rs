@@ -22,7 +22,6 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::A
         let Some(track) = rows.get(idx) else {
             return row::Row::default();
         };
-        let is_sel = idx == s.selected;
         // Unfiltered, the visible index *is* the queue index, and it is the
         // only way to tell two copies of one song apart. Under a filter the
         // indices differ, so match on id and accept both rows highlighting.
@@ -33,33 +32,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::A
         } else {
             s.queue_current == Some(idx)
         };
-        let marked = s.marked.contains(&track.video_id);
-
-        // The gutter shows one glyph and the mark wins it, so a `V` range reads
-        // as a contiguous run of bullets. Play position survives in the accent
-        // title, and the play glyph returns when the mark clears.
-        let marker = if marked {
-            "\u{2022} ".to_owned()
-        } else if is_current {
-            "\u{25b6} ".to_owned()
-        } else {
-            String::new()
-        };
-        let subtitle = match track.album.as_deref().filter(|a| !a.is_empty()) {
-            Some(album) => format!("{} \u{2022} {album}", track.artist_display()),
-            None => track.artist_display(),
-        };
-
-        row::Row {
-            title: track.title.clone(),
-            subtitle,
-            right: track.duration.to_string(),
-            thumbnail: track.thumbnail_url.clone(),
-            marker,
-            accent: is_current,
-            marked: is_sel || marked,
-            heading: false,
-        }
+        row::Row::track(track, is_current, s.marked.contains(&track.video_id))
     });
 }
 

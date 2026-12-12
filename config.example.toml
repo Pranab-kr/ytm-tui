@@ -5,8 +5,8 @@
 #   Windows: %APPDATA%\ytm-tui\config\config.toml
 #   macOS:   ~/Library/Application Support/ytm-tui/config.toml
 #
-# Every key below is shown with its built-in default, so a commented-out file
-# behaves exactly like no file at all. Uncomment a line to change it.
+# Edit a setting directly or uncomment an optional setting or keybinding.
+# Run ytm-tui config --no-edit to add new examples to an existing file.
 #
 # Two ways in:
 #   ytm-tui config          write this file and open it in $EDITOR
@@ -18,9 +18,8 @@
 # flow was removed: Google stopped honouring device-flow tokens on the endpoints
 # this app uses, so it could never reach your library.)
 #
-# They are optional. Without them the app starts in guest mode: search, the
-# queue, and playback work, while Home/Playlists/Fav/Albums/Artists and playlist
-# editing are dimmed until a cookie file is set.
+# Guests can search songs and artists, play tracks and use the queue and
+# downloads. Home, Playlists, Fav, Albums and followed artists need cookies.
 kind = "cookie"
 
 # A file holding the raw `Cookie:` request header value from a signed-in
@@ -30,10 +29,11 @@ kind = "cookie"
 # Export it from a PRIVATE / INCOGNITO window: a normal session rotates its
 # cookies and the export stops working within hours. Full steps, including the
 # two easy-to-miss ones (Shift+click reload, and close the window WITHOUT
-# signing out), are in the README's "Authentication" section.
+# signing out), are in the README's "Sign in" section.
 #
 # The same file is used for playback — yt-dlp needs cookies too, and the app
-# converts the header into the format it wants automatically.
+# converts the header into the format it wants automatically. On Windows,
+# set this to the actual path, e.g. "~/AppData/Roaming/ytm-tui/config/cookies.txt".
 cookie_file = "~/.config/ytm-tui/cookies.txt"
 
 [playback]
@@ -54,12 +54,14 @@ start_pane = "playlists"
 tick_ms = 250      # redraw interval; lower is smoother and busier
 album_art = true   # art in graphics-capable terminals (kitty, iTerm2, sixel)
 lyrics = true      # show live synced lyrics panel below album art (`y` toggles)
+romanize_lyrics = true  # show pronunciation in Latin letters (`Y` toggles)
 
-# Built-in theme: "auto", "tokyonight", "gruvbox", "nord", "dracula",
-# "adaptive" (tints accent from album art), "dawn" (light), or "paper" (light).
-# "auto" reads the terminal background and falls back to dark when it cannot tell.
-# Press `t` to cycle at runtime.
-theme = "auto"
+# The default "adaptive" theme follows the current song's cover colors, even
+# with album_art = false. Press `T` to toggle cover colors or `t` to cycle themes.
+# Without artwork, "adaptive" falls back to "auto", which uses "tokyonight"
+# on dark terminals and "dawn" on light ones. Other presets include "midnight",
+# "gruvbox", "nord", "dracula" and "paper".
+theme = "adaptive"
 
 # Override just the accent, whichever theme is active.
 # accent = "#7aa2f7"
@@ -94,7 +96,8 @@ prefetch_count = 2        # number of queue tracks to prefetch ahead
 # end = "G"
 # quit = "q"
 # open_help = "?"
-# open_lyrics = "y"      # live synced lyrics overlay
+# open_lyrics = "y"      # show or hide lyrics
+# toggle_romanization = "Y"
 # open_search = "S"      # search YouTube Music (in Artists, searches artists)
 # open_filter = "/"      # filter the rows already on screen
 # open_queue = "u"
@@ -127,12 +130,14 @@ prefetch_count = 2        # number of queue tracks to prefetch ahead
 # page_down = "J"         # default paging uses Ctrl+D / PageDown
 # page_up = "K"           # default paging uses Ctrl+U / PageUp
 # cycle_theme = "t"
+# toggle_adaptive = "T"
 # edit_config = ","
 
 # Not remappable, listed so they are discoverable:
 #   1-8          jump to a source (Home, Playlists, Fav, Albums, Artists,
 #                Search, Queue, Downloads)
-#   tab          next source
+#   tab / shift+tab  next / previous source
+#   ? then arrows    move between help pages, Esc to close
 #   zz           centre the selected row
 #   ^d / ^u      half page down / up
 #   ^w           delete the previous word, in a text field

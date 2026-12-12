@@ -87,11 +87,16 @@ impl Default for PlaybackConfig {
 /// Which built-in theme to start with. `Auto` picks from the terminal's background
 /// so a light terminal does not get dark-on-dark text. Deserialized by hand: the
 /// TOML is one string (`theme = "gruvbox"`), which no derived repr matches.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThemeChoice {
-    #[default]
     Auto,
     Named(String),
+}
+
+impl Default for ThemeChoice {
+    fn default() -> Self {
+        Self::Named("adaptive".into())
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for ThemeChoice {
@@ -115,6 +120,8 @@ pub struct UiConfig {
     /// Show the docked live-lyrics panel below the album art (`y` toggles at runtime).
     #[serde(default = "default_true")]
     pub lyrics: bool,
+    /// Show non-Latin lyrics using Latin letters when a reading is available.
+    pub romanize_lyrics: bool,
     pub theme_file: Option<PathBuf>,
     /// Automatically reload `theme_file` if it changes on disk.
     pub auto_reload_theme: bool,
@@ -168,9 +175,10 @@ impl Default for UiConfig {
             accent: None,
             album_art: true,
             lyrics: true,
+            romanize_lyrics: true,
             theme_file: None,
             auto_reload_theme: false,
-            theme: ThemeChoice::Auto,
+            theme: ThemeChoice::default(),
             start_pane: StartPane::default(),
             mouse: true,
         }
@@ -600,8 +608,10 @@ mod tests {
     }
 
     #[test]
-    fn theme_defaults_to_auto_and_accepts_a_name() {
-        assert_eq!(Config::default().ui.theme, ThemeChoice::Auto);
+    fn theme_defaults_to_adaptive_and_respects_explicit_choices() {
+        assert_eq!(resolve_theme(&Config::default()).unwrap().1, "adaptive");
+        let auto = Config::from_toml_str("[ui]\ntheme = \"auto\"").unwrap();
+        assert_eq!(resolve_theme(&auto).unwrap().1, auto_theme_name());
         let c = Config::from_toml_str(
             r#"[ui]
 theme = "gruvbox""#,
@@ -616,7 +626,7 @@ theme = "gruvbox""#,
         let c = Config::from_toml_str("[playback]\nvolume = 40").unwrap();
         assert_eq!(c.playback.volume, 40);
         assert_eq!(c.behaviour.seek_step_secs, 5);
-        assert_eq!(c.ui.theme, ThemeChoice::Auto);
+        assert_eq!(c.ui.theme, ThemeChoice::Named("adaptive".into()));
         assert!(c.keys.is_empty());
     }
 
@@ -661,9 +671,11 @@ theme = "gruvbox""#,
     fn ui_lyrics_defaults_to_true_and_parses_override() {
         let c = Config::from_toml_str("").unwrap();
         assert!(c.ui.lyrics);
+        assert!(c.ui.romanize_lyrics);
 
-        let c = Config::from_toml_str("[ui]\nlyrics = false").unwrap();
+        let c = Config::from_toml_str("[ui]\nlyrics = false\nromanize_lyrics = false").unwrap();
         assert!(!c.ui.lyrics);
+        assert!(!c.ui.romanize_lyrics);
     }
 
     #[test]

@@ -1,19 +1,10 @@
-//! The shared two-line list row: a cover gutter, a title line, and a detail
-//! line. Every pane that lists songs, playlists, albums or artists draws through
-//! here so the columns cannot drift between panes.
-//!
-//! ```text
-//! [cover]  Title                                      duration
-//!          Artist • Album
-//! ```
-//!
-//! The cover is four terminal columns wide and two lines tall, with one blank
-//! column between it and the text. A dim `♪` stays in that gutter until the
-//! image cache has bytes (and forever when the terminal cannot show images), so
-//! a missing cover never shifts the text.
+//! Shared two-line list rows. A compact row keeps the album beside the artist.
+//! The spacious layout gives the index, cover, album and duration their own
+//! columns, with a common set of widths for the labels and the rows.
 
 use crate::{
-    app::AppState,
+    app::{AppState, Pane},
+    render::spacious,
     theme::Theme,
     util::text::{display_width, pad_to_width, truncate_to_width},
     widgets::{art, tracklist::visible_window},
@@ -23,7 +14,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{List, ListItem, Paragraph},
+    widgets::Paragraph,
 };
 
 /// Content lines one item draws (title + subtitle, and the cover thumbnail height).
@@ -62,18 +53,106 @@ const CONTENT_X: usize = TEXT_X + MARK_WIDTH;
 pub struct Row {
     pub title: String,
     pub subtitle: String,
+    pub album: Option<String>,
     pub right: String,
     /// Raw thumbnail URL. [`thumbnail_key`] sizes it for the cache; the field
     /// deliberately stays raw so fetch and draw both go through one helper.
     pub thumbnail: Option<String>,
     /// Mark or play glyph, at most [`MARK_WIDTH`] columns.
     pub marker: String,
-    /// Now-playing rows get the accent colour and bold text.
+    /// Highlight the playing track independently of the selection.
     pub accent: bool,
     /// Draw the selection background over both lines.
     pub marked: bool,
     /// A section heading: title on line one, blank line two, no cover gutter.
     pub heading: bool,
+}
+
+impl Row {
+    pub fn track(track: &ytm_core::Track, current: bool, marked: bool) -> Self {
+        Self {
+            title: track.title.clone(),
+            subtitle: track.artist_display(),
+            album: track.album.clone().filter(|a| !a.is_empty()),
+            right: track.duration.to_string(),
+            thumbnail: track.thumbnail_url.clone(),
+            marker: if marked {
+                "• "
+            } else if current {
+                "▶ "
+            } else {
+                ""
+            }
+            .into(),
+            accent: current,
+            marked,
+            heading: false,
+        }
+    }
+}
+
+// Collection views use a different heading and detail column from tracks.
+fn collection_labels(s: &AppState) -> Option<(&'static str, &'static str)> {
+    match s.pane {
+        Pane::Home => Some(("Pick", "Type")),
+        Pane::Playlists if s.open_playlist.is_none() => Some(("Playlist", "Access")),
+        Pane::Artists if s.open_artist.is_none() => Some(("Artist", "Subscribers")),
+        Pane::Albums if s.open_album.is_none() => Some(("Album", "Year")),
+        _ => None,
+    }
+}
+
+pub fn count_label(s: &AppState, count: usize) -> String {
+    let name = collection_labels(s).map_or("track".into(), |(name, _)| name.to_lowercase());
+    format!("{count} {name}{}", if count == 1 { "" } else { "s" })
+}
+
+// One selection rail, four columns for the index and two before the cover.
+const INDEX_WIDTH: usize = 7;
+const WIDE_CONTENT_X: usize = INDEX_WIDTH + ART_WIDTH as usize + 2;
+const DETAIL_PAD: usize = 2;
+
+struct Columns {
+    title: usize,
+    album: usize,
+    detail: usize,
+}
+
+impl Columns {
+    fn new(width: usize, s: &AppState) -> Self {
+        let content = width.saturating_sub(WIDE_CONTENT_X);
+        let tracks = collection_labels(s).is_none();
+        let detail = content.min(if tracks { 10 } else { 14 });
+        let remaining = content - detail;
+        let album = if tracks && remaining >= 46 {
+            remaining * 2 / 5
+        } else {
+            0
+        };
+        Self {
+            title: remaining - album,
+            album,
+            detail,
+        }
+    }
+}
+
+pub fn draw_header(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
+    let cols = Columns::new(area.width.into(), s);
+    let (title, detail) = collection_labels(s).unwrap_or(("Track", "Time"));
+    let line = Line::from(vec![
+        Span::raw(pad_to_width("    #", WIDE_CONTENT_X)),
+        Span::raw(pad_to_width(&title.to_uppercase(), cols.title)),
+        Span::raw(pad_to_width("ALBUM", cols.album)),
+        Span::raw(right_aligned(
+            &detail.to_uppercase(),
+            cols.detail.saturating_sub(DETAIL_PAD),
+        )),
+    ]);
+    f.render_widget(
+        Paragraph::new(line).style(Style::default().fg(t.fg_dim).bg(t.surface())),
+        area,
+    );
 }
 
 /// The cache key for a row cover. Fetch and draw must both call this, or a URL
@@ -126,114 +205,120 @@ pub fn draw_list<F>(
         return;
     }
 
-    let rows: Vec<Row> = (start..end).map(&mut row_at).collect();
-    let row_count = rows.len();
-    let width = area.width as usize;
-    let title_w = width.saturating_sub(CONTENT_X);
-    let right_w = RIGHT_WIDTH.min(title_w);
-    let subtitle_w = title_w.saturating_sub(right_w);
-    // The placeholder is always one cell followed by spaces: the cover overlay
-    // replaces those cells once bytes arrive, and nothing moves if they never do.
-    let gutter = format!("\u{266a}{}", " ".repeat(TEXT_X - 1));
-    let blank_gutter = " ".repeat(TEXT_X);
-    let mark_blank = " ".repeat(MARK_WIDTH);
-    let spacer_style = if t.bg != ratatui::style::Color::Reset {
-        Style::default().bg(t.bg)
-    } else {
-        Style::default()
-    };
-
-    let items: Vec<ListItem> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let is_sel = start + i == s.selected;
-            let highlighted = is_sel || row.marked;
-            let has_spacer = i + 1 < row_count;
-
-            if row.heading {
-                // A heading is a label at the pane's left edge, consuming the
-                // same vertical stride so navigation and click math stay uniform.
-                let style = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
-                let style = if highlighted {
-                    style.bg(t.bg_sel)
-                } else {
-                    style
-                };
-                let blank = if highlighted {
-                    Style::default().bg(t.bg_sel)
-                } else {
-                    spacer_style
-                };
-                let mut lines = vec![
-                    Line::from(Span::styled(pad_to_width(&row.title, width), style)),
-                    Line::from(Span::styled(" ".repeat(width), blank)),
-                ];
-                if has_spacer {
-                    lines.push(Line::from(Span::styled(" ".repeat(width), spacer_style)));
-                }
-                return ListItem::new(lines);
-            }
-
-            let base = if row.accent {
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(t.fg)
-            };
-            let title_style = if highlighted { base.bg(t.bg_sel) } else { base };
-            let dim = if highlighted {
-                Style::default().fg(t.fg_dim).bg(t.bg_sel)
-            } else {
-                Style::default().fg(t.fg_dim)
-            };
-            let marker_style = if highlighted {
-                Style::default().fg(t.accent).bg(t.bg_sel)
-            } else {
-                Style::default().fg(t.accent)
-            };
-
-            let line1 = Line::from(vec![
-                Span::styled(gutter.clone(), dim),
-                Span::styled(pad_to_width(&row.marker, MARK_WIDTH), marker_style),
-                Span::styled(pad_to_width(&row.title, title_w), title_style),
-            ]);
-            let line2 = Line::from(vec![
-                Span::styled(blank_gutter.clone(), dim),
-                Span::styled(mark_blank.clone(), dim),
-                Span::styled(pad_to_width(&row.subtitle, subtitle_w), dim),
-                Span::styled(right_aligned(&row.right, right_w), dim),
-            ]);
-            let mut lines = vec![line1, line2];
-            if has_spacer {
-                lines.push(Line::from(Span::styled(" ".repeat(width), spacer_style)));
-            }
-            ListItem::new(lines)
-        })
-        .collect();
-
-    f.render_widget(List::new(items), area);
-
-    // Covers go over the placeholder text, never before it: a half-drawn image
-    // in a terminal that clears cells differently would otherwise leave holes.
-    let bottom = area.y + area.height;
-    for (i, row) in rows.iter().enumerate() {
+    let wide = spacious(f.area());
+    let width = usize::from(area.width);
+    let cols = Columns::new(width, s);
+    for idx in start..end {
+        let row = row_at(idx);
+        let y = area.y + (idx - start) as u16 * HEIGHT;
+        let rect = Rect::new(area.x, y, area.width, CONTENT_HEIGHT);
+        let selected = idx == s.selected;
+        let highlighted = selected || row.marked;
+        if highlighted {
+            f.buffer_mut()
+                .set_style(rect, Style::default().bg(t.bg_sel));
+        }
+        let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
         if row.heading {
+            f.render_widget(
+                Span::styled(truncate_to_width(&row.title, width), accent),
+                rect,
+            );
             continue;
         }
-        let Some(url) = row.thumbnail.as_deref().filter(|u| !u.trim().is_empty()) else {
-            continue;
+
+        let dim = Style::default().fg(if highlighted { t.fg } else { t.fg_dim });
+        let playing = Style::default().fg(t.success).add_modifier(Modifier::BOLD);
+        let title = if row.accent {
+            playing
+        } else if selected {
+            Style::default()
+                .fg(t.fg_bright)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.fg)
         };
-        let y = area.y + (i as u16) * HEIGHT;
-        if y >= bottom {
-            continue;
+        let marker = if row.accent && !row.marked {
+            playing
+        } else {
+            accent
+        };
+        let subtitle = match &row.album {
+            Some(album) if !wide || cols.album == 0 => format!("{} • {album}", row.subtitle),
+            _ => row.subtitle,
+        };
+        let lines = if wide {
+            let rail = Span::styled(if selected { "▌" } else { " " }, accent);
+            let index = if row.marker.is_empty() {
+                Span::styled(right_aligned(&(idx + 1).to_string(), 4), dim)
+            } else {
+                Span::styled(right_aligned(row.marker.trim(), 4), marker)
+            };
+            let cover = if highlighted {
+                dim
+            } else {
+                dim.bg(t.surface())
+            };
+            let mut top = vec![
+                rail.clone(),
+                index,
+                Span::raw("  "),
+                Span::styled(" ♪  ", cover),
+                Span::raw("  "),
+                Span::styled(
+                    pad_to_width(&row.title, cols.title.saturating_sub(2)),
+                    title,
+                ),
+                Span::raw("  "),
+            ];
+            if cols.album > 0 {
+                top.push(Span::styled(
+                    pad_to_width(row.album.as_deref().unwrap_or("—"), cols.album),
+                    dim,
+                ));
+            }
+            top.push(Span::styled(
+                right_aligned(&row.right, cols.detail.saturating_sub(DETAIL_PAD)),
+                if row.accent { playing } else { dim },
+            ));
+            vec![
+                Line::from(top),
+                Line::from(vec![
+                    rail,
+                    Span::raw("      "),
+                    Span::styled("    ", cover),
+                    Span::raw("  "),
+                    Span::styled(
+                        truncate_to_width(&subtitle, width.saturating_sub(WIDE_CONTENT_X + 2)),
+                        dim,
+                    ),
+                ]),
+            ]
+        } else {
+            let title_w = width.saturating_sub(CONTENT_X);
+            let right_w = RIGHT_WIDTH.min(title_w);
+            vec![
+                Line::from(vec![
+                    Span::styled(pad_to_width("♪", TEXT_X), dim),
+                    Span::styled(pad_to_width(&row.marker, MARK_WIDTH), marker),
+                    Span::styled(truncate_to_width(&row.title, title_w), title),
+                ]),
+                Line::from(vec![
+                    Span::raw(" ".repeat(CONTENT_X)),
+                    Span::styled(pad_to_width(&subtitle, title_w - right_w), dim),
+                    Span::styled(right_aligned(&row.right, right_w), dim),
+                ]),
+            ]
+        };
+        f.render_widget(Paragraph::new(lines), rect);
+
+        // The cover replaces its placeholder after the row background is drawn.
+        if let Some(url) = row.thumbnail.as_deref().filter(|u| !u.trim().is_empty()) {
+            let inset = if wide { INDEX_WIDTH as u16 } else { 0 };
+            let width = ART_WIDTH.min(area.width.saturating_sub(inset));
+            let cover = Rect::new(area.x + inset, y, width, CONTENT_HEIGHT);
+            art::draw_row(f, cover, Some(&thumbnail_key(url)), art);
         }
-        let height = CONTENT_HEIGHT.min(bottom - y);
-        let width = ART_WIDTH.min(area.width);
-        if width == 0 || height == 0 {
-            continue;
-        }
-        let key = thumbnail_key(url);
-        art::draw_row(f, Rect::new(area.x, y, width, height), Some(&key), art);
     }
 }
 

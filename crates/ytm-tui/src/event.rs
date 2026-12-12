@@ -47,6 +47,8 @@ pub enum InputAction {
     OpenHelp,
     /// Open or toggle the live synced lyrics overlay (`y`).
     OpenLyrics,
+    /// Switch between the original script and pronunciation in Latin letters.
+    ToggleRomanization,
     AddToQueue,
     PlayNext,
     /// Reorder the selected queue entry (FR-Q3). Queue-only.
@@ -64,6 +66,7 @@ pub enum InputAction {
     ToggleVisual,
     /// Cycle to the next built-in theme.
     CycleTheme,
+    ToggleAdaptive,
     /// Open config.toml in $EDITOR, reloading keys and theme on exit.
     EditConfig,
     /// Download track(s) for offline listening.
@@ -177,6 +180,8 @@ pub enum AppEvent {
         message: String,
     },
 
+    /// Background downloads do not own a pane loading indicator.
+    DownloadFailed(String),
     Error(String),
     LoginNeeded {
         user_code: String,

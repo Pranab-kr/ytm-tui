@@ -5,11 +5,35 @@
 
 use std::time::Duration;
 
+mod romanize;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LyricLine {
     /// Timestamp in milliseconds when synced; `None` for plain unsynced lyrics.
     pub time_ms: Option<u64>,
     pub text: String,
+    reading: Option<String>,
+}
+
+impl LyricLine {
+    /// Compute the alternative once when loading lyrics, never during redraws.
+    pub fn new(time_ms: Option<u64>, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let reading = romanize::reading(&text);
+        Self {
+            time_ms,
+            text,
+            reading,
+        }
+    }
+
+    pub fn display_text(&self, romanized: bool) -> &str {
+        if romanized {
+            self.reading.as_deref().unwrap_or(&self.text)
+        } else {
+            &self.text
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +44,10 @@ pub struct Lyrics {
 }
 
 impl Lyrics {
+    pub fn has_romanization(&self) -> bool {
+        self.lines.iter().any(|line| line.reading.is_some())
+    }
+
     /// Index of the active line at `pos_ms` for synced lyrics, using binary search.
     /// Returns `None` for unsynced lyrics or before the first timestamp.
     pub fn active_line_index(&self, pos_ms: u64) -> Option<usize> {
@@ -70,11 +98,11 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
         if times.is_empty() {
             continue;
         }
-        let text = rest.trim().to_owned();
+        let line = LyricLine::new(None, rest.trim());
         for t in times {
             out.push(LyricLine {
                 time_ms: Some(t),
-                text: text.clone(),
+                ..line.clone()
             });
         }
     }
@@ -111,10 +139,7 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
 pub fn from_plain(plain: &str, source: impl Into<String>) -> Option<Lyrics> {
     let lines: Vec<LyricLine> = plain
         .lines()
-        .map(|l| LyricLine {
-            time_ms: None,
-            text: l.trim_end().to_owned(),
-        })
+        .map(|l| LyricLine::new(None, l.trim_end()))
         .collect();
     if lines.iter().all(|l| l.text.is_empty()) {
         return None;
@@ -140,10 +165,7 @@ impl LrcLibItem {
     fn into_lyrics(self) -> Option<Lyrics> {
         if self.instrumental {
             return Some(Lyrics {
-                lines: vec![LyricLine {
-                    time_ms: None,
-                    text: "♪ Instrumental ♪".to_owned(),
-                }],
+                lines: vec![LyricLine::new(None, "♪ Instrumental ♪")],
                 synced: false,
                 source: "LRCLIB".to_owned(),
             });

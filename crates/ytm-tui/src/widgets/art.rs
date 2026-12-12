@@ -1,12 +1,13 @@
 //! Album art via ratatui-image. Optional by nature: many terminals cannot
-//! display images, and the UI must be complete without it (FR-U5).
-//!
-//! Nothing here is allowed to be load-bearing. A terminal with no image support,
-//! a track with no thumbnail, a dead URL, and a pane too narrow to be legible
-//! all take the same path: draw nothing, say nothing, and leave the layout
-//! exactly as it would have been.
+//! display images. The cover slot shows a short text label until artwork arrives.
 
-use ratatui::{Frame, layout::Rect};
+use crate::theme::Theme;
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+};
 #[cfg(windows)]
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
 #[cfg(any(windows, test))]
@@ -314,8 +315,9 @@ pub struct ArtCache {
     picker: Option<Picker>,
     /// Decoded protocol objects, keyed by URL. Bounded — see `MAX_IMAGES`.
     images: HashMap<String, StatefulProtocol>,
-    /// Insertion order, so the cap can evict. Only the now-playing URL is ever
-    /// drawn and it is always the newest, so recency and insertion order agree.
+    /// One palette per cover, including color-only fetches without a picker.
+    palettes: HashMap<String, Theme>,
+    /// Insertion order shared by the palettes and display protocols.
     order: VecDeque<String>,
     in_flight: HashSet<String>,
     failed: HashSet<String>,
@@ -416,6 +418,7 @@ impl ArtCache {
         Self {
             picker,
             images: HashMap::new(),
+            palettes: HashMap::new(),
             order: VecDeque::new(),
             in_flight: HashSet::new(),
             failed: HashSet::new(),
@@ -449,13 +452,17 @@ impl ArtCache {
         self.images.get(url)
     }
 
+    pub fn palette(&self, url: &str) -> Option<Theme> {
+        self.palettes.get(url).copied()
+    }
+
     pub fn get_row(&self, url: &str) -> Option<&StatefulProtocol> {
         self.rows.get(url)
     }
 
     /// True exactly once per URL, unless it later fails.
     pub fn should_fetch(&mut self, url: &str) -> bool {
-        if self.images.contains_key(url)
+        if self.palettes.contains_key(url)
             || self.in_flight.contains(url)
             || self.failed.contains(url)
         {
@@ -516,23 +523,21 @@ impl ArtCache {
         self.row_failed.insert(url.to_owned());
     }
 
-    /// Build the protocol object for a decoded image. A disabled cache drops it —
-    /// nothing could render it, and it would leak ~1 MiB per track played. An
-    /// enabled one evicts the oldest past the cap, for the same reason.
-    pub fn insert(&mut self, url: &str, image: image::DynamicImage) {
+    /// Sample each cover once. Without a picker only its colors are kept.
+    pub fn insert(&mut self, url: &str, image: image::DynamicImage, light: bool) {
         self.in_flight.remove(url);
-        let Some(picker) = self.picker.as_ref() else {
-            return;
-        };
-        let proto = picker.new_resize_protocol(image);
-        if self.images.insert(url.to_owned(), proto).is_none() {
-            // Only track order for a genuinely new key, or a re-request would
-            // queue the same URL twice and evict a live image early.
+        let palette = Theme::adaptive_from_image(&image, light);
+        if let Some(picker) = self.picker.as_ref() {
+            self.images
+                .insert(url.to_owned(), picker.new_resize_protocol(image));
+        }
+        if self.palettes.insert(url.to_owned(), palette).is_none() {
             self.order.push_back(url.to_owned());
         }
         while self.order.len() > Self::MAX_IMAGES {
             if let Some(oldest) = self.order.pop_front() {
                 self.images.remove(&oldest);
+                self.palettes.remove(&oldest);
             }
         }
     }
@@ -559,18 +564,25 @@ impl ArtCache {
     }
 }
 
-/// Draw the art for whatever is playing, or nothing at all. Takes `&mut ArtCache`
-/// because the protocol objects re-encode themselves when the area changes — that
-/// is what makes the image survive a resize.
-pub fn draw(f: &mut Frame, area: Rect, url: Option<&str>, art: &mut ArtCache) {
-    if !should_draw(area) || !art.is_enabled() {
+/// Keep the panel stable while a cover loads or when a song has no artwork.
+pub fn draw(f: &mut Frame, area: Rect, url: Option<&str>, art: &mut ArtCache, t: &Theme) {
+    if !art.is_enabled() || !should_draw(area) {
         return;
     }
-    let Some(url) = url else { return };
-    let Some(proto) = art.images.get_mut(url) else {
+    if let Some(cover) = url.and_then(|url| art.images.get_mut(url)) {
+        f.render_stateful_widget(StatefulImage::default(), area, cover);
         return;
-    };
-    f.render_stateful_widget(StatefulImage::default(), area, proto);
+    }
+
+    let brand = Line::from(vec![
+        Span::styled("♪  ", Style::default().fg(t.accent).bold()),
+        Span::styled("ytm-tui", Style::default().fg(t.fg).bold()),
+    ])
+    .centered();
+    f.render_widget(
+        brand,
+        Rect::new(area.x, area.y + area.height / 2, area.width, 1),
+    );
 }
 
 /// A list-row cover is four columns wide, never 600px. Fitting it inside 96px
@@ -610,12 +622,60 @@ mod tests {
     }
 
     #[test]
+    fn sixel_terminals_show_text_until_real_art_arrives() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let picker = picker_from_probe_responses(&[Response::Sixel], false);
+        let mut art = ArtCache::with_picker(Some(picker));
+        let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        let theme = Theme::default();
+        let frame = terminal
+            .draw(|f| draw(f, f.area(), Some("song"), &mut art, &theme))
+            .unwrap();
+        assert_eq!(frame.buffer[(15, 10)].symbol(), "♪");
+        assert_eq!(frame.buffer[(15, 10)].fg, theme.accent);
+        assert!(
+            frame
+                .buffer
+                .content()
+                .iter()
+                .all(|cell| !cell.symbol().contains('\x1b'))
+        );
+        assert!(art.is_empty());
+        assert!(art.palette("song").is_none());
+
+        art.insert("song", gradient(), false);
+        let frame = terminal
+            .draw(|f| draw(f, f.area(), Some("song"), &mut art, &theme))
+            .unwrap();
+        assert!(frame.buffer[(0, 0)].symbol().contains('\x1b'));
+        assert_ne!(frame.buffer[(15, 10)].symbol(), "♪");
+    }
+
+    #[test]
+    fn text_terminals_get_a_centered_wordmark_without_half_block_stripes() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut art = ArtCache::for_test();
+        let mut terminal = Terminal::new(TestBackend::new(20, 11)).unwrap();
+        let frame = terminal
+            .draw(|f| draw(f, f.area(), None, &mut art, &Theme::default()))
+            .unwrap();
+        let text: String = frame
+            .buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert_eq!(text.trim(), "♪  ytm-tui");
+        assert_eq!(frame.buffer[(5, 5)].symbol(), "♪");
+    }
+
+    #[test]
     fn the_cache_is_bounded_so_a_long_session_cannot_exhaust_memory() {
         // Each entry retains a full decoded 600x600 image (~1 MiB). Unbounded,
         // an evening of 100 tracks held ~100 MiB and 500 held ~500 MiB.
         let mut c = ArtCache::for_test();
         for i in 0..(ArtCache::MAX_IMAGES + 20) {
-            c.insert(&format!("u{i}"), tiny(i as u8));
+            c.insert(&format!("u{i}"), tiny(i as u8), false);
         }
         assert_eq!(
             c.len(),
@@ -630,7 +690,7 @@ mod tests {
         // that is actually drawn must never be the one evicted.
         let mut c = ArtCache::for_test();
         for i in 0..(ArtCache::MAX_IMAGES + 1) {
-            c.insert(&format!("u{i}"), tiny(i as u8));
+            c.insert(&format!("u{i}"), tiny(i as u8), false);
         }
         assert!(c.get("u0").is_none(), "the oldest must have been evicted");
         assert!(
@@ -645,18 +705,25 @@ mod tests {
         // in the order queue would evict a live image early.
         let mut c = ArtCache::for_test();
         for _ in 0..(ArtCache::MAX_IMAGES + 5) {
-            c.insert("same", tiny(1));
+            c.insert("same", tiny(1), false);
         }
         assert_eq!(c.len(), 1, "one URL is one entry however often it arrives");
     }
 
     #[test]
-    fn a_disabled_cache_still_stores_nothing() {
+    fn a_disabled_cache_keeps_only_colors_and_avoids_refetching() {
         // The existing guarantee: with no picker there is nothing that could
         // render an image, so keeping it would leak for every track played.
         let mut c = ArtCache::disabled();
-        c.insert("u1", tiny(1));
+        c.insert("u1", tiny(1), false);
         assert_eq!(c.len(), 0);
+        assert!(c.palette("u1").is_some());
+        assert!(!c.should_fetch("u1"));
+        for i in 0..ArtCache::MAX_IMAGES {
+            c.insert(&format!("other{i}"), tiny(1), false);
+        }
+        assert!(c.palette("u1").is_none());
+        assert!(c.should_fetch("u1"));
     }
 
     #[test]
@@ -752,7 +819,7 @@ mod tests {
     fn a_row_insert_cannot_evict_now_playing_art() {
         let mut c = ArtCache::for_test();
         for i in 0..ArtCache::MAX_IMAGES {
-            c.insert(&format!("np{i}"), tiny(i as u8));
+            c.insert(&format!("np{i}"), tiny(i as u8), false);
         }
         for i in 0..(ArtCache::MAX_ROWS + 1) {
             c.insert_row(&format!("r{i}"), tiny(i as u8));

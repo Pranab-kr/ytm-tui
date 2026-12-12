@@ -17,6 +17,9 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 directories.workspace = true
+unicode-script.workspace = true
+lipilekhika.workspace = true
+uroman.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

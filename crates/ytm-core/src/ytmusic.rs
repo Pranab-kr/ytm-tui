@@ -563,6 +563,27 @@ impl ytmapi_rs::query::PostQuery for GetHomeContinuationQuery {
 /// a round trip the user waits on. Measured live 2026-08-31.
 const HOME_PAGES: usize = 3;
 
+/// Artist pages and their full song lists are public for both token types.
+async fn fetch_artist_tracks<A: AuthToken>(
+    api: &YtMusic<A>,
+    id: ArtistId,
+) -> Result<Vec<Track>, SourceError> {
+    let raw = api
+        .get_artist(ytmapi_rs::common::ArtistChannelID::from_raw(id.as_str()))
+        .await
+        .map_err(classify)?;
+    let Some(songs) = raw.top_releases.songs else {
+        return Ok(Vec::new());
+    };
+    let preview = songs
+        .results
+        .iter()
+        .map(mapping::track_from_artist_song)
+        .collect();
+    let full = fetch_playlist_tracks(api, PlaylistId::from(songs.browse_id.get_raw())).await;
+    Ok(better_artist_tracks(preview, full))
+}
+
 /// Which song list to show for an artist: the full playlist, or the page preview.
 /// The shelf is a ~5-row preview with no thumbnail and no duration; its
 /// `browse_id` playlist has both, so it wins when it arrived with as many rows.
@@ -697,34 +718,7 @@ macro_rules! impl_music_source {
             }
 
             fn artist_tracks(&self, id: ArtistId) -> BoxFut<'_, Vec<Track>> {
-                Box::pin(async move {
-                    let raw = self
-                        .api
-                        .get_artist(ytmapi_rs::common::ArtistChannelID::from_raw(id.as_str()))
-                        .await
-                        .map_err(classify)?;
-                    // `top_releases.songs` is the artist page's song shelf. An
-                    // artist with no shelf yields an empty list rather than an
-                    // error — nothing is broken, there is just nothing to play.
-                    let Some(songs) = raw.top_releases.songs else {
-                        return Ok(Vec::new());
-                    };
-
-                    // That shelf is the web UI's ~5-row preview above "Show all",
-                    // and `ArtistSong` carries no thumbnail or duration, so those
-                    // rows render bare. One request on `browse_id` buys both.
-                    let preview: Vec<Track> = songs
-                        .results
-                        .iter()
-                        .map(mapping::track_from_artist_song)
-                        .collect();
-                    let full = self
-                        .playlist_tracks(PlaylistId::from(songs.browse_id.get_raw()))
-                        .await;
-                    // A failed or empty follow-up keeps the preview: five playable
-                    // rows beat an error for something the user can already see.
-                    Ok(better_artist_tracks(preview, full))
-                })
+                Box::pin(fetch_artist_tracks(&self.api, id))
             }
 
             fn album_tracks(&self, id: AlbumId) -> BoxFut<'_, Vec<Track>> {
@@ -951,22 +945,7 @@ impl MusicSource for YtMusicSource<NoAuthToken> {
     }
 
     fn artist_tracks(&self, id: ArtistId) -> BoxFut<'_, Vec<Track>> {
-        Box::pin(async move {
-            let raw = self
-                .api
-                .get_artist(ytmapi_rs::common::ArtistChannelID::from_raw(id.as_str()))
-                .await
-                .map_err(classify)?;
-            let Some(songs) = raw.top_releases.songs else {
-                return Ok(Vec::new());
-            };
-            let preview = songs
-                .results
-                .iter()
-                .map(mapping::track_from_artist_song)
-                .collect();
-            Ok(preview)
-        })
+        Box::pin(fetch_artist_tracks(&self.api, id))
     }
 
     fn album_tracks(&self, id: AlbumId) -> BoxFut<'_, Vec<Track>> {
@@ -1129,6 +1108,16 @@ mod tests {
         ] {
             assert!(matches!(error, SourceError::NotAuthenticated));
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "live public artist search and track lookup"]
+    async fn guest_can_find_an_artist_and_open_their_tracks() {
+        let source = YtMusicSource::unauthenticated().await.unwrap();
+        let artists = source.search_artists("Daft Punk".into()).await.unwrap();
+        let artist = artists.first().expect("artist search results");
+        let tracks = source.artist_tracks(artist.id.clone()).await.unwrap();
+        assert!(!tracks.is_empty(), "artist page returned no songs");
     }
 
     #[tokio::test]

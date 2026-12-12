@@ -475,9 +475,8 @@ fn top_up(path: &std::path::Path) -> color_eyre::Result<()> {
     Ok(())
 }
 
-/// Write the documented config and open it in `$EDITOR` (FR-U9). The file that lands
-/// carries every setting and keybinding at its default, commented out, so changing
-/// one is uncommenting a line. An existing file is opened as it is, never overwritten.
+/// Write the documented config and open it in `$EDITOR` (FR-U9).
+/// Top up older files with commented examples, preserving existing settings.
 fn run_config(path_override: Option<&std::path::Path>, no_edit: bool) -> color_eyre::Result<()> {
     let path = path_override
         .map(std::path::Path::to_path_buf)
@@ -508,8 +507,7 @@ fn run_config(path_override: Option<&std::path::Path>, no_edit: bool) -> color_e
     }
 
     if no_edit {
-        println!("\nEvery setting and keybinding is in that file, commented out at its");
-        println!("default. Uncomment a line to change it.");
+        println!("\nEdit a setting or uncomment a keybinding to customize ytm-tui.");
         return Ok(());
     }
 
@@ -678,12 +676,12 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
         })?;
     apply_startup_shuffle(&player, cfg.playback.shuffle);
 
-    // A guest cannot enter the account panes, so `ui.start_pane` would strand
-    // them on an empty one. Search is where they can actually do something.
-    let start_pane = if guest {
+    // Guests can start on public artists, local panes or song search.
+    let requested = cfg.ui.start_pane.pane();
+    let start_pane = if guest && requested.requires_auth() {
         ytm_tui::app::Pane::Search
     } else {
-        cfg.ui.start_pane.pane()
+        requested
     };
     let mut state = AppState {
         volume,
@@ -691,6 +689,7 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
         guest,
         lyrics: ytm_tui::app::LyricsPanel {
             visible: cfg.ui.lyrics,
+            romanized: cfg.ui.romanize_lyrics,
             ..Default::default()
         },
         // Playlists by default rather than Home: your own playlists are what
@@ -701,20 +700,9 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
             .iter()
             .position(|p| *p == start_pane)
             .unwrap_or(0),
-        focus: if guest {
-            // Straight into the query field: typing is the first useful thing a
-            // guest can do.
-            ytm_tui::app::Focus::SearchInput
-        } else {
-            // Place-holder; replaced below by `focus_list()` so the start pane
-            // mirrors pressing its number key.
-            ytm_tui::app::Focus::Sidebar
-        },
         ..Default::default()
     };
-    if !guest {
-        state.focus_list();
-    }
+    state.focus_list();
     // Skipped for a guest: the cache holds the previous session's library, and
     // those rows belong to panes a guest cannot open (FR-G9).
     if let Some(c) = cache.as_ref() {

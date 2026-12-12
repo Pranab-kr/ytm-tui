@@ -1,217 +1,223 @@
-//! The `?` overlay: every binding, in two columns (FR-U2).
+//! Keyboard reference grouped by task. Page complete groups where possible.
 
 use crate::{
-    event::InputAction,
+    event::InputAction as A,
     keymap::KeyMap,
     theme::Theme,
-    util::text::{display_width, pad_to_width},
-    widgets::toast::centered_rect,
+    util::text::{display_width, truncate_to_width},
 };
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear},
 };
 
-/// Largest share of the frame the overlay may take. It is sized to its content
-/// and only clamped by these.
-const MAX_WIDTH_PCT: u16 = 90;
-const MAX_HEIGHT_PCT: u16 = 90;
-/// Most columns worth trying. Beyond this the eye stops tracking rows.
-const MAX_COLS: usize = 3;
-/// Columns reserved for the key itself; wide enough for `^d/^u` without clipping.
-const KEY_WIDTH: usize = 6;
-/// Below this, an action name is truncated past recognition, so use one fewer
-/// column instead.
-const MIN_LABEL_WIDTH: usize = 8;
+type Entry = (String, &'static str);
+type Group = (&'static str, Vec<Entry>);
 
-/// Lower-case, human-readable action names. Hand-written rather than derived
-/// from `Debug`, so the overlay reads as help text and not as Rust.
-fn action_label(a: &InputAction) -> Option<&'static str> {
-    use InputAction as A;
-    Some(match a {
-        A::Quit => "quit",
-        // Not listed: Ctrl+C is not a `[keys]` binding, and the overlay's
-        // "Not remappable" section already names it.
-        A::ForceQuit => return None,
-        A::Up => "up",
-        A::Down => "down",
-        A::Left => "back / sidebar",
-        A::Right => "open / list",
-        A::Home => "first row",
-        A::End => "last row",
-        A::TogglePause => "play / pause",
-        A::NextTrack => "next track",
-        A::PrevTrack => "previous track",
-        A::SeekForward => "seek forward",
-        A::SeekBack => "seek back",
-        A::VolumeUp => "volume up",
-        A::VolumeDown => "volume down",
-        A::ToggleMute => "mute",
-        A::ToggleShuffle => "shuffle",
-        A::CycleRepeat => "repeat mode",
-        A::OpenSearch => "search title or lyric",
-        A::OpenFilter => "filter this list",
-        A::CenterOnCursor => "centre this row",
-        A::FocusCurrent => "focus playing song",
-        A::OpenQueue => "queue",
-        A::OpenHelp => "this help",
-        A::OpenLyrics => "toggle lyrics panel",
-        A::AddToQueue => "add to queue",
-        A::PlayNext => "play next",
-        A::MoveEntryUp => "move entry up",
-        A::MoveEntryDown => "move entry down",
-        A::ClearQueue => "clear queue",
-        A::CreatePlaylist => "new playlist",
-        A::RenamePlaylist => "rename playlist",
-        A::DeletePlaylist => "delete playlist",
-        A::RemoveFromPlaylist => "remove entry",
-        A::AddToPlaylist => "add to playlist",
-        A::Refresh => "reload",
-        A::ToggleMark => "mark row",
-        A::ToggleVisual => "visual select",
-        A::CycleTheme => "next theme",
-        A::EditConfig => "edit config",
-        A::Download => "download track",
-        // Not bindings a user presses on purpose.
-        A::Confirm | A::Cancel | A::NextPane | A::PrevPane => return None,
-        // Wheel motion, not a binding anyone types.
-        A::ScrollUp | A::ScrollDown => return None,
-        A::PageUp | A::PageDown | A::GoTo(_) | A::Char(_) | A::Backspace => return None,
-        // Text-field editing. Listed in FIXED_ROWS with their real chords
-        // instead: they are Ctrl combinations, not remappable single chars, and
-        // they only do anything while the search field has focus.
-        A::DeleteWordBack
-        | A::WordLeft
-        | A::WordRight
-        | A::CharLeft
-        | A::CharRight
-        | A::LineStart
-        | A::LineEnd => return None,
-    })
-}
-
-/// Rows of `key  action`, from the *live* keymap — a user who rebound `quit`
-/// must not be told to press `q`.
-fn rows(km: &KeyMap) -> Vec<(String, &'static str)> {
-    let mut v: Vec<(String, &'static str)> = km
-        .bindings()
-        .iter()
-        .filter_map(|(k, a)| action_label(a).map(|l| (k.clone(), l)))
-        .collect();
-    v.extend(FIXED_ROWS.iter().map(|(k, l)| ((*k).to_owned(), *l)));
-    v
-}
-
-/// Fixed bindings that `KeyMap::bindings` cannot report (FR-U2).
-const FIXED_ROWS: [(&str, &str); 6] = [
-    ("1-8", "jump to source"),
-    ("tab", "next source"),
-    ("^d/^u", "half page down/up"),
-    ("^w", "delete word (search)"),
-    ("^\u{2190}\u{2192}", "word motion (search)"),
-    ("^a/^e", "line start/end (search)"),
-];
-
-/// Fewest readable columns that fit all bindings in the available area.
-fn layout(n: usize, w: usize, h: usize) -> (usize, usize) {
-    let min_col_w = KEY_WIDTH + MIN_LABEL_WIDTH;
-    let max_cols = (w / min_col_w).clamp(1, MAX_COLS);
-    let cols = (1..=max_cols)
-        .find(|c| n.div_ceil(*c) <= h)
-        .unwrap_or(max_cols);
-    (cols, w / cols)
-}
-
-/// Widest `key + label` a column needs to avoid truncating anything.
-fn natural_col_width(rows: &[(String, &'static str)]) -> usize {
-    rows.iter()
-        .map(|(_, l)| KEY_WIDTH + display_width(l))
-        .max()
-        .unwrap_or(KEY_WIDTH)
-        + 1 // a column of gutter between columns
-}
-
-pub fn draw(f: &mut Frame, area: Rect, km: &KeyMap, t: &Theme) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let all = rows(km);
-    if all.is_empty() {
-        return;
-    }
-
-    // Bound first, then fit inside the bound.
-    let max = centered_rect(MAX_WIDTH_PCT, MAX_HEIGHT_PCT, area);
-    let (max_iw, max_ih) = (
-        max.width.saturating_sub(2) as usize,
-        max.height.saturating_sub(2) as usize,
-    );
-    if max_iw == 0 || max_ih == 0 {
-        return;
-    }
-    let (cols, _) = layout(all.len(), max_iw, max_ih);
-    let per_col = all.len().div_ceil(cols);
-
-    let want_w = (natural_col_width(&all) * cols + 2).min(max.width as usize) as u16;
-    let want_h = (per_col.min(max_ih) + 2) as u16;
-    let rect = Rect {
-        x: area.x + (area.width.saturating_sub(want_w)) / 2,
-        y: area.y + (area.height.saturating_sub(want_h)) / 2,
-        width: want_w,
-        height: want_h,
+/// Look up every configurable binding in the live keymap. Fixed chords are
+/// listed alongside the actions they complement.
+fn groups(km: &KeyMap) -> Vec<Group> {
+    let key = |action, label| km.shortcut(action).map(|k| (k, label));
+    let fixed = |k: &str, label| Some((k.to_owned(), label));
+    let zz = if km.bindings().iter().any(|(k, _)| k == "z") {
+        None
+    } else {
+        fixed("zz", "center current row")
     };
+    [
+        (
+            "Playback",
+            vec![
+                key(A::TogglePause, "play / pause"),
+                key(A::NextTrack, "next track"),
+                key(A::PrevTrack, "previous track"),
+                key(A::SeekForward, "seek forward"),
+                key(A::SeekBack, "seek back"),
+                key(A::VolumeUp, "volume up"),
+                key(A::VolumeDown, "volume down"),
+                key(A::ToggleMute, "mute"),
+                key(A::ToggleShuffle, "shuffle"),
+                key(A::CycleRepeat, "repeat mode"),
+            ],
+        ),
+        (
+            "Navigation",
+            vec![
+                key(A::OpenSearch, "search music or lyrics"),
+                key(A::OpenQueue, "open queue"),
+                fixed("1-8", "jump to source"),
+                fixed("Tab", "next source"),
+                fixed("Enter", "open / play"),
+                key(A::Up, "move up"),
+                key(A::Down, "move down"),
+                key(A::Left, "back / sidebar"),
+                key(A::Right, "open / list"),
+                key(A::Home, "first row"),
+                key(A::End, "last row"),
+                key(A::Quit, "quit"),
+            ],
+        ),
+        (
+            "Queue & selection",
+            vec![
+                key(A::AddToQueue, "add to queue"),
+                key(A::PlayNext, "play next"),
+                key(A::FocusCurrent, "focus playing song"),
+                key(A::MoveEntryUp, "move entry up"),
+                key(A::MoveEntryDown, "move entry down"),
+                key(A::ClearQueue, "clear queue"),
+                key(A::ToggleMark, "mark row"),
+                key(A::ToggleVisual, "visual select"),
+                key(A::RemoveFromPlaylist, "remove entry"),
+            ],
+        ),
+        (
+            "Lyrics & display",
+            vec![
+                key(A::OpenLyrics, "show / hide lyrics"),
+                key(A::ToggleRomanization, "romanized lyrics"),
+                key(A::CycleTheme, "cycle themes"),
+                key(A::ToggleAdaptive, "cover colors"),
+                key(A::EditConfig, "edit config"),
+                key(A::OpenHelp, "keyboard help"),
+            ],
+        ),
+        (
+            "Search & movement",
+            vec![
+                key(A::OpenFilter, "filter this list"),
+                fixed("^w", "delete word"),
+                fixed("^←/→", "move by word"),
+                fixed("^a/e", "line start / end"),
+                fixed("^d/u", "half page down / up"),
+                key(A::CenterOnCursor, "center current row").or(zz),
+            ],
+        ),
+        (
+            "Library",
+            vec![
+                key(A::AddToPlaylist, "add to playlist"),
+                key(A::CreatePlaylist, "new playlist"),
+                key(A::RenamePlaylist, "rename playlist"),
+                key(A::DeletePlaylist, "delete playlist"),
+                key(A::Download, "download track"),
+                key(A::Refresh, "reload"),
+            ],
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(title, rows)| {
+        let entries: Vec<_> = rows.into_iter().flatten().collect();
+        (!entries.is_empty()).then_some((title, entries))
+    })
+    .collect()
+}
 
-    let mut block = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(
-            " Help ",
-            Style::default()
-                .fg(t.fg_bright)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(t.accent));
-    if t.bg != Color::Reset {
-        block = block.style(Style::default().bg(t.bg));
-    }
-    let inner = block.inner(rect);
-
-    // Clear first, or the list underneath shows through the overlay.
-    f.render_widget(Clear, rect);
-    f.render_widget(block, rect);
-    if inner.width == 0 || inner.height == 0 {
+pub fn draw(f: &mut Frame, area: Rect, km: &KeyMap, t: &Theme, page: isize) {
+    if area.width < 12 || area.height < 6 {
         return;
     }
-
-    let col_w = inner.width as usize / cols;
-    let lines: Vec<Line> = (0..per_col.min(inner.height as usize))
-        .map(|i| {
-            let mut spans = Vec::new();
-            for c in 0..cols {
-                let Some((key, label)) = all.get(i + c * per_col) else {
-                    break;
-                };
-                spans.push(Span::styled(
-                    pad_to_width(key, KEY_WIDTH),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                ));
-                spans.push(Span::styled(
-                    pad_to_width(label, col_w.saturating_sub(KEY_WIDTH)),
-                    Style::default().fg(t.fg),
-                ));
-            }
-            Line::from(spans)
+    let width = area.width.saturating_sub(4).clamp(12, 114);
+    let cols = ((width - 2) / 34).clamp(1, 3) as usize;
+    let col_w = (width - 2) / cols as u16;
+    let max_rows = area.height.saturating_sub(6).max(2) as usize;
+    let groups = groups(km);
+    // A short screen may need a group to continue on the next page. Keep
+    // its heading on each part so the actions always have context.
+    let cells: Vec<_> = groups
+        .iter()
+        .flat_map(|(title, entries)| entries.chunks(max_rows - 1).map(move |part| (*title, part)))
+        .collect();
+    let bands: Vec<_> = cells
+        .chunks(cols)
+        .map(|row| {
+            let height = row
+                .iter()
+                .map(|(_, entries)| entries.len() + 1)
+                .max()
+                .unwrap_or(0);
+            (row, height)
         })
         .collect();
-
-    let para = if t.bg != Color::Reset {
-        Paragraph::new(lines).style(Style::default().bg(t.bg))
+    let mut pages = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (i, (_, height)) in bands.iter().enumerate() {
+        if used > 0 && used + 1 + height > max_rows {
+            pages.push((start..i, used));
+            start = i;
+            used = 0;
+        }
+        used += usize::from(used > 0) + height;
+    }
+    pages.push((start..bands.len(), used));
+    let index = page.rem_euclid(pages.len() as isize) as usize;
+    let (range, _) = &pages[index];
+    let height = (pages.iter().map(|(_, h)| *h).max().unwrap_or(0) as u16 + 4).min(area.height);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let bg = t.surface();
+    let normal = Style::default().bg(bg).fg(t.fg);
+    let accent = normal.fg(t.accent).bold();
+    let dim = normal.fg(t.fg_dim);
+    let title = Line::from(vec![
+        Span::styled(" Help ", normal.fg(t.fg_bright).bold()),
+        Span::styled(" /  Keyboard shortcuts ", normal),
+    ]);
+    let footer = if pages.len() > 1 {
+        format!(" ← →  {}/{}   Esc close ", index + 1, pages.len())
     } else {
-        Paragraph::new(lines)
+        " Esc close ".to_owned()
     };
-    f.render_widget(para, inner);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(normal)
+        .border_style(dim)
+        .title_top(title)
+        .title_bottom(Line::styled(footer, normal).right_aligned());
+    f.render_widget(Clear, rect);
+    f.render_widget(block, rect);
+
+    let mut y = rect.y + 2;
+    for (band, height) in &bands[range.clone()] {
+        for (col, (title, rows)) in band.iter().enumerate() {
+            let x = rect.x + 3 + col as u16 * col_w;
+            let w = col_w.saturating_sub(4);
+            let rule = "─".repeat((w as usize).saturating_sub(title.len() + 2));
+            let heading = Line::from(vec![
+                Span::styled(title.to_uppercase(), accent),
+                Span::styled(format!("  {rule}"), normal.fg(t.divider())),
+            ]);
+            f.render_widget(heading, Rect::new(x, y, w, 1));
+            let key_w = rows
+                .iter()
+                .map(|(k, _)| display_width(k))
+                .max()
+                .unwrap_or(1)
+                .max(3);
+            for (i, (key, label)) in rows.iter().enumerate() {
+                let key = format!("{key:^key_w$}");
+                let line = Line::from(vec![
+                    Span::styled(key, accent.bg(t.bg_sel)),
+                    Span::raw("  "),
+                    Span::styled(
+                        truncate_to_width(label, (w as usize).saturating_sub(key_w + 2)),
+                        normal,
+                    ),
+                ]);
+                f.render_widget(line, Rect::new(x, y + 1 + i as u16, w, 1));
+            }
+        }
+        y += *height as u16 + 1;
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +259,21 @@ mod tests {
             modal: Some(Modal::Help),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn small_screens_can_reach_each_group_and_return_to_the_first_page() {
+        use crate::event::{AppEvent, InputAction};
+        let mut state = help_open();
+        let first = text_of(&state);
+        assert!(first.contains("PLAYBACK") && first.contains("space"));
+        state.apply(AppEvent::Input(InputAction::NextPane));
+        assert!(text_of(&state).contains("LYRICS & DISPLAY"));
+        assert!(text_of(&state).contains("LIBRARY"));
+        state.apply(AppEvent::Input(InputAction::Right));
+        assert_eq!(text_of(&state), first);
+        state.apply(AppEvent::Input(InputAction::OpenHelp));
+        assert!(state.modal.is_none());
     }
 
     #[test]
@@ -333,7 +354,10 @@ mod tests {
     #[test]
     fn the_overlay_lists_the_visual_select_binding() {
         // FR-U2: a key the user can press must be discoverable from `?`.
-        let rows = super::rows(&KeyMap::default());
+        let rows: Vec<_> = super::groups(&KeyMap::default())
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .collect();
         assert!(
             rows.iter().any(|(k, l)| k == "V" && *l == "visual select"),
             "V must be listed, got: {rows:?}"
