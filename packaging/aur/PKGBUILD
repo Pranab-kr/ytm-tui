@@ -6,7 +6,7 @@
 # pkgver and sha256sums in step with it.
 
 pkgname=ytm-tui-bin
-pkgver=0.4.0
+pkgver=0.4.1
 pkgrel=1
 pkgdesc='Terminal client for YouTube Music'
 arch=('x86_64')
@@ -20,7 +20,7 @@ conflicts=('ytm-tui')
 options=('!strip' '!debug')
 source=("${url}/releases/download/v${pkgver}/ytm-tui-v${pkgver}-${CARCH}-linux.tar.gz"
         'LICENSE')
-sha256sums=('dc672d34f888d08288bfc0dce0a3a2ec3c212f0d27fadf905456d25eb367312d'
+sha256sums=('21a736bed4fb2a65351499a3e984816b4382ad5cc6dfb13b6f2ce12dd032eb22'
             '3c8b2b3792a5e3bee94b2b58185affdb1aae52ad76e71a0efa76110918cf409b')
 
 package() {

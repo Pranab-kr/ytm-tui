@@ -1,6 +1,6 @@
 pkgbase = ytm-tui-bin
 	pkgdesc = Terminal client for YouTube Music
-	pkgver = 0.4.0
+	pkgver = 0.4.1
 	pkgrel = 1
 	url = https://github.com/Pranab-kr/ytm-tui
 	arch = x86_64
@@ -11,9 +11,9 @@ pkgbase = ytm-tui-bin
 	conflicts = ytm-tui
 	options = !strip
 	options = !debug
-	source = https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-linux.tar.gz
+	source = https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.1/ytm-tui-v0.4.1-x86_64-linux.tar.gz
 	source = LICENSE
-	sha256sums = dc672d34f888d08288bfc0dce0a3a2ec3c212f0d27fadf905456d25eb367312d
+	sha256sums = 21a736bed4fb2a65351499a3e984816b4382ad5cc6dfb13b6f2ce12dd032eb22
 	sha256sums = 3c8b2b3792a5e3bee94b2b58185affdb1aae52ad76e71a0efa76110918cf409b
 
 pkgname = ytm-tui-bin
