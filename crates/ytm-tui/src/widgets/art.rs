@@ -13,13 +13,10 @@ use ratatui_image::picker::cap_parser::QueryStdioOptions;
 #[cfg(any(windows, test))]
 use ratatui_image::{
     FontSize,
+    picker::ProtocolType,
     picker::cap_parser::{Parser, Response},
 };
-use ratatui_image::{
-    StatefulImage,
-    picker::{Picker, ProtocolType},
-    protocol::StatefulProtocol,
-};
+use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
 use std::collections::{HashMap, HashSet};
 
 /// True when running inside tmux, where probing stdio breaks key input.
