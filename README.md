@@ -1,226 +1,211 @@
 # ytm-tui
 
-YouTube Music client for the terminal, written in Rust — runs natively on **Linux** and **Windows** with a built-in pure-Rust audio engine (no `mpv` required).
+A keyboard-first YouTube Music player for **Windows and Linux**. Search for a song, queue an album, follow synced lyrics, and save tracks for offline playback.
 
-Browse Home, playlists, liked songs, albums and artists. Search tracks, manage the queue, view live synced lyrics, and play music from the keyboard.
+[Download v0.4.0](https://github.com/Pranab-kr/ytm-tui/releases/tag/v0.4.0) · [Installation](#installation) · [Keybindings](#keybindings) · [Configuration](#configuration) · [Release notes](RELEASE_NOTES.md)
 
 ## Features
 
-- **Pure-Rust audio engine** (`symphonia` + `symphonia-opus` + `cpal` + lock-free `rtrb`): single standalone binary with zero `mpv` / DLL dependencies on Linux and Windows.
-- **Stream-into-cache ("Vault") + gapless playback**: streamed audio saves straight into your LRU cache as it plays, and the next queued track pre-buffers before EOF for zero-gap transitions.
-- **Loudness normalization (`-14 LUFS`)**: automatic gentle volume leveling across quiet and loud tracks (`playback.normalize`).
-- **Live synced lyrics (`y`)**: time-synced LRC lyrics from LRCLIB highlighted live against playback position, with scrolling and plain-lyrics fallback.
-- **Adaptive theme (`theme = "adaptive"`)**: dynamically tints the UI accent and selection highlight from the playing track's album art, alongside six built-in themes (`tokyonight`, `gruvbox`, `nord`, `dracula`, `dawn`, `paper`).
-- **Radio / Autoplay (`playback.autoplay`)**: automatically queues YouTube Music's "Up Next" radio tracks when the queue runs out.
-- Home recommendations, playlists (including >100-track continuations), liked songs, albums, artists, online search, and offline downloads (`d`).
-- Vim and arrow navigation (`j`/`k`, `g`/`G`, Ctrl+d/u, visual selection `V`, `1`–`8` tabs) plus mouse scroll/click support.
-- Album art in Kitty, Sixel, iTerm2, and Windows Terminal (with automatic safe halfblock fallback) backed by a 128 MiB persistent disk cache.
-- OS media keys and now-playing integration (**MPRIS** on Linux, **Windows SMTC** on Windows 10/11).
-- Guest mode without an account, or sign in with cookies to reach your library.
+- **Listen as a guest** or sign in to browse Home, playlists, liked songs, albums and followed artists. Search by title, artist or lyric.
+- **Follow the lyrics** in the side panel or a compact overlay. Press `y` to show or hide lyrics and `Y` to switch between the original script and an approximate pronunciation in Latin letters. Romanization runs locally and preserves timing.
+- **Match the cover** with the default Adaptive theme. Even monochrome artwork gets its own palette. Press `T` for cover colors or `t` to cycle presets.
+- **Control playback** with Vim keys, arrow keys, the mouse or system media controls through MPRIS on Linux and SMTC on Windows.
+- **Keep the music going** with a built-in Rust audio engine, gapless preloading, volume normalization toward −14 LUFS and optional radio autoplay. Streams fill a bounded cache as you listen. Press `d` to keep a permanent download.
+- **See album art** in Kitty, iTerm2 and Sixel-capable terminals, including supported versions of Windows Terminal. Other terminals use text blocks.
 
 ## Installation
 
-### Prerequisites
+Install [yt-dlp](https://github.com/yt-dlp/yt-dlp) for stream extraction and downloads. Keep it up to date if playback starts failing. As of v0.4.0, audio playback is built in and you can run the player without `mpv`.
 
-`ytm-tui` has a built-in pure-Rust audio engine — **no `mpv` needed**. The only runtime dependency is `yt-dlp` for extracting YouTube stream URLs and offline downloads.
+### Windows
 
-- **Windows (Native)**:
-    ```powershell
-    winget install yt-dlp.yt-dlp
-    ```
-- **Arch, Manjaro, CachyOS and EndeavourOS**:
-    ```bash
-    sudo pacman -S yt-dlp
-    ```
-- **Debian and Ubuntu**:
-    ```bash
-    sudo apt update && sudo apt install yt-dlp
-    ```
-- **Fedora**:
-    ```bash
-    sudo dnf install yt-dlp
-    ```
-- **macOS with Homebrew**:
-    ```bash
-    brew install yt-dlp
-    ```
+Install yt-dlp from PowerShell.
 
-### 1. Install `ytm-tui`
-
-#### Windows (Native Installer or Portable `.exe`)
-
-1. Open the [Releases](https://github.com/Pranab-kr/ytm-tui/releases) page.
-2. Either:
-   - Run **`ytm-tui-v0.3.2-x86_64-windows-setup.exe`** (per-user installer, no admin UAC prompt, adds Start Menu shortcut and optional `PATH` entry), **or**
-   - Download **`ytm-tui-v0.3.2-x86_64-windows.zip`**, extract `ytm-tui.exe`, and double-click it (opens in Windows Terminal / Console) or run `ytm-tui` from PowerShell / Windows Terminal.
-
-#### Arch Linux: pacman package
-
-Every release ships a pacman package, so pacman owns the files and can remove them again:
-
-```bash
-curl -fLO https://github.com/Pranab-kr/ytm-tui/releases/download/v0.3.2/ytm-tui-bin-0.3.2-1-x86_64.pkg.tar.zst
-sudo pacman -U ytm-tui-bin-0.3.2-1-x86_64.pkg.tar.zst
+```powershell
+winget install yt-dlp.yt-dlp
 ```
 
-Adjust the version for the release you want, or download the `.pkg.tar.zst` from the [Releases](https://github.com/Pranab-kr/ytm-tui/releases) page and run `sudo pacman -U ytm-tui-bin-*.pkg.tar.zst`. `yt-dlp` and `alsa-lib` are installed automatically as dependencies.
+Run the [per-user installer](https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-windows-setup.exe) and open a fresh terminal to run `ytm-tui`. For a portable setup, extract the [Windows ZIP](https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-windows.zip) and run `ytm-tui.exe` directly.
 
-The package is not on the AUR yet: `ytm-tui-bin` will be published there as soon as AUR account registration reopens. Until then, the command above is the same package.
+### Arch Linux
 
-#### Download a pre-built Linux binary
+Install the pacman package from GitHub Releases. It declares `yt-dlp` and `alsa-lib` as dependencies.
 
-For every other Linux distribution, downloading a release is quicker than building from source.
+```bash
+curl -fLO https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-bin-0.4.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ytm-tui-bin-0.4.0-1-x86_64.pkg.tar.zst
+```
 
-1. Open the [Releases](https://github.com/Pranab-kr/ytm-tui/releases) page.
-2. Download the archive for your platform, for example `ytm-tui-v0.3.2-x86_64-linux.tar.gz`.
-3. Extract it and put `ytm-tui` on your PATH:
-    ```bash
-    tar -xzf ytm-tui-*.tar.gz
-    cd ytm-tui-*/
-    chmod +x ytm-tui
-    mv ytm-tui ~/.local/bin/   # or: sudo mv ytm-tui /usr/local/bin/
-    ```
+### Other Linux distributions
 
-#### Build from source
+Install yt-dlp with `sudo apt install yt-dlp` on Debian or Ubuntu, or `sudo dnf install yt-dlp` on Fedora. The player uses ALSA for audio output.
 
-With Rust installed (on Linux, install `libasound2-dev` / `alsa-lib`; on Windows, MSVC build tools only):
+```bash
+curl -fLO https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-linux.tar.gz
+tar -xzf ytm-tui-v0.4.0-x86_64-linux.tar.gz
+install -Dm755 ytm-tui-v0.4.0-x86_64-linux/ytm-tui ~/.local/bin/ytm-tui
+```
+
+Make sure `~/.local/bin` is on your `PATH`. All four release downloads are for x86-64. You can compare their SHA-256 hashes against `SHA256SUMS.txt` on the [release page](https://github.com/Pranab-kr/ytm-tui/releases/tag/v0.4.0).
+
+### Build from source
+
+Install Rust with rustup. The repository pins the toolchain in [rust-toolchain.toml](rust-toolchain.toml). On Debian or Ubuntu, install `build-essential pkg-config libasound2-dev`. On Windows, use the MSVC toolchain with the Visual Studio C++ build tools.
 
 ```bash
 git clone https://github.com/Pranab-kr/ytm-tui.git
 cd ytm-tui
-cargo build --release
+cargo build --locked --release -p ytm-app
 ```
 
-On Linux copy `target/release/ytm-tui` to `~/.local/bin/`; on Windows run `target\release\ytm-tui.exe` directly or package a zip/installer with `.\scripts\release-windows.ps1`.
-
-### 2. Run
-
-Start the app:
-
-```bash
-ytm-tui
-```
+Run `target/release/ytm-tui` on Linux or `target\release\ytm-tui.exe` on Windows.
 
 ## Getting started
 
 ### 1. Guest mode
 
-Launch `ytm-tui` without signing in to use guest mode. Search for tracks, albums and artists, stream them, and download songs with `d`. The library tabs, Home, Playlists and Fav, ask you to sign in.
+Launch `ytm-tui` without signing in to use guest mode. From Search, press `Shift+Tab` to search public artists, or press `5` outside a text field. Type a name, select an artist and press `Enter` to open their tracks. Press `S` to search for another artist. Home, Playlists, Fav, Albums and your followed artists require sign-in.
 
 ### 2. Sign in
 
-Export your YouTube Music session cookies once. They unlock your playlists, liked songs and recommendations.
+For access to your library, save your YouTube Music session cookie on your own machine. **Treat this file like a password.** Keep it private and out of screenshots, logs and commits.
 
-1. Open a private window in Chrome, Firefox, Brave or Edge, and log in at [music.youtube.com](https://music.youtube.com).
-2. Press `F12` and open the Network tab.
-3. Hold Shift and click reload, or press Ctrl+Shift+R on Linux and Windows, or Cmd+Shift+R on macOS. A normal reload often comes from cache, so the `cookie:` header is missing. A clean reload includes the full request headers.
-4. Click the first request to `music.youtube.com`. Under Request Headers, copy the entire value of the `cookie:` header. It starts with something like `VISITOR_INFO1_LIVE=...; SAPISID=...`.
-5. Save that line to:
-    - Linux: `~/.config/ytm-tui/cookies.txt`
-    - Windows: `%APPDATA%\ytm-tui\config\cookies.txt`
-    - macOS: `~/Library/Application Support/ytm-tui/cookies.txt`
-6. Close the private window without logging out.
-7. Run `ytm-tui config` to generate a commented example `config.toml` and open it in your editor. Pass `--no-edit` to write the file without opening it. Set:
-    ```toml
-    [auth]
-    kind = "cookie"
-    cookie_file = "~/.config/ytm-tui/cookies.txt"
-    ```
-8. Check the setup:
-    ```bash
-    ytm-tui playlists
-    ```
-    If the command lists your playlists, run `ytm-tui` and start listening.
+1. Run `ytm-tui config` to create or open your configuration file.
+2. Sign in at [music.youtube.com](https://music.youtube.com) in a private browser window. Open Developer Tools → Network and reload with `Ctrl+Shift+R`.
+3. Select a request to `music.youtube.com`. Under Request Headers, copy the full value of `Cookie`, including `SAPISID`. Save the value as a single line in `cookies.txt` next to your config. Omit the `Cookie:` prefix.
+4. Close the private window without signing out. In your config, edit the existing `[auth]` section to point to that file. Use your actual path on Windows if your profile is elsewhere.
+
+```toml
+[auth]
+kind = "cookie"
+cookie_file = "~/.config/ytm-tui/cookies.txt"  # Linux
+# On Windows, replace the line above with the following line, without the #.
+# cookie_file = "~/AppData/Roaming/ytm-tui/config/cookies.txt"
+```
+
+Run `ytm-tui playlists` to check that your library is available. If your session expires, repeat the export.
 
 ### 3. Offline mode
 
-With no connection the app still opens. It shows cached playlists and rows, loads covers from the disk cache, and plays downloaded songs. The pane heading reads `offline`, and a notice says that only the cache and downloads are available. Searches, uncached playlists and library refreshes need a connection. Start the app again after the connection returns.
+Without a connection the app opens with cached lists, covers and downloaded songs. Search, uncached playlists and library refreshes need a connection. Restart the app when the connection returns.
 
 ## Keybindings
 
-Press `?` inside the app to see the live list. Full table:
+Press `?` in the app to see your current shortcuts. Use `←` and `→` to change help pages and `Esc` to close.
+
+<details>
+<summary><strong>Show all default keybindings</strong></summary>
 
 ### Navigation
 
-| Key                       | Action                                                                       |
-| ------------------------- | ---------------------------------------------------------------------------- |
-| `j` / `k` or down / up    | Move down or up                                                              |
-| `h` / `l` or left / right | Go back or open the selected item                                            |
-| `Enter`                   | Play a track or open a playlist or album                                     |
-| `1` to `8`                | Switch tabs: Home, Playlists, Fav, Albums, Artists, Search, Queue, Downloads |
-| `Tab`                     | Next tab                                                                     |
-| `g` / `G`                 | Jump to the top or bottom                                                    |
-| Ctrl+d / Ctrl+u           | Move half a page down or up                                                  |
-| `zz`                      | Center the screen on the selected item                                       |
-| `c`                       | Jump to the playing track                                                    |
-| `q` / Ctrl+c              | Quit                                                                         |
+| Key | Action |
+| --- | --- |
+| `j` / `k` or `↓` / `↑` | Move down or up |
+| `h` / `l` or `←` / `→` | Go back or open the selected item |
+| `Enter` | Play a track or open an item |
+| `1` to `8` | Home, Playlists, Fav, Albums, Artists, Search, Queue, Downloads |
+| `Tab` / `Shift+Tab` | Next or previous tab |
+| `g` / `G` | Jump to the first or last row |
+| `Ctrl+D` / `Ctrl+U` | Move half a page down or up |
+| `zz` | Center the selected row |
+| `c` | Jump to the playing track |
+| `L` | Reload the current view |
+| `q` / `Ctrl+C` | Quit |
 
 ### Playback
 
-| Key       | Action                                  |
-| --------- | --------------------------------------- |
-| `Space`   | Play or pause                           |
-| `n` / `p` | Next or previous track                  |
-| `f` / `b` | Seek forward or backward                |
-| `+` / `-` | Volume up or down                       |
-| `m`       | Mute or unmute                          |
-| `s`       | Toggle shuffle                          |
-| `r`       | Cycle repeat between off, track and all |
+| Key | Action |
+| --- | --- |
+| `Space` | Play or pause |
+| `n` / `p` | Next or previous track |
+| `f` / `b` | Seek forward or backward |
+| `+` / `-` | Volume up or down |
+| `m` | Mute or unmute |
+| `s` | Toggle shuffle |
+| `r` | Cycle repeat between off, track and all |
 
-### Queue and bulk selection
+### Queue, selection and library
 
-| Key       | Action                                                           |
-| --------- | ---------------------------------------------------------------- |
-| `a`       | Add the selected tracks or playlist to the queue                 |
-| `e`       | Play next, after the current track                               |
-| `d`       | Download the selected tracks                                     |
-| `v`       | Mark or unmark one track                                         |
-| `V`       | Start visual range selection, then press `j` or `k` to expand it |
-| `Esc`     | Cancel visual selection or clear the filter                      |
-| `A`       | Add marked tracks to a playlist                                  |
-| `J` / `K` | Move a track down or up in the queue                             |
-| `x`       | Remove a track from the queue or playlist                        |
-| `C`       | Clear the queue                                                  |
+| Key | Action |
+| --- | --- |
+| `u` | Open the queue |
+| `a` | Add the selected tracks or playlist to the queue |
+| `e` | Play next |
+| `d` | Download selected tracks |
+| `v` | Mark or unmark a track |
+| `V` | Start a range selection, then expand it with `j` or `k` |
+| `Esc` | Cancel selection or clear the filter |
+| `A` | Add marked tracks to a playlist |
+| `N` / `R` / `D` | Create, rename or delete a playlist |
+| `J` / `K` | Move a track down or up in the queue |
+| `x` | Remove a track from the queue or playlist |
+| `C` | Clear the queue |
 
 ### Search and filter
 
-| Key | Action                                                     |
-| --- | ---------------------------------------------------------- |
-| `/` | Filter the current view locally, with no request           |
-| `S` | Search YouTube Music online by title, artist or lyric line |
+| Key | Action |
+| --- | --- |
+| `/` | Filter the current list locally |
+| `S` | Search online by title, artist or lyric. In Artists, search for artists |
+| `Ctrl+W` | Delete the previous word |
+| `Ctrl+←` / `Ctrl+→` | Move by word |
+| `Ctrl+A` / `Ctrl+E` | Move to the beginning or end of the line |
 
-`S` sends the query to YouTube Music, so lyric lines work. `beneath the milky twilight` finds _Kiss Me_, `jinke sar ho ishq ki chhaon` finds _Chaiyya Chaiyya_, and `ami chini go chini tomare` finds the Rabindra Sangeet. The matching runs on YouTube's backend. `S` searches titles, artists and lyrics. The `/` filter is local and searches only the titles and artists already on screen.
+### Lyrics, appearance and settings
 
-### Appearance and settings
+| Key | Action |
+| --- | --- |
+| `y` | Show or hide the lyrics panel or overlay |
+| `Y` | Switch between romanized and original lyrics |
+| `t` | Cycle themes |
+| `T` | Toggle cover colors |
+| `,` | Open the configuration file |
+| `?` | Open or close keyboard help |
 
-| Key | Action                                            |
-| --- | ------------------------------------------------- |
-| `y` | Open or close the live synced lyrics overlay      |
-| `t` | Cycle color themes (including `adaptive`)         |
-| `,` | Open the configuration file (`$EDITOR` / Notepad) |
-| `?` | Show the help overlay                             |
+</details>
 
 ## Offline music and downloads
 
-- Press `d` on a track, or on a visual selection, to download it.
-- Open tab 8, Downloads, to see downloaded songs.
-- When you play a downloaded song, `ytm-tui` plays the local file without contacting the network, even if you started it from a remote playlist or search.
-- `ytm-tui cache clear` clears the metadata database and the cover-art cache. It leaves downloaded music and the audio cache in place.
+Press `d` on a track or selection to save it, then open Downloads with `8`. The player uses the saved audio even when you select the song from a remote playlist or a search. Running `ytm-tui cache clear` clears metadata and cover art while keeping downloaded songs and the audio cache.
 
 ## Configuration
 
-Run `ytm-tui config` to create or edit the configuration file:
+Run `ytm-tui config` or press `,` in the player to open the [documented configuration](config.example.toml). Use `ytm-tui config --no-edit` to create the file or add commented examples of missing options without opening an editor. Existing preferences are preserved.
 
-```bash
-ytm-tui config
+- Linux uses `~/.config/ytm-tui/config.toml` by default.
+- Windows uses `%APPDATA%\ytm-tui\config\config.toml`.
+
+To enable the new defaults in an older config, edit the existing `[ui]` section.
+
+```toml
+[ui]
+theme = "adaptive"
+lyrics = true
+romanize_lyrics = true
 ```
 
-If the file does not exist, the command writes an example `config.toml` with every setting and keybinding commented out at its default, then opens the file in your editor, `$EDITOR`. Run `ytm-tui config --no-edit` to write the file without opening it.
-
-The generated file documents every option: the startup tab, volume and seek steps, mouse support, vim keys, themes, colors and key rebinding.
+Adaptive uses the playing track’s cover even when `album_art = false`. Without artwork it falls back to Tokyo Night on dark terminals or Dawn on light ones. Use `theme = "auto"` for that light/dark choice on every track, or choose a preset such as `tokyonight`, `nord`, `gruvbox`, `dracula`, `midnight` or `paper`. A custom `theme_file` takes priority. Set `romanize_lyrics = false` to start with the original script.
 
 Coming from `v0.1.x`? That release read `~/.config/ytm-cli`. Move it once with `mv ~/.config/ytm-cli ~/.config/ytm-tui`, otherwise the app starts signed out.
 
+## Development
+
+Run the same checks as CI before packaging.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --workspace -- -D warnings
+cargo test --locked --workspace
+```
+
+[The release workflow](.github/workflows/release.yml) builds the Linux archive, Arch package, Windows portable ZIP and installer. A manual run builds artifacts by default. Select **publish** on `main` to create a version tag and release after both builds and checksum verification pass. Pushing a matching `v*` tag also starts a release. Update [the release notes](RELEASE_NOTES.md) before publishing.
+
+### Landing page
+
+Open [docs/index.html](docs/index.html) directly in a browser. It is a single static page with original demo audio, generated artwork and sample lyrics. The demo runs locally. To host it later with [GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site), select the `main` branch and the `/docs` folder as the publishing source.
+
 ## Terms of service and privacy
 
-`ytm-tui` uses YouTube Music's internal web API and `yt-dlp` for streaming. Use it for personal or educational purposes. The app sends no telemetry and collects no data. Tokens, cookies, cache and downloads stay on your machine.
+This unofficial client uses YouTube Music’s web API and yt-dlp. Use it in accordance with the service’s terms and only download music you have permission to save. Artwork is fetched from cover URLs. Lyrics lookups send track metadata to [LRCLIB](https://lrclib.net/). Romanization runs on your device. The app has no analytics service.
+
+Released under the [MIT license](LICENSE). Bundled dependencies have [third-party notices](THIRD_PARTY_NOTICES.txt).
