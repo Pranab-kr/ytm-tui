@@ -2,6 +2,7 @@
 #
 # Copy to the platform config dir and edit:
 #   Linux:   ~/.config/ytm-tui/config.toml
+#   Windows: %APPDATA%\ytm-tui\config\config.toml
 #   macOS:   ~/Library/Application Support/ytm-tui/config.toml
 #
 # Every key below is shown with its built-in default, so a commented-out file
@@ -38,6 +39,9 @@ cookie_file = "~/.config/ytm-tui/cookies.txt"
 [playback]
 volume = 70        # 0-100, the starting level; +/- changes are remembered
 shuffle = false    # start shuffled
+normalize = true   # loudness normalization toward -14 LUFS
+gapless = true     # pre-buffer next queued track for zero-gap transitions
+autoplay = true    # auto-queue YouTube Music radio ("Up Next") when queue ends
 
 [ui]
 vim_keys = true    # h/j/k/l navigation alongside the arrows; false drops those four only
@@ -49,17 +53,19 @@ mouse = true       # scroll wheel scrolls; left click selects, right click queue
 start_pane = "playlists"
 tick_ms = 250      # redraw interval; lower is smoother and busier
 album_art = true   # art in graphics-capable terminals (kitty, iTerm2, sixel)
+lyrics = true      # show live synced lyrics panel below album art (`y` toggles)
 
 # Built-in theme: "auto", "tokyonight", "gruvbox", "nord", "dracula",
-# "dawn" (light), or "paper" (light). "auto" reads the terminal background and
-# falls back to dark when it cannot tell. Press `t` to cycle at runtime.
+# "adaptive" (tints accent from album art), "dawn" (light), or "paper" (light).
+# "auto" reads the terminal background and falls back to dark when it cannot tell.
+# Press `t` to cycle at runtime.
 theme = "auto"
 
 # Override just the accent, whichever theme is active.
 # accent = "#7aa2f7"
 
 # A full custom theme file wins over `theme` above. Keys: accent, fg, fg_dim,
-# fg_bright, bg_sel, error, success, and `preset` to start from a built-in.
+# fg_bright, bg, bg_sel, error, success, and `preset` to start from a built-in.
 # theme_file = "~/.config/ytm-tui/theme.toml"
 # Automatically reload `theme_file` when it changes on disk.
 # auto_reload_theme = false
@@ -88,6 +94,7 @@ prefetch_count = 2        # number of queue tracks to prefetch ahead
 # end = "G"
 # quit = "q"
 # open_help = "?"
+# open_lyrics = "y"      # live synced lyrics overlay
 # open_search = "S"      # search YouTube Music (in Artists, searches artists)
 # open_filter = "/"      # filter the rows already on screen
 # open_queue = "u"
@@ -116,14 +123,15 @@ prefetch_count = 2        # number of queue tracks to prefetch ahead
 # refresh = "L"
 # center_on_cursor = "z" # `zz` centres the selected row (press twice)
 # focus_current = "c"     # select and reveal the playing song
-# page_down = "d"        # also Ctrl+D / PageDown
-# page_up = "u"          # also Ctrl+U / PageUp
+# download = "d"          # download track(s) for offline listening
+# page_down = "J"         # default paging uses Ctrl+D / PageDown
+# page_up = "K"           # default paging uses Ctrl+U / PageUp
 # cycle_theme = "t"
 # edit_config = ","
 
 # Not remappable, listed so they are discoverable:
-#   1-7          jump to a source (Home, Playlists, Fav, Albums, Artists,
-#                Search, Queue)
+#   1-8          jump to a source (Home, Playlists, Fav, Albums, Artists,
+#                Search, Queue, Downloads)
 #   tab          next source
 #   zz           centre the selected row
 #   ^d / ^u      half page down / up

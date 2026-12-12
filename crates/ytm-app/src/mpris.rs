@@ -95,48 +95,72 @@ pub fn playback_of(s: &ytm_tui::app::AppState) -> MediaPlayback {
     }
 }
 
+/// Handle to OS media controls (MPRIS on Linux, SMTC on Windows, NowPlaying on macOS).
+/// Keeps any platform message-pump window alive for the duration of the session.
+pub struct MediaHandle {
+    controls: MediaControls,
+    #[cfg(windows)]
+    _win_window: Option<win_smtc::HiddenWindow>,
+}
+
 /// Push only the current track metadata to the OS.
-pub fn update_metadata(controls: &mut MediaControls, s: &ytm_tui::app::AppState) {
+pub fn update_metadata(handle: &mut MediaHandle, s: &ytm_tui::app::AppState) {
     let m = metadata_of(s);
-    if let Err(e) = controls.set_metadata(MediaMetadata {
+    if let Err(e) = handle.controls.set_metadata(MediaMetadata {
         title: m.title.as_deref(),
         album: m.album.as_deref(),
         artist: m.artist.as_deref(),
         cover_url: m.cover_url.as_deref(),
         duration: m.duration,
     }) {
-        tracing::debug!(error = ?e, "could not set MPRIS metadata");
+        tracing::debug!(error = ?e, "could not set OS media metadata");
     }
 }
 
 /// Push only the current playback status/position to the OS.
-pub fn update_playback(controls: &mut MediaControls, s: &ytm_tui::app::AppState) {
-    if let Err(e) = controls.set_playback(playback_of(s)) {
-        tracing::debug!(error = ?e, "could not set MPRIS playback status");
+pub fn update_playback(handle: &mut MediaHandle, s: &ytm_tui::app::AppState) {
+    if let Err(e) = handle.controls.set_playback(playback_of(s)) {
+        tracing::debug!(error = ?e, "could not set OS media playback status");
     }
 }
 
-/// Push volume change to the OS.
-pub fn update_volume(controls: &mut MediaControls, volume: u8) {
-    if let Err(e) = controls.set_volume(volume as f64 / 100.0) {
-        tracing::debug!(error = ?e, "could not set MPRIS volume");
+/// Push volume change to the OS (supported by MPRIS on Linux; Windows SMTC does
+/// not expose per-app volume properties).
+pub fn update_volume(handle: &mut MediaHandle, volume: u8) {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = handle.controls.set_volume(volume as f64 / 100.0) {
+        tracing::debug!(error = ?e, "could not set OS media volume");
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (handle, volume);
 }
 
 /// Push the current track and playback status to the OS.
-pub fn update(controls: &mut MediaControls, s: &ytm_tui::app::AppState) {
-    update_metadata(controls, s);
-    update_playback(controls, s);
+pub fn update(handle: &mut MediaHandle, s: &ytm_tui::app::AppState) {
+    update_metadata(handle, s);
+    update_playback(handle, s);
 }
 
 /// Returns `None` when the platform has no media-control bus — not an error. The
 /// handler runs on souvlaki's own thread, so it may only send: it has no access to
 /// `AppState`, which the event loop owns.
-pub fn attach(tx: tokio::sync::mpsc::UnboundedSender<PlayerCommand>) -> Option<MediaControls> {
+pub fn attach(tx: tokio::sync::mpsc::UnboundedSender<PlayerCommand>) -> Option<MediaHandle> {
+    #[cfg(windows)]
+    let (hwnd, win_window) = match win_smtc::HiddenWindow::spawn() {
+        Some(w) => (Some(w.hwnd()), Some(w)),
+        None => {
+            tracing::info!("could not create hidden SMTC window; continuing without media keys");
+            return None;
+        }
+    };
+
+    #[cfg(not(windows))]
+    let hwnd = None;
+
     let config = PlatformConfig {
         dbus_name: "ytm_tui",
         display_name: "ytm-tui",
-        hwnd: None,
+        hwnd,
     };
     let mut controls = match MediaControls::new(config) {
         Ok(c) => c,
@@ -153,8 +177,130 @@ pub fn attach(tx: tokio::sync::mpsc::UnboundedSender<PlayerCommand>) -> Option<M
         tracing::info!(error = ?e, "could not attach media controls");
         return None;
     }
-    tracing::info!("MPRIS media controls attached");
-    Some(controls)
+    tracing::info!("OS media controls attached");
+    Some(MediaHandle {
+        controls,
+        #[cfg(windows)]
+        _win_window: win_window,
+    })
+}
+
+#[cfg(windows)]
+mod win_smtc {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::mpsc;
+    use std::thread::JoinHandle;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
+        PostMessageW, PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WNDCLASSW,
+        WS_OVERLAPPED,
+    };
+
+    /// Invisible top-level Win32 window + dedicated message pump so `souvlaki`
+    /// can register with Windows System Media Transport Controls (SMTC).
+    pub struct HiddenWindow {
+        hwnd: usize,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl HiddenWindow {
+        pub fn spawn() -> Option<Self> {
+            let (tx, rx) = mpsc::sync_channel::<Option<usize>>(1);
+            let thread = std::thread::Builder::new()
+                .name("ytm-smtc-win".into())
+                .spawn(move || unsafe {
+                    let hinstance = GetModuleHandleW(ptr::null());
+                    let class_name: Vec<u16> = "ytm_tui_smtc_class\0".encode_utf16().collect();
+                    let title: Vec<u16> = "ytm-tui\0".encode_utf16().collect();
+
+                    let wc = WNDCLASSW {
+                        style: 0,
+                        lpfnWndProc: Some(wnd_proc),
+                        cbClsExtra: 0,
+                        cbWndExtra: 0,
+                        hInstance: hinstance,
+                        hIcon: ptr::null_mut(),
+                        hCursor: ptr::null_mut(),
+                        hbrBackground: ptr::null_mut(),
+                        lpszMenuName: ptr::null(),
+                        lpszClassName: class_name.as_ptr(),
+                    };
+                    // Class may already be registered in-process (e.g. unit tests); ignore error.
+                    let _ = RegisterClassW(&wc);
+
+                    let hwnd = CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        title.as_ptr(),
+                        WS_OVERLAPPED,
+                        0,
+                        0,
+                        0,
+                        0,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        hinstance,
+                        ptr::null(),
+                    );
+                    if hwnd.is_null() {
+                        let _ = tx.send(None);
+                        return;
+                    }
+                    let _ = tx.send(Some(hwnd as usize));
+
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                        DispatchMessageW(&msg);
+                    }
+                })
+                .ok()?;
+
+            let hwnd = rx.recv().ok()??;
+            Some(Self {
+                hwnd,
+                thread: Some(thread),
+            })
+        }
+
+        pub fn hwnd(&self) -> *mut c_void {
+            self.hwnd as *mut c_void
+        }
+    }
+
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
+            }
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_CLOSE => {
+                    let _ = DestroyWindow(hwnd);
+                    0
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -331,5 +477,17 @@ mod tests {
             metadata_of(&s).artist.as_deref(),
             Some("Boards of Canada, Autechre")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_smtc_attaches_and_drops_cleanly() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = attach(tx);
+        // Should never panic; on interactive Windows desktops SMTC attaches cleanly.
+        if let Some(mut h) = handle {
+            let s = ytm_tui::app::AppState::default();
+            update(&mut h, &s);
+        }
     }
 }

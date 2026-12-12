@@ -73,6 +73,7 @@ impl KeyMap {
             ('C', InputAction::ClearQueue),
             ('L', InputAction::Refresh),
             ('d', InputAction::Download),
+            ('y', InputAction::OpenLyrics),
         ] {
             chars.insert(c, a);
         }
@@ -94,7 +95,12 @@ impl KeyMap {
         pending: Pending,
     ) -> (Option<InputAction>, Pending) {
         let typing = matches!(focus, Focus::SearchInput | Focus::FilterInput);
-        if !typing && !key.modifiers.contains(KeyModifiers::CONTROL) {
+        // Only enter the `zz` chord when `z` was not explicitly rebound by the user.
+        if !typing
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && !self.chars.contains_key(&'z')
+        {
             match (pending, key.code) {
                 // `zz` centres. A second `z` is the only completion; anything
                 // else abandons the prefix and is handled normally, so a
@@ -113,16 +119,21 @@ impl KeyMap {
     pub fn resolve(&self, key: KeyEvent, focus: Focus) -> Option<InputAction> {
         // Ctrl-C escapes everything, including a text field.
         if key.modifiers.contains(KeyModifiers::CONTROL) {
+            // Normalize ASCII case so Ctrl shortcuts still work with CapsLock on.
+            let code = match key.code {
+                KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+                other => other,
+            };
             // Ctrl+C first: it is the escape hatch and must not be shadowed by
             // any of the editing chords below.
-            if key.code == KeyCode::Char('c') {
+            if code == KeyCode::Char('c') {
                 return Some(InputAction::ForceQuit);
             }
             // The readline chords only mean anything where there is text and a
             // caret. Outside a field they stay unbound rather than being given
             // some second meaning in a list.
             if focus == Focus::SearchInput || focus == Focus::FilterInput {
-                return match key.code {
+                return match code {
                     KeyCode::Char('w') => Some(InputAction::DeleteWordBack),
                     KeyCode::Char('a') => Some(InputAction::LineStart),
                     KeyCode::Char('e') => Some(InputAction::LineEnd),
@@ -134,11 +145,17 @@ impl KeyMap {
                     _ => None,
                 };
             }
-            return match key.code {
+            return match code {
                 KeyCode::Char('d') => Some(InputAction::PageDown),
                 KeyCode::Char('u') => Some(InputAction::PageUp),
                 _ => None,
             };
+        }
+
+        // Alt-modified shortcuts (e.g. window-manager or terminal combos) must
+        // not trigger bare character commands or inject stray text.
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return None;
         }
 
         // A filter field is a text field: the same editing keys, but Esc and
@@ -253,6 +270,7 @@ const ACTION_NAMES: &[&str] = &[
     "open_search",
     "open_queue",
     "open_help",
+    "open_lyrics",
     "move_entry_up",
     "move_entry_down",
     "clear_queue",
@@ -296,6 +314,7 @@ fn action_from_name(n: &str) -> Option<InputAction> {
         "open_search" => InputAction::OpenSearch,
         "open_queue" => InputAction::OpenQueue,
         "open_help" => InputAction::OpenHelp,
+        "open_lyrics" => InputAction::OpenLyrics,
         "move_entry_up" => InputAction::MoveEntryUp,
         "move_entry_down" => InputAction::MoveEntryDown,
         "clear_queue" => InputAction::ClearQueue,
@@ -765,5 +784,29 @@ mod tests {
             km.resolve(key('d'), Focus::Main),
             Some(InputAction::Download)
         );
+    }
+
+    #[test]
+    fn y_key_opens_lyrics_and_rebound_z_is_not_swallowed_by_zz() {
+        let km = KeyMap::default();
+        assert_eq!(
+            km.resolve(key('y'), Focus::Main),
+            Some(InputAction::OpenLyrics)
+        );
+        // CapsLock Ctrl+C still ForceQuits.
+        let ctrl_upper_c = KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL);
+        assert_eq!(
+            km.resolve(ctrl_upper_c, Focus::Main),
+            Some(InputAction::ForceQuit)
+        );
+        // Alt+q does not quit.
+        let alt_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT);
+        assert_eq!(km.resolve(alt_q, Focus::Main), None);
+
+        // When `z` is explicitly rebound, `resolve_chord` fires it immediately.
+        let rebound = KeyMap::from_toml_str(r#"toggle_visual = "z""#).unwrap();
+        let (act, pend) = rebound.resolve_chord(key('z'), Focus::Main, Pending::None);
+        assert_eq!(act, Some(InputAction::ToggleVisual));
+        assert_eq!(pend, Pending::None);
     }
 }

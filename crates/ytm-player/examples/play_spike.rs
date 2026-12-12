@@ -1,4 +1,4 @@
-//! Proves the whole audio path: yt-dlp -> mpv -> speakers, driven through the
+//! Proves the whole audio path: yt-dlp -> symphonia/cpal -> speakers, driven through the
 //! player actor exactly as the TUI will drive it.
 //!
 //! `println!` is allowed here — examples are exempt from the no-stdout rule.
@@ -42,7 +42,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match tokio::time::timeout(left, events.recv()).await {
             Ok(Some(ev)) => match ev {
                 // Progress is 4Hz; printing every tick would drown everything else.
-                PlayerEvent::Progress { position, duration } => {
+                PlayerEvent::Progress {
+                    position, duration, ..
+                } => {
                     progress_ticks += 1;
                     if progress_ticks.is_multiple_of(8) {
                         println!("  {position} / {duration}");

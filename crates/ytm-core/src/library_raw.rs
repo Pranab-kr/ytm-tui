@@ -19,22 +19,15 @@ use serde_json::Value;
 /// Where a library browse response keeps its section list.
 const SECTIONS_PATH: &str = "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents";
 
-/// True when the response says the library section is empty. False for a
-/// populated section and false for anything unrecognised — a response that broke
-/// for some other reason must still reach the user as an error.
-pub fn is_empty_library(json: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<Value>(json) else {
-        return false;
-    };
+/// True when the parsed response says the library section is empty.
+/// Walks JSON objects directly without re-serializing sections to heap strings.
+pub fn is_empty_library_value(v: &Value) -> bool {
     let Some(sections) = v.pointer(SECTIONS_PATH).and_then(Value::as_array) else {
         return false;
     };
 
-    // A populated library carries one of these; if either is present the
-    // response is parseable and this is not the empty case.
     let has_content = sections.iter().any(|s| {
-        let text = s.to_string();
-        text.contains("gridRenderer") || text.contains("musicShelfRenderer")
+        contains_key_recursive(s, "gridRenderer") || contains_key_recursive(s, "musicShelfRenderer")
     });
     if has_content {
         return false;
@@ -42,7 +35,32 @@ pub fn is_empty_library(json: &str) -> bool {
 
     sections
         .iter()
-        .any(|s| s.to_string().contains("messageRenderer"))
+        .any(|s| contains_key_recursive(s, "messageRenderer"))
+}
+
+fn contains_key_recursive(v: &Value, needle: &str) -> bool {
+    match v {
+        Value::Object(map) => {
+            map.contains_key(needle)
+                || map
+                    .values()
+                    .any(|child| contains_key_recursive(child, needle))
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .any(|child| contains_key_recursive(child, needle)),
+        _ => false,
+    }
+}
+
+/// True when the response says the library section is empty. False for a
+/// populated section and false for anything unrecognised — a response that broke
+/// for some other reason must still reach the user as an error.
+pub fn is_empty_library(json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(json) else {
+        return false;
+    };
+    is_empty_library_value(&v)
 }
 
 #[cfg(test)]

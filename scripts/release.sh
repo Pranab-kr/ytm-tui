@@ -26,17 +26,19 @@ rm -rf "dist/${NAME}"
 mkdir -p "dist/${NAME}"
 cp target/release/ytm-tui "dist/${NAME}/"
 cp README.md config.example.toml LICENSE "dist/${NAME}/"
-# The binary links libmpv at runtime, so say so where someone will read it.
+# Pure-Rust audio engine: only yt-dlp is required at runtime.
 cat > "dist/${NAME}/INSTALL.txt" <<'TXT'
 ytm-tui — YouTube Music in your terminal
 
-Runtime requirements (not bundled):
-  mpv / libmpv   audio playback
+Zero mpv required: audio playback uses a built-in pure-Rust engine.
+
+Runtime requirement (not bundled):
   yt-dlp         stream resolution — keep it current, YouTube breaks it often
 
-  Arch:    sudo pacman -S mpv yt-dlp
-  Debian:  sudo apt install libmpv2 yt-dlp
-  macOS:   brew install mpv yt-dlp
+  Arch:    sudo pacman -S yt-dlp
+  Debian:  sudo apt install yt-dlp
+  macOS:   brew install yt-dlp
+  Windows: winget install yt-dlp.yt-dlp
 
 Install:
   cp ytm-tui ~/.local/bin/          # or anywhere on your PATH
@@ -89,6 +91,6 @@ if [[ "${1:-}" == "--publish" ]]; then
       "dist/${NAME}.tar.gz" "dist/${NAME}.tar.gz.sha256" \
       "dist/${PKG}" "dist/${PKG}.sha256" \
       --title "ytm-tui v${VERSION}" \
-      --notes "See README.md. Requires mpv and yt-dlp at runtime."
+      --notes "See README.md. Pure-Rust audio engine; requires only yt-dlp at runtime."
   fi
 fi

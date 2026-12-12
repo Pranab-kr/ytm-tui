@@ -31,33 +31,35 @@ const CONT_SECTIONS: &str = "/continuationContents/sectionListContinuation/conte
 const CONT_TOKEN: &str = "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/continuations/0/nextContinuationData/continuation";
 const CONT_TOKEN_NEXT: &str = "/continuationContents/sectionListContinuation/continuations/0/nextContinuationData/continuation";
 
-/// Parse the feed into shelves, dropping anything unrecognisable. An empty result
-/// means "no feed", which the UI shows as an empty pane and never an error — the
-/// feed is a convenience, not something the user asked to see.
-pub fn shelves_from_raw(json: &str) -> Vec<HomeShelf> {
-    let Ok(v) = serde_json::from_str::<Value>(json) else {
-        return Vec::new();
-    };
-    // The first page and a continuation put identical shelves under different
-    // paths. Order matters: a continuation carries *both* an empty first-page
-    // shell under `/contents` and the real shelves, so take the first non-empty.
-    [SECTIONS, CONT_SECTIONS]
+/// Parse a home feed page in a single pass, returning both its shelves and the
+/// continuation token (if present) without re-parsing the JSON document.
+pub fn parse_page(v: &Value) -> (Vec<HomeShelf>, Option<String>) {
+    let shelves = [SECTIONS, CONT_SECTIONS]
         .iter()
         .filter_map(|path| v.pointer(path).and_then(Value::as_array))
         .map(|sections| sections.iter().filter_map(shelf).collect::<Vec<_>>())
         .find(|shelves: &Vec<HomeShelf>| !shelves.is_empty())
-        .unwrap_or_default()
-}
-
-/// The token for the next page of shelves, if the feed offers one. The first page
-/// is not the interesting one: measured live 2026-08-31, "Quick picks", "Covers
-/// and remixes", and "Heard in Shorts" are all on page 2, not page 1.
-pub fn continuation_token(json: &str) -> Option<String> {
-    let v = serde_json::from_str::<Value>(json).ok()?;
-    v.pointer(CONT_TOKEN)
+        .unwrap_or_default();
+    let token = v
+        .pointer(CONT_TOKEN)
         .or_else(|| v.pointer(CONT_TOKEN_NEXT))
         .and_then(Value::as_str)
-        .map(str::to_owned)
+        .map(str::to_owned);
+    (shelves, token)
+}
+
+/// Parse the feed into shelves, dropping anything unrecognisable.
+pub fn shelves_from_raw(json: &str) -> Vec<HomeShelf> {
+    let Ok(v) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    parse_page(&v).0
+}
+
+/// The token for the next page of shelves, if the feed offers one.
+pub fn continuation_token(json: &str) -> Option<String> {
+    let v = serde_json::from_str::<Value>(json).ok()?;
+    parse_page(&v).1
 }
 
 fn shelf(section: &Value) -> Option<HomeShelf> {

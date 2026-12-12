@@ -12,7 +12,7 @@ use crate::{
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
@@ -30,7 +30,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
         return;
     }
 
-    if matches!(modal, Modal::Help | Modal::Login { .. }) {
+    if matches!(modal, Modal::Help | Modal::Lyrics { .. }) {
         return;
     }
 
@@ -40,13 +40,26 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
             // - width capped at 54 columns (comfortable for playlist names without sprawling across screen)
             // - height adapts to choices count (between 8 and 15 rows) so there are no empty blank rows
             let w = (area.width * 45 / 100).clamp(42, 54).min(area.width);
-            let content_rows = (choices.len() as u16 + 4).clamp(8, 15);
+            let n = choices.len().min(usize::from(u16::MAX)) as u16;
+            let content_rows = n.saturating_add(4).clamp(8, 15);
             let h = content_rows.min(area.height);
             let x = area.x + area.width.saturating_sub(w) / 2;
             let y = area.y + area.height.saturating_sub(h) / 2;
             Rect::new(x, y, w, h)
         }
-        _ => centered_rect(WIDTH_PCT, HEIGHT_PCT, area),
+        Modal::Confirm { .. } => {
+            let base = centered_rect(WIDTH_PCT, HEIGHT_PCT, area);
+            let h = base.height.max(5).min(area.height);
+            let y = area.y + area.height.saturating_sub(h) / 2;
+            Rect::new(base.x, y, base.width, h)
+        }
+        Modal::Prompt { .. } => {
+            let base = centered_rect(WIDTH_PCT, HEIGHT_PCT, area);
+            let h = base.height.max(6).min(area.height);
+            let y = area.y + area.height.saturating_sub(h) / 2;
+            Rect::new(base.x, y, base.width, h)
+        }
+        Modal::Help | Modal::Lyrics { .. } => return,
     };
 
     if rect.width == 0 || rect.height == 0 {
@@ -126,7 +139,8 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
             for (idx, (_, ptitle)) in choices.iter().enumerate().take(end).skip(start) {
                 let is_sel = idx == selected_idx;
                 let marker = if is_sel { "> " } else { "  " };
-                let text = tail_to_width(&format!("{marker}{ptitle}"), inner_w);
+                // Truncate from the right so the leading `> ` selection marker stays visible.
+                let text = truncate_to_width(&format!("{marker}{ptitle}"), inner_w);
                 let style = if is_sel {
                     Style::default()
                         .fg(t.fg_bright)
@@ -147,10 +161,10 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
 
             (title, lines)
         }
-        Modal::Help | Modal::Login { .. } => return,
+        Modal::Help | Modal::Lyrics { .. } => return,
     };
 
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(
             title,
@@ -159,6 +173,9 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
                 .add_modifier(Modifier::BOLD),
         ))
         .border_style(Style::default().fg(t.fg_dim));
+    if t.bg != Color::Reset {
+        block = block.style(Style::default().bg(t.bg));
+    }
     let inner = block.inner(rect);
 
     f.render_widget(Clear, rect);
@@ -167,7 +184,12 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
         return;
     }
 
-    f.render_widget(Paragraph::new(lines), inner);
+    let para = if t.bg != Color::Reset {
+        Paragraph::new(lines).style(Style::default().bg(t.bg))
+    } else {
+        Paragraph::new(lines)
+    };
+    f.render_widget(para, inner);
 }
 
 #[cfg(test)]

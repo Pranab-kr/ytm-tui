@@ -42,40 +42,41 @@ impl DiskArtCache {
 
     pub fn get(&self, url: &str) -> Option<Vec<u8>> {
         let stem = file_stem(url);
-        let mut state = self.state.lock().ok()?;
-        ensure_indexed(&mut state);
+        let (path, indexed_size) = {
+            let mut state = self.state.lock().ok()?;
+            ensure_indexed(&mut state);
+            let size = *state.sizes.get(&stem)?;
+            (state.dir.join(format!("{stem}.img")), size)
+        };
 
-        let size = *state.sizes.get(&stem)?;
-        let path = state.dir.join(format!("{stem}.img"));
+        // Perform file I/O without holding the index mutex so concurrent cover
+        // fetches never serialize on disk reads.
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(_) => {
-                // The index can outlive a file deleted outside the cache. Forget
-                // the entry so a later put starts from the truth.
-                state.sizes.remove(&stem);
-                state.total = state.total.saturating_sub(size);
-                state.order.retain(|key| key != &stem);
+                if let Ok(mut state) = self.state.lock() {
+                    if let Some(old) = state.sizes.remove(&stem) {
+                        state.total = state.total.saturating_sub(old);
+                    }
+                    state.order.retain(|key| key != &stem);
+                }
                 return None;
             }
         };
 
-        // A file changed outside the cache (or a partial write) is accounted for
-        // at its real size rather than the indexed one.
         let actual = bytes.len() as u64;
-        if actual != size {
-            state.total = state.total.saturating_sub(size).saturating_add(actual);
-            state.sizes.insert(stem.clone(), actual);
-        }
-
-        // Promote: move to the back of the queue, where eviction starts from the
-        // front. `retain` first keeps a duplicate from ever appearing.
-        state.order.retain(|key| key != &stem);
-        state.order.push_back(stem.clone());
-
-        // Persist recency for the next process, whose LRU order comes from
-        // mtimes. Failing here is harmless: this session's order is in memory.
-        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
-            let _ = file.set_modified(std::time::SystemTime::now());
+        if let Ok(mut state) = self.state.lock() {
+            if actual != indexed_size && state.sizes.contains_key(&stem) {
+                state.total = state
+                    .total
+                    .saturating_sub(indexed_size)
+                    .saturating_add(actual);
+                state.sizes.insert(stem.clone(), actual);
+            }
+            if state.order.back().is_none_or(|b| b != &stem) {
+                state.order.retain(|key| key != &stem);
+                state.order.push_back(stem);
+            }
         }
 
         Some(bytes)
@@ -84,22 +85,23 @@ impl DiskArtCache {
     pub fn put(&self, url: &str, bytes: &[u8]) -> io::Result<()> {
         let stem = file_stem(url);
         let size = bytes.len() as u64;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| io::Error::other("art cache lock poisoned"))?;
+        let dir = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("art cache lock poisoned"))?;
+            // A single image that cannot fit is skipped rather than evicting
+            // everything else to make room for something the cap cannot hold.
+            if size > state.max_bytes {
+                return Ok(());
+            }
+            ensure_indexed(&mut state);
+            state.dir.clone()
+        };
 
-        // A single image that cannot fit is skipped rather than evicting
-        // everything else to make room for something the cap cannot hold.
-        if size > state.max_bytes {
-            return Ok(());
-        }
-        ensure_indexed(&mut state);
-        std::fs::create_dir_all(&state.dir)?;
-
-        // Same directory, so the rename is atomic: a reader sees either the old
-        // file or the complete new one, never a half-written image.
-        let tmp = state.dir.join(format!(
+        // Do directory creation, write, and atomic rename outside the mutex.
+        std::fs::create_dir_all(&dir)?;
+        let tmp = dir.join(format!(
             "{stem}.{}.{}.tmp",
             std::process::id(),
             NEXT_TMP.fetch_add(1, Ordering::Relaxed)
@@ -108,38 +110,47 @@ impl DiskArtCache {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        let path = state.dir.join(format!("{stem}.img"));
-        if let Err(e) = std::fs::rename(&tmp, &path) {
+        let path = dir.join(format!("{stem}.img"));
+        if let Err(e) = rename_replacing(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
 
-        // Replace rather than add: re-fetching a URL must not count its bytes
-        // twice or leave two slots in the queue for one file.
-        if let Some(old) = state.sizes.insert(stem.clone(), size) {
-            state.total = state.total.saturating_sub(old);
-            state.order.retain(|key| key != &stem);
+        let to_evict = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("art cache lock poisoned"))?;
+            // Replace rather than add: re-fetching a URL must not count its bytes
+            // twice or leave two slots in the queue for one file.
+            if let Some(old) = state.sizes.insert(stem.clone(), size) {
+                state.total = state.total.saturating_sub(old);
+                state.order.retain(|key| key != &stem);
+            }
+            state.total = state.total.saturating_add(size);
+            state.order.push_back(stem);
+            collect_evictions(&mut state)
+        };
+        for dead in to_evict {
+            let _ = std::fs::remove_file(dead);
         }
-        state.total = state.total.saturating_add(size);
-        state.order.push_back(stem);
-
-        evict_to_limit(&mut state);
         Ok(())
     }
 
     pub fn remove(&self, url: &str) {
         let stem = file_stem(url);
-        // A poisoned lock means another task panicked. There is nothing safe to
-        // do with the index, and this is only a cache, so skip the cleanup.
-        let Ok(mut state) = self.state.lock() else {
-            return;
+        let path = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            ensure_indexed(&mut state);
+            if let Some(size) = state.sizes.remove(&stem) {
+                state.total = state.total.saturating_sub(size);
+            }
+            state.order.retain(|key| key != &stem);
+            state.dir.join(format!("{stem}.img"))
         };
-        ensure_indexed(&mut state);
-        if let Some(size) = state.sizes.remove(&stem) {
-            state.total = state.total.saturating_sub(size);
-        }
-        state.order.retain(|key| key != &stem);
-        let _ = std::fs::remove_file(state.dir.join(format!("{stem}.img")));
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -164,10 +175,29 @@ fn ensure_indexed(state: &mut State) {
     for entry in entries.flatten() {
         let path = entry.path();
         // A crash between `write` and `rename` leaves a temp file that is not
-        // part of the index. Sweep it here so a run of failed writes cannot
-        // grow the directory beyond the cap indefinitely.
+        // part of the index. Sweep it unless it looks like an active recent
+        // temp file belonging to another process (< 60s old).
         if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
-            let _ = std::fs::remove_file(&path);
+            let is_fresh_other_pid = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| {
+                    let mut parts = s.split('.');
+                    let _hash = parts.next()?;
+                    let pid: u32 = parts.next()?.parse().ok()?;
+                    let _seq: u64 = parts.next()?.parse().ok()?;
+                    Some(pid != std::process::id())
+                })
+                .unwrap_or(false)
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age < std::time::Duration::from_secs(60));
+            if !is_fresh_other_pid {
+                let _ = std::fs::remove_file(&path);
+            }
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -205,10 +235,10 @@ fn ensure_indexed(state: &mut State) {
     evict_to_limit(state);
 }
 
-/// Drop the oldest entries until the directory fits. An unlink failure is not
-/// fatal: the entry leaves the index either way, so a later put can retry the
-/// same accounting without the cache appearing to grow without bound.
-fn evict_to_limit(state: &mut State) {
+/// Drop the oldest entries until the directory fits, returning paths to unlink
+/// outside the index mutex.
+fn collect_evictions(state: &mut State) -> Vec<PathBuf> {
+    let mut dead = Vec::new();
     while state.total > state.max_bytes {
         let Some(stem) = state.order.pop_front() else {
             break;
@@ -217,7 +247,33 @@ fn evict_to_limit(state: &mut State) {
             continue;
         };
         state.total = state.total.saturating_sub(size);
-        let _ = std::fs::remove_file(state.dir.join(format!("{stem}.img")));
+        dead.push(state.dir.join(format!("{stem}.img")));
+    }
+    dead
+}
+
+fn evict_to_limit(state: &mut State) {
+    for dead in collect_evictions(state) {
+        let _ = std::fs::remove_file(dead);
+    }
+}
+
+/// Rename `src` onto `dst`, retrying after removing `dst` if Windows rejects an
+/// overwrite on an existing destination.
+fn rename_replacing(src: &std::path::Path, dst: &std::path::Path) -> io::Result<()> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            #[cfg(windows)]
+            {
+                let _ = std::fs::remove_file(dst);
+                std::fs::rename(src, dst).map_err(|_| e)
+            }
+            #[cfg(not(windows))]
+            {
+                Err(e)
+            }
+        }
     }
 }
 

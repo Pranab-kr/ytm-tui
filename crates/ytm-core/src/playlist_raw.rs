@@ -37,22 +37,15 @@ const SHELF_PATH: [&str; 5] = [
     "contents",
 ];
 
-/// One `(videoId, setVideoId)` per playlist row, in response order. The `videoId`
-/// is what makes this usable: upstream's typed parse silently drops rows, so the
-/// two lists have different lengths and only the id can pair them.
-pub fn entry_ids_from_raw(json: &str) -> Vec<(VideoId, Option<SetVideoId>)> {
-    let Ok(v) = serde_json::from_str::<Value>(json) else {
-        return Vec::new();
-    };
-    let mut node = &v;
+/// Extract `(videoId, setVideoId)` pairs from an already-parsed playlist JSON value.
+pub fn entry_ids_from_value(v: &Value) -> Vec<(VideoId, Option<SetVideoId>)> {
+    let mut node = v;
     for key in SHELF_PATH {
         match node.get(key) {
             Some(next) => node = next,
             None => return Vec::new(),
         }
     }
-    // The shelf is one of the section list's contents; find it rather than
-    // assuming index 0.
     let Some(rows) = node
         .as_array()
         .and_then(|sections| {
@@ -73,6 +66,79 @@ pub fn entry_ids_from_raw(json: &str) -> Vec<(VideoId, Option<SetVideoId>)> {
             Some((VideoId::from(video), row_set_video_id(row)))
         })
         .collect()
+}
+
+/// Extract a playlist continuation token (for playlists exceeding 100 tracks).
+pub fn continuation_token_from_value(v: &Value) -> Option<String> {
+    // First page continuation lives under musicPlaylistShelfRenderer/continuations
+    // or sectionListRenderer/continuations; subsequent pages under continuationContents.
+    let paths = [
+        "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicPlaylistShelfRenderer/continuations/0/nextContinuationData/continuation",
+        "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/continuations/0/nextContinuationData/continuation",
+        "/continuationContents/musicPlaylistShelfContinuation/continuations/0/nextContinuationData/continuation",
+        "/continuationContents/sectionListContinuation/continuations/0/nextContinuationData/continuation",
+    ];
+    for p in paths {
+        if let Some(tok) = v.pointer(p).and_then(Value::as_str)
+            && !tok.is_empty()
+        {
+            return Some(tok.to_owned());
+        }
+    }
+    // Also check continuationItemRenderer at the end of contents arrays (newer InnerTube shape).
+    let content_arrays = [
+        "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicPlaylistShelfRenderer/contents",
+        "/continuationContents/musicPlaylistShelfContinuation/contents",
+        "/onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems",
+    ];
+    for p in content_arrays {
+        if let Some(items) = v.pointer(p).and_then(Value::as_array) {
+            for item in items.iter().rev().take(3) {
+                if let Some(tok) = item
+                    .pointer(
+                        "/continuationItemRenderer/continuationEndpoint/continuationCommand/token",
+                    )
+                    .and_then(Value::as_str)
+                    && !tok.is_empty()
+                {
+                    return Some(tok.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse continuation page tracks directly from a playlist continuation response.
+pub fn continuation_tracks_from_value(v: &Value) -> Vec<Track> {
+    let content_arrays = [
+        "/continuationContents/musicPlaylistShelfContinuation/contents",
+        "/onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems",
+    ];
+    for p in content_arrays {
+        if let Some(rows) = v.pointer(p).and_then(Value::as_array) {
+            let tracks: Vec<Track> = rows
+                .iter()
+                .filter_map(|row| {
+                    let mut track = crate::search_raw::track_from_responsive_item(row)?;
+                    track.set_video_id = row_set_video_id(row);
+                    Some(track)
+                })
+                .collect();
+            if !tracks.is_empty() {
+                return tracks;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// One `(videoId, setVideoId)` per playlist row, in response order.
+pub fn entry_ids_from_raw(json: &str) -> Vec<(VideoId, Option<SetVideoId>)> {
+    let Ok(v) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    entry_ids_from_value(&v)
 }
 
 /// The `setVideoId` belonging to one row, searched within that row only.

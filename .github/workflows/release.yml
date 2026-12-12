@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run checks & build release
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --workspace -- -D warnings
+          cargo test --workspace
+          cargo build --release
+
+      - name: Package Linux tarball
+        run: |
+          VERSION=$(grep -m1 '^version' crates/ytm-app/Cargo.toml | cut -d'"' -f2)
+          NAME="ytm-tui-v${VERSION}-x86_64-linux"
+          mkdir -p "dist/${NAME}"
+          cp target/release/ytm-tui README.md config.example.toml LICENSE "dist/${NAME}/"
+          cat > "dist/${NAME}/INSTALL.txt" <<'TXT'
+          ytm-tui — YouTube Music in your terminal
+
+          Zero mpv required: audio playback uses a built-in pure-Rust engine.
+
+          Runtime requirement (not bundled):
+            yt-dlp   stream extraction — keep it current (pacman -S yt-dlp / pipx install yt-dlp)
+
+          Install:
+            cp ytm-tui ~/.local/bin/
+            ytm-tui config
+            ytm-tui
+          TXT
+          tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
+          rm -rf "dist/${NAME}"
+          (cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build & package Windows release
+        shell: pwsh
+        run: ./scripts/release-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          cd artifacts
+          cat *.sha256 > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/*-setup.exe
+            artifacts/*.sha256
+            artifacts/SHA256SUMS.txt

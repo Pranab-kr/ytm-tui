@@ -9,11 +9,21 @@ mock = []
 
 [dependencies]
 ytm-core = { path = "../ytm-core" }
-libmpv2.workspace = true
-libmpv2-sys = "4.0.1"
+symphonia.workspace = true
+symphonia-core.workspace = true
+symphonia-opus.workspace = true
+cpal.workspace = true
+rtrb.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+tracing.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 rand = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+cpal = { workspace = true, features = ["realtime"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

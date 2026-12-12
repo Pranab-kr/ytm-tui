@@ -45,6 +45,8 @@ pub enum InputAction {
     FocusCurrent,
     OpenQueue,
     OpenHelp,
+    /// Open or toggle the live synced lyrics overlay (`y`).
+    OpenLyrics,
     AddToQueue,
     PlayNext,
     /// Reorder the selected queue entry (FR-Q3). Queue-only.
@@ -149,6 +151,17 @@ pub enum AppEvent {
     /// it only stops the event loop retrying a dead URL every tick.
     RowArtFailed {
         url: String,
+    },
+
+    /// Synced or plain lyrics fetched for `video_id`.
+    LyricsLoaded {
+        video_id: ytm_core::VideoId,
+        lyrics: Option<ytm_core::lyrics::Lyrics>,
+    },
+    /// Lyrics fetch failed with a human-readable error message.
+    LyricsFailed {
+        video_id: ytm_core::VideoId,
+        message: String,
     },
 
     /// A mutation succeeded server-side; `token` matches the optimistic edit.

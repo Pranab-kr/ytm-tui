@@ -28,7 +28,17 @@ serde.workspace = true
 ratatui.workspace = true
 image.workspace = true
 reqwest.workspace = true
+bytes.workspace = true
 crossterm.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+souvlaki = { workspace = true, features = ["use_zbus"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
 
 [dev-dependencies]
 ytm-core = { path = "../ytm-core", features = ["mock"] }

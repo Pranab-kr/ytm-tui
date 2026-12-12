@@ -2,6 +2,7 @@
 //! them mutate it.
 pub mod art;
 pub mod help;
+pub mod lyrics;
 pub mod modal;
 pub mod nowplaying;
 pub mod playlists;

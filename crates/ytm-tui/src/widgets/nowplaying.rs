@@ -123,10 +123,10 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     // Full width: a rule stopping at the sidebar reads as part of the list. The
     // sidebar divider continues through the margin row and meets it in a
     // `\u{2534}` junction — abutting lines read as two lines, not one frame.
-    let div = crate::render::SIDEBAR_WIDTH as usize;
+    let div = crate::render::sidebar_width_for(area.width) as usize;
     if area.height > RULE_ROW {
         let mut rule: String = "\u{2500}".repeat(w);
-        if w > div {
+        if div > 0 && w > div {
             rule = rule
                 .chars()
                 .enumerate()
@@ -142,7 +142,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
         );
         // Only the divider crosses the margin; the list side stays empty, which
         // is the breathing room the gap is for.
-        if w > div {
+        if div > 0 && w > div {
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::raw(" ".repeat(div)),
@@ -160,13 +160,23 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
             Style::default().fg(t.fg_dim),
         )),
         Some(track) => {
+            // Single-width glyphs across Windows Terminal, ConHost, and Linux terminals.
             let glyph = match s.playback {
                 PlaybackState::Playing => "\u{25B6}",
-                PlaybackState::Paused => "\u{23F8}",
+                PlaybackState::Paused => "\u{2016}",
                 PlaybackState::Loading => "\u{22EF}",
                 PlaybackState::Stopped => "\u{25A0}",
             };
-            let title = truncate_to_width(&track.title, w.saturating_sub(24));
+            let prefix_w = 2; // glyph + space
+            let sep = " \u{2014} ";
+            let sep_w = display_width(sep);
+            let artist_raw = track.artist_display();
+            let avail = w.saturating_sub(prefix_w + sep_w);
+            let title_budget =
+                (avail * 3 / 5).max(avail.saturating_sub(display_width(&artist_raw)));
+            let title = truncate_to_width(&track.title, title_budget);
+            let artist_budget = avail.saturating_sub(display_width(&title));
+            let artist = truncate_to_width(&artist_raw, artist_budget);
             Line::from(vec![
                 Span::styled(format!("{glyph} "), Style::default().fg(t.accent)),
                 Span::styled(
@@ -175,8 +185,8 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
                         .fg(t.fg_bright)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" \u{2014} ", Style::default().fg(t.fg_dim)),
-                Span::styled(track.artist_display(), Style::default().fg(t.fg)),
+                Span::styled(sep, Style::default().fg(t.fg_dim)),
+                Span::styled(artist, Style::default().fg(t.fg)),
             ])
         }
     };

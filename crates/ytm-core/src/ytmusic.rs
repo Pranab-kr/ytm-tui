@@ -27,6 +27,8 @@ pub struct YtMusicSource<A: AuthToken> {
 fn build_http_client() -> Result<ytmapi_rs::client::Client, SourceError> {
     let reqwest_client = reqwest::Client::builder()
         .use_rustls_tls()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
         .http2_max_header_list_size(512 * 1024)
         .build()
         .map_err(|e| SourceError::Network(e.to_string()))?;
@@ -64,61 +66,100 @@ impl YtMusicSource<BrowserToken> {
 fn classify(e: ytmapi_rs::Error) -> SourceError {
     let kind = e.into_kind();
     if matches!(kind, ytmapi_rs::error::ErrorKind::ApiStatusFailed) {
+        return SourceError::Other("YouTube rejected the request".to_owned());
+    }
+    let s = kind.to_string();
+    classify_error_message(&s)
+}
+
+/// Variant of [`classify`] for `add_tracks`, where `STATUS_FAILED` specifically
+/// indicates the track is already in the playlist.
+fn classify_add_tracks(e: ytmapi_rs::Error) -> SourceError {
+    let kind = e.into_kind();
+    if matches!(kind, ytmapi_rs::error::ErrorKind::ApiStatusFailed) {
         return SourceError::AlreadyInPlaylist;
     }
     let s = kind.to_string();
+    if s.to_lowercase().contains("status_failed") {
+        return SourceError::AlreadyInPlaylist;
+    }
+    classify_error_message(&s)
+}
+
+fn classify_error_message(s: &str) -> SourceError {
     let l = s.to_lowercase();
     if l.contains("401") || l.contains("unauthor") {
         SourceError::NotAuthenticated
     } else if l.contains("429")
-        || l.contains("rate")
+        || l.contains("rate limit")
+        || l.contains("ratelimit")
+        || l.contains("too many requests")
         || l.contains("automated queries")
         || l.contains("we're sorry")
         || (l.contains("expected value") && (l.contains("line 1") || l.contains("line: 1")))
     {
         SourceError::RateLimited
     } else if l.contains("404") || l.contains("not found") {
-        SourceError::NotFound(s)
+        SourceError::NotFound(s.to_owned())
     } else if l.contains("parse") || l.contains("navigation") {
-        SourceError::Parse(s)
+        SourceError::Parse(s.to_owned())
     } else if l.contains("status_failed") {
-        SourceError::AlreadyInPlaylist
+        SourceError::Other("YouTube rejected the request".to_owned())
     } else {
-        SourceError::Network(s)
+        SourceError::Network(s.to_owned())
     }
 }
 
 /// Run upstream's typed parse over a response we already hold, so we can inspect
 /// the JSON first — upstream's parsers fail on an empty library section instead
 /// of yielding an empty list. `parse_into` runs on JSON in hand: no extra request.
+#[cfg(test)]
 fn parse_json<Q, O>(query: &Q, json: String) -> Result<O, SourceError>
 where
     O: ytmapi_rs::parse::ParseFrom<Q>,
 {
-    if let Some(error) = classify_raw_api_error(&json) {
-        return Err(error);
-    }
-    let value: ytmapi_rs::json::Json =
-        serde_json::from_str(&json).map_err(|e| SourceError::Parse(e.to_string()))?;
-    ytmapi_rs::parse::ProcessedResult {
-        query,
-        source: json,
-        json: value,
-    }
-    .parse_into()
-    .map_err(classify)
+    let val = parse_and_check_raw_value(&json)?;
+    parse_value(query, json, val, classify)
 }
 
-fn classify_raw_api_error(json: &str) -> Option<SourceError> {
+fn parse_value<Q, O>(
+    query: &Q,
+    source: String,
+    val: serde_json::Value,
+    map_err: fn(ytmapi_rs::Error) -> SourceError,
+) -> Result<O, SourceError>
+where
+    O: ytmapi_rs::parse::ParseFrom<Q>,
+{
+    let json: ytmapi_rs::json::Json =
+        serde_json::from_value(val).map_err(|e| SourceError::Parse(e.to_string()))?;
+    ytmapi_rs::parse::ProcessedResult {
+        query,
+        source,
+        json,
+    }
+    .parse_into()
+    .map_err(map_err)
+}
+
+fn parse_and_check_raw_value(json: &str) -> Result<serde_json::Value, SourceError> {
     let trimmed = json.trim_start();
     if trimmed.starts_with('<')
         || trimmed.contains("automated queries")
         || trimmed.contains("We're sorry")
         || trimmed.contains("we're sorry")
     {
-        return Some(SourceError::RateLimited);
+        return Err(SourceError::RateLimited);
     }
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| SourceError::Parse(e.to_string()))?;
+    if let Some(error) = classify_raw_api_error_value(&value) {
+        return Err(error);
+    }
+    Ok(value)
+}
+
+fn classify_raw_api_error_value(value: &serde_json::Value) -> Option<SourceError> {
     let error = value.get("error")?;
     let code = error.get("code").and_then(serde_json::Value::as_i64);
     let message = error
@@ -132,6 +173,20 @@ fn classify_raw_api_error(json: &str) -> Option<SourceError> {
     })
 }
 
+#[cfg(test)]
+fn classify_raw_api_error(json: &str) -> Option<SourceError> {
+    let trimmed = json.trim_start();
+    if trimmed.starts_with('<')
+        || trimmed.contains("automated queries")
+        || trimmed.contains("We're sorry")
+        || trimmed.contains("we're sorry")
+    {
+        return Some(SourceError::RateLimited);
+    }
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    classify_raw_api_error_value(&value)
+}
+
 /// The one song-search path, shared by the authenticated and the guest source:
 /// `ytmapi-rs` 0.3.3's typed `search_songs` reads a UGC `artist • 43K views •
 /// 3:26` byline as an album and aborts the whole response (PROGRESS.md 2026-09-02).
@@ -139,17 +194,283 @@ async fn song_search_from_raw<A: AuthToken>(
     api: &YtMusic<A>,
     query: &str,
 ) -> Result<Vec<Track>, SourceError> {
-    // The query owns its text (Cow::Owned), so it can be 'static — pinned so the
-    // turbofish below has a concrete type; `impl Borrow<Q>` cannot infer it.
     let q: SearchQuery<'static, FilteredSearch<SongsFilter>> = SearchQuery::from(query.to_owned());
     let json = api
         .raw_json_query::<SearchQuery<'static, FilteredSearch<SongsFilter>>>(&q)
         .await
         .map_err(classify)?;
-    if let Some(error) = classify_raw_api_error(&json) {
-        return Err(error);
+    let val = parse_and_check_raw_value(&json)?;
+    Ok(crate::search_raw::tracks_from_value(&val))
+}
+
+/// Maximum number of continuation pages to fetch for long playlists (>100 tracks).
+const MAX_PLAYLIST_PAGES: usize = 10;
+
+/// Playlist continuation query (works for both authenticated and guest tokens).
+#[derive(Debug, Clone)]
+struct GetPlaylistContinuationQuery(String);
+
+impl ytmapi_rs::parse::ParseFrom<GetPlaylistContinuationQuery> for HomeRaw {
+    fn parse_from(
+        _: ytmapi_rs::parse::ProcessedResult<GetPlaylistContinuationQuery>,
+    ) -> ytmapi_rs::Result<Self> {
+        Ok(HomeRaw)
     }
-    Ok(crate::search_raw::tracks_from_raw(&json))
+}
+
+impl<A: AuthToken> ytmapi_rs::query::Query<A> for GetPlaylistContinuationQuery {
+    type Output = HomeRaw;
+    type Method = ytmapi_rs::query::PostMethod;
+}
+
+impl ytmapi_rs::query::PostQuery for GetPlaylistContinuationQuery {
+    fn header(&self) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::new()
+    }
+    fn params(&self) -> Vec<(&str, std::borrow::Cow<'_, str>)> {
+        vec![
+            ("continuation", std::borrow::Cow::from(self.0.as_str())),
+            ("type", std::borrow::Cow::from("next")),
+        ]
+    }
+    fn path(&self) -> &str {
+        "browse"
+    }
+}
+
+/// Shared playlist loader for authenticated and guest sources: parses page 1
+/// once, attaches `setVideoId`s, and follows continuation pages so >100-track
+/// playlists load completely.
+async fn fetch_playlist_tracks<A: AuthToken>(
+    api: &YtMusic<A>,
+    id: PlaylistId,
+) -> Result<Vec<Track>, SourceError> {
+    let browse_id = id.browse_form();
+    let query = ytmapi_rs::query::GetPlaylistTracksQuery::new(
+        ytmapi_rs::common::PlaylistID::from_raw(&browse_id),
+    );
+    let json = api
+        .raw_json_query::<ytmapi_rs::query::GetPlaylistTracksQuery>(&query)
+        .await
+        .map_err(classify)?;
+    let val = parse_and_check_raw_value(&json)?;
+    let rows = crate::playlist_raw::entry_ids_from_value(&val);
+    let mut token = crate::playlist_raw::continuation_token_from_value(&val);
+
+    let items: Vec<ytmapi_rs::parse::PlaylistItem> = parse_value(&query, json, val, classify)?;
+    let page1_tracks: Vec<Track> = items
+        .iter()
+        .filter_map(mapping::track_from_playlist_item)
+        .collect();
+    let mut tracks = crate::playlist_raw::attach_entry_ids(page1_tracks, &rows);
+
+    for _ in 1..MAX_PLAYLIST_PAGES {
+        let Some(tok) = token.take() else { break };
+        let cq = GetPlaylistContinuationQuery(tok);
+        let Ok(page_json) = api
+            .raw_json_query::<GetPlaylistContinuationQuery>(&cq)
+            .await
+        else {
+            break;
+        };
+        let Ok(page_val) = parse_and_check_raw_value(&page_json) else {
+            break;
+        };
+        let more = crate::playlist_raw::continuation_tracks_from_value(&page_val);
+        if more.is_empty() {
+            break;
+        }
+        tracks.extend(more);
+        token = crate::playlist_raw::continuation_token_from_value(&page_val);
+    }
+
+    Ok(tracks)
+}
+
+/// YouTube Music "Up Next" radio query (`RDAMVM{video_id}`). Works for both
+/// signed-in and guest sessions.
+#[derive(Debug, Clone)]
+struct GetWatchRadioQuery {
+    video_id: String,
+    playlist_id: String,
+}
+
+impl ytmapi_rs::parse::ParseFrom<GetWatchRadioQuery> for HomeRaw {
+    fn parse_from(
+        _: ytmapi_rs::parse::ProcessedResult<GetWatchRadioQuery>,
+    ) -> ytmapi_rs::Result<Self> {
+        Ok(HomeRaw)
+    }
+}
+
+impl<A: AuthToken> ytmapi_rs::query::Query<A> for GetWatchRadioQuery {
+    type Output = HomeRaw;
+    type Method = ytmapi_rs::query::PostMethod;
+}
+
+impl ytmapi_rs::query::PostQuery for GetWatchRadioQuery {
+    fn header(&self) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::from_iter([
+            ("videoId".to_string(), serde_json::json!(self.video_id)),
+            (
+                "playlistId".to_string(),
+                serde_json::json!(self.playlist_id),
+            ),
+            ("isAudioOnly".to_string(), serde_json::json!(true)),
+            (
+                "enablePersistentPlaylistPanel".to_string(),
+                serde_json::json!(true),
+            ),
+        ])
+    }
+    fn params(&self) -> Vec<(&str, std::borrow::Cow<'_, str>)> {
+        vec![]
+    }
+    fn path(&self) -> &str {
+        "next"
+    }
+}
+
+async fn fetch_radio_tracks<A: AuthToken>(
+    api: &YtMusic<A>,
+    seed: VideoId,
+) -> Result<Vec<Track>, SourceError> {
+    let q = GetWatchRadioQuery {
+        playlist_id: format!("RDAMVM{}", seed.as_str()),
+        video_id: seed.as_str().to_owned(),
+    };
+    let json = api
+        .raw_json_query::<GetWatchRadioQuery>(&q)
+        .await
+        .map_err(classify)?;
+    let val = parse_and_check_raw_value(&json)?;
+    Ok(radio_tracks_from_value(&val, &seed))
+}
+
+/// Extract "Up Next" radio tracks from a `/next` watch-playlist JSON payload,
+/// omitting the seed video itself.
+pub fn radio_tracks_from_value(v: &serde_json::Value, seed: &VideoId) -> Vec<Track> {
+    const PANEL_PATH: &str = "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs/0/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents";
+    let Some(items) = v.pointer(PANEL_PATH).and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(seed.as_str().to_owned());
+
+    for item in items {
+        let Some(r) = item.get("playlistPanelVideoRenderer").or_else(|| {
+            item.pointer(
+                "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
+            )
+        }) else {
+            continue;
+        };
+        let Some(vid) = r.get("videoId").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if vid.is_empty() || !seen.insert(vid.to_owned()) {
+            continue;
+        }
+        let title = r
+            .pointer("/title/runs/0/text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if title.is_empty() {
+            continue;
+        }
+
+        let mut artists = Vec::new();
+        let mut album = None;
+        if let Some(runs) = r
+            .pointer("/longBylineText/runs")
+            .or_else(|| r.pointer("/shortBylineText/runs"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for run in runs {
+                let text = run
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if text.is_empty() || text == "•" || text == "," || text == "&" {
+                    continue;
+                }
+                let page_type = run
+                    .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                    .and_then(serde_json::Value::as_str);
+                match page_type {
+                    Some("MUSIC_PAGE_TYPE_ALBUM") => {
+                        if album.is_none() {
+                            album = Some(text.to_owned());
+                        }
+                    }
+                    Some("MUSIC_PAGE_TYPE_ARTIST") | Some("MUSIC_PAGE_TYPE_USER_CHANNEL") => {
+                        artists.push(text.to_owned());
+                    }
+                    _ => {
+                        if artists.is_empty() && !text.chars().all(|c| c.is_ascii_digit()) {
+                            artists.push(text.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        let duration = r
+            .pointer("/lengthText/runs/0/text")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_mmss_duration)
+            .unwrap_or(TrackDuration::from_secs(0));
+
+        let thumbnail_url = r
+            .pointer("/thumbnail/thumbnails")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|t| t.get("url"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        let is_explicit = r
+            .get("badges")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|badges| {
+                badges.iter().any(|b| {
+                    b.pointer("/musicInlineBadgeRenderer/icon/iconType")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("MUSIC_EXPLICIT_BADGE")
+                })
+            });
+
+        out.push(Track {
+            video_id: VideoId::from(vid),
+            set_video_id: None,
+            title: title.to_owned(),
+            artists,
+            album,
+            duration,
+            thumbnail_url,
+            is_explicit,
+        });
+    }
+    out
+}
+
+fn parse_mmss_duration(text: &str) -> Option<TrackDuration> {
+    let mut parts = text.trim().split(':');
+    let a: u64 = parts.next()?.parse().ok()?;
+    let b: u64 = parts.next()?.parse().ok()?;
+    let secs = match parts.next() {
+        Some(c) => {
+            let c: u64 = c.parse().ok()?;
+            a.checked_mul(3600)?
+                .checked_add(b.checked_mul(60)?)?
+                .checked_add(c)?
+        }
+        None => a.checked_mul(60)?.checked_add(b)?,
+    };
+    Some(TrackDuration::from_secs(secs))
 }
 
 /// YouTube answers a mutation with an outcome rather than an HTTP error, so a
@@ -272,11 +593,8 @@ macro_rules! impl_feed {
                     .raw_json_query::<GetHomeQuery>(&GetHomeQuery)
                     .await
                     .map_err(classify)?;
-                if let Some(error) = classify_raw_api_error(&first) {
-                    return Err(error);
-                }
-                let mut shelves = crate::home_feed::shelves_from_raw(&first);
-                let mut token = crate::home_feed::continuation_token(&first);
+                let first_val = parse_and_check_raw_value(&first)?;
+                let (mut shelves, mut token) = crate::home_feed::parse_page(&first_val);
 
                 for _ in 1..HOME_PAGES {
                     let Some(t) = token.take() else { break };
@@ -288,8 +606,12 @@ macro_rules! impl_feed {
                     else {
                         break;
                     };
-                    shelves.extend(crate::home_feed::shelves_from_raw(&page));
-                    token = crate::home_feed::continuation_token(&page);
+                    let Ok(page_val) = parse_and_check_raw_value(&page) else {
+                        break;
+                    };
+                    let (more, next_tok) = crate::home_feed::parse_page(&page_val);
+                    shelves.extend(more);
+                    token = next_tok;
                 }
                 Ok(shelves)
             }
@@ -330,10 +652,12 @@ macro_rules! impl_music_source {
                         .raw_json_query::<ytmapi_rs::query::GetLibraryAlbumsQuery>(&query)
                         .await
                         .map_err(classify)?;
-                    if crate::library_raw::is_empty_library(&json) {
+                    let val = parse_and_check_raw_value(&json)?;
+                    if crate::library_raw::is_empty_library_value(&val) {
                         return Ok(Vec::new());
                     }
-                    let raw: Vec<ytmapi_rs::parse::SearchResultAlbum> = parse_json(&query, json)?;
+                    let raw: Vec<ytmapi_rs::parse::SearchResultAlbum> =
+                        parse_value(&query, json, val, classify)?;
                     Ok(raw.iter().map(mapping::album_from_search).collect())
                 })
             }
@@ -348,10 +672,12 @@ macro_rules! impl_music_source {
                         .raw_json_query::<ytmapi_rs::query::GetLibraryArtistsQuery>(&query)
                         .await
                         .map_err(classify)?;
-                    if crate::library_raw::is_empty_library(&json) {
+                    let val = parse_and_check_raw_value(&json)?;
+                    if crate::library_raw::is_empty_library_value(&val) {
                         return Ok(Vec::new());
                     }
-                    let raw: Vec<ytmapi_rs::parse::LibraryArtist> = parse_json(&query, json)?;
+                    let raw: Vec<ytmapi_rs::parse::LibraryArtist> =
+                        parse_value(&query, json, val, classify)?;
                     Ok(raw.iter().map(mapping::artist_from_library).collect())
                 })
             }
@@ -413,47 +739,7 @@ macro_rules! impl_music_source {
             }
 
             fn playlist_tracks(&self, id: PlaylistId) -> BoxFut<'_, Vec<Track>> {
-                Box::pin(async move {
-                    // One request, parsed twice — no extra round trip: upstream's
-                    // typed parse for track data, ours for `setVideoId`, which
-                    // 0.3.3 discards but removal needs (FR-C5). Browse: VL form.
-                    let browse_id = id.browse_form();
-                    let query = ytmapi_rs::query::GetPlaylistTracksQuery::new(
-                        ytmapi_rs::common::PlaylistID::from_raw(&browse_id),
-                    );
-                    // Turbofished: `impl Borrow<Q>` cannot infer Q from a reference.
-                    let json = self
-                        .api
-                        .raw_json_query::<ytmapi_rs::query::GetPlaylistTracksQuery>(&query)
-                        .await
-                        .map_err(classify)?;
-
-                    if let Some(error) = classify_raw_api_error(&json) {
-                        return Err(error);
-                    }
-
-                    let value: ytmapi_rs::json::Json = serde_json::from_str(&json)
-                        .map_err(|e| SourceError::Parse(e.to_string()))?;
-                    let items: Vec<ytmapi_rs::parse::PlaylistItem> =
-                        ytmapi_rs::parse::ProcessedResult {
-                            query: &query,
-                            source: json.clone(),
-                            json: value,
-                        }
-                        .parse_into()
-                        .map_err(classify)?;
-
-                    // Episodes (podcasts) are out of scope and map to None.
-                    let tracks: Vec<Track> = items
-                        .iter()
-                        .filter_map(mapping::track_from_playlist_item)
-                        .collect();
-                    // Paired by videoId, not position: upstream returned 83
-                    // tracks for an 85-row shelf, so it drops rows internally
-                    // and nothing positional can line up. Measured live.
-                    let rows = crate::playlist_raw::entry_ids_from_raw(&json);
-                    Ok(crate::playlist_raw::attach_entry_ids(tracks, &rows))
-                })
+                Box::pin(async move { fetch_playlist_tracks(&self.api, id).await })
             }
 
             fn playlist_details(&self, id: PlaylistId) -> BoxFut<'_, Playlist> {
@@ -601,7 +887,7 @@ macro_rules! impl_music_source {
                             ids,
                         )
                         .await
-                        .map_err(classify)?;
+                        .map_err(classify_add_tracks)?;
                     Ok(())
                 })
             }
@@ -627,6 +913,10 @@ macro_rules! impl_music_source {
                         .await
                         .map_err(classify)
                 })
+            }
+
+            fn radio_tracks(&self, video_id: VideoId) -> BoxFut<'_, Vec<Track>> {
+                Box::pin(async move { fetch_radio_tracks(&self.api, video_id).await })
             }
         }
     };
@@ -692,35 +982,7 @@ impl MusicSource for YtMusicSource<NoAuthToken> {
     }
 
     fn playlist_tracks(&self, id: PlaylistId) -> BoxFut<'_, Vec<Track>> {
-        Box::pin(async move {
-            let browse_id = id.browse_form();
-            let query = ytmapi_rs::query::GetPlaylistTracksQuery::new(
-                ytmapi_rs::common::PlaylistID::from_raw(&browse_id),
-            );
-            let json = self
-                .api
-                .raw_json_query::<ytmapi_rs::query::GetPlaylistTracksQuery>(&query)
-                .await
-                .map_err(classify)?;
-            if let Some(error) = classify_raw_api_error(&json) {
-                return Err(error);
-            }
-            let value =
-                serde_json::from_str(&json).map_err(|e| SourceError::Parse(e.to_string()))?;
-            let items: Vec<ytmapi_rs::parse::PlaylistItem> = ytmapi_rs::parse::ProcessedResult {
-                query: &query,
-                source: json.clone(),
-                json: value,
-            }
-            .parse_into()
-            .map_err(classify)?;
-            let tracks = items
-                .iter()
-                .filter_map(mapping::track_from_playlist_item)
-                .collect();
-            let rows = crate::playlist_raw::entry_ids_from_raw(&json);
-            Ok(crate::playlist_raw::attach_entry_ids(tracks, &rows))
-        })
+        Box::pin(async move { fetch_playlist_tracks(&self.api, id).await })
     }
 
     fn playlist_details(&self, id: PlaylistId) -> BoxFut<'_, Playlist> {
@@ -800,6 +1062,10 @@ impl MusicSource for YtMusicSource<NoAuthToken> {
     }
     fn remove_tracks(&self, _: PlaylistId, _: Vec<SetVideoId>) -> BoxFut<'_, ()> {
         Box::pin(async { Err(SourceError::NotAuthenticated) })
+    }
+
+    fn radio_tracks(&self, video_id: VideoId) -> BoxFut<'_, Vec<Track>> {
+        Box::pin(async move { fetch_radio_tracks(&self.api, video_id).await })
     }
 }
 
@@ -917,13 +1183,125 @@ mod tests {
             vec![ytmapi_rs::common::VideoID::from_raw("test_video")],
             ytmapi_rs::query::playlist::DuplicateHandlingMode::default(),
         );
-        let err = parse_json::<_, Vec<ytmapi_rs::parse::AddPlaylistItem>>(&query, json.to_string())
-            .unwrap_err();
+        let val = parse_and_check_raw_value(json).unwrap();
+        let err = parse_value::<_, Vec<ytmapi_rs::parse::AddPlaylistItem>>(
+            &query,
+            json.to_string(),
+            val,
+            classify_add_tracks,
+        )
+        .unwrap_err();
         assert!(
             matches!(err, SourceError::AlreadyInPlaylist),
             "expected AlreadyInPlaylist, got {err:?}"
         );
         assert_eq!(err.to_string(), "already in playlist");
+
+        // Generic endpoints must NOT misclassify STATUS_FAILED as AlreadyInPlaylist.
+        let val2 = parse_and_check_raw_value(json).unwrap();
+        let generic_err = parse_value::<_, Vec<ytmapi_rs::parse::AddPlaylistItem>>(
+            &query,
+            json.to_string(),
+            val2,
+            classify,
+        )
+        .unwrap_err();
+        assert!(matches!(generic_err, SourceError::Other(_)));
+    }
+
+    #[test]
+    fn error_classifier_does_not_false_positive_on_rate_substrings() {
+        assert!(matches!(
+            classify_error_message("failed to generate client token"),
+            SourceError::Network(_)
+        ));
+        assert!(matches!(
+            classify_error_message("HTTP 429 rate limit exceeded"),
+            SourceError::RateLimited
+        ));
+    }
+
+    #[test]
+    fn radio_tracks_parser_extracts_up_next_and_skips_seed() {
+        let payload = serde_json::json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "seed1",
+                                                                "title": { "runs": [{ "text": "Seed Song" }] },
+                                                                "lengthText": { "runs": [{ "text": "3:10" }] }
+                                                            }
+                                                        },
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "next1",
+                                                                "title": { "runs": [{ "text": "Radio Gem" }] },
+                                                                "longBylineText": {
+                                                                    "runs": [
+                                                                        {
+                                                                            "text": "Daft Punk",
+                                                                            "navigationEndpoint": {
+                                                                                "browseEndpoint": {
+                                                                                    "browseEndpointContextSupportedConfigs": {
+                                                                                        "browseEndpointContextMusicConfig": {
+                                                                                            "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        { "text": " • " },
+                                                                        {
+                                                                            "text": "Discovery",
+                                                                            "navigationEndpoint": {
+                                                                                "browseEndpoint": {
+                                                                                    "browseEndpointContextSupportedConfigs": {
+                                                                                        "browseEndpointContextMusicConfig": {
+                                                                                            "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    ]
+                                                                },
+                                                                "lengthText": { "runs": [{ "text": "4:05" }] },
+                                                                "thumbnail": { "thumbnails": [{ "url": "https://img/next1.jpg" }] }
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let tracks = radio_tracks_from_value(&payload, &VideoId::from("seed1"));
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].video_id.as_str(), "next1");
+        assert_eq!(tracks[0].title, "Radio Gem");
+        assert_eq!(tracks[0].artists, vec!["Daft Punk"]);
+        assert_eq!(tracks[0].album.as_deref(), Some("Discovery"));
+        assert_eq!(tracks[0].duration, TrackDuration::from_secs(245));
+        assert_eq!(
+            tracks[0].thumbnail_url.as_deref(),
+            Some("https://img/next1.jpg")
+        );
     }
 
     #[test]

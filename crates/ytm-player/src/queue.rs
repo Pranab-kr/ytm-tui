@@ -45,7 +45,12 @@ impl Queue {
         // The saved order is the restore point for `set_shuffle(false)`, so it
         // has to grow too — otherwise unshuffling silently drops whatever was
         // enqueued while shuffle was on.
-        if let Some(v) = self.unshuffled.as_mut() {
+        if self.shuffle {
+            self.unshuffled
+                .get_or_insert_with(Vec::new)
+                .extend(new.iter().cloned());
+            new.shuffle(&mut rand::rng());
+        } else if let Some(v) = self.unshuffled.as_mut() {
             v.extend(new.iter().cloned());
         }
         self.items.append(&mut new);
@@ -85,7 +90,78 @@ impl Queue {
         }
     }
 
-    /// Next track per the repeat mode. `None` means playback should stop.
+    /// Insert `track` immediately after `current` and make it the current entry.
+    /// Always advances onto the newly inserted track, even under `RepeatMode::One`.
+    pub fn push_next_and_select(&mut self, track: Track) -> &Track {
+        let was_empty = self.items.is_empty();
+        self.push_next(vec![track]);
+        if !was_empty && let Some(i) = self.current {
+            self.current = Some((i + 1).min(self.items.len().saturating_sub(1)));
+        }
+        self.current().expect("just inserted track")
+    }
+
+    /// Peek at the next track that natural EOF would play without mutating `current`.
+    pub fn peek_next(&self) -> Option<&Track> {
+        let i = self.current?;
+        let next = match self.repeat {
+            RepeatMode::One => i,
+            RepeatMode::Off => {
+                if i + 1 >= self.items.len() {
+                    return None;
+                }
+                i + 1
+            }
+            RepeatMode::All => {
+                if self.items.is_empty() {
+                    return None;
+                }
+                (i + 1) % self.items.len()
+            }
+        };
+        self.items.get(next)
+    }
+
+    /// Upcoming track ids for lookahead prefetch, wrapping around under `RepeatMode::All`.
+    pub fn upcoming_ids(&self, count: usize) -> Vec<ytm_core::VideoId> {
+        let Some(cur) = self.current else {
+            return Vec::new();
+        };
+        if self.items.is_empty() || count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(count);
+        match self.repeat {
+            RepeatMode::One => {
+                if let Some(t) = self.items.get(cur) {
+                    out.push(t.video_id.clone());
+                }
+            }
+            RepeatMode::Off => {
+                for t in self.items.iter().skip(cur + 1).take(count) {
+                    out.push(t.video_id.clone());
+                }
+            }
+            RepeatMode::All => {
+                let len = self.items.len();
+                for step in 1..=count.min(len.saturating_sub(1)) {
+                    let idx = (cur + step) % len;
+                    out.push(self.items[idx].video_id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// True if `current` is the last item in the queue and repeat is Off.
+    pub fn is_on_last_track(&self) -> bool {
+        self.repeat == RepeatMode::Off
+            && self
+                .current
+                .is_some_and(|i| !self.items.is_empty() && i + 1 >= self.items.len())
+    }
+
+    /// Next track per the repeat mode (for natural EOF). `None` means playback should stop.
     pub fn advance(&mut self) -> Option<&Track> {
         let i = self.current?;
         let next = match self.repeat {
@@ -102,6 +178,23 @@ impl Queue {
                 }
                 (i + 1) % self.items.len()
             }
+        };
+        self.current = Some(next);
+        self.items.get(next)
+    }
+
+    /// Manual "Next" skip: always steps past `current` even under `RepeatMode::One`.
+    pub fn advance_manual(&mut self) -> Option<&Track> {
+        let i = self.current?;
+        if self.items.is_empty() {
+            return None;
+        }
+        let next = if i + 1 < self.items.len() {
+            i + 1
+        } else if self.repeat == RepeatMode::All {
+            0
+        } else {
+            return None;
         };
         self.current = Some(next);
         self.items.get(next)
@@ -165,10 +258,29 @@ impl Queue {
         }
     }
 
+    /// Remove multiple indices in one batch (deduplicated, highest-first).
+    /// Returns true if the currently playing entry was removed.
+    pub fn remove_many(&mut self, indices: &[usize]) -> bool {
+        let mut sorted: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| i < self.items.len())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let was_current = self
+            .current
+            .is_some_and(|c| sorted.binary_search(&c).is_ok());
+        for idx in sorted.into_iter().rev() {
+            self.remove(idx);
+        }
+        was_current
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
         self.current = None;
-        self.unshuffled = None;
+        self.unshuffled = if self.shuffle { Some(Vec::new()) } else { None };
     }
 
     /// Shuffle the tail while keeping the current track in place.

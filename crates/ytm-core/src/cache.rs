@@ -3,12 +3,15 @@
 //! no tokens, no secrets (NFR-6).
 
 use crate::model::*;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, params};
+use std::time::Duration;
 
 const SCHEMA_VERSION: i64 = 1;
 
 /// Artists are one column, joined by a byte that cannot occur in a name.
 const ARTIST_SEP: char = '\u{1}';
+const ARTIST_SEP_STR: &str = "\u{1}";
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CacheError {
@@ -22,35 +25,51 @@ pub struct Cache {
 
 impl Cache {
     pub fn open_in_memory() -> Result<Self, CacheError> {
-        let c = Self {
-            conn: Connection::open_in_memory()?,
-        };
+        let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let c = Self { conn };
         c.migrate()?;
         Ok(c)
     }
 
-    /// Opens, or rebuilds from scratch if the file is unusable.
+    /// Opens an existing cache database in read-only mode without running
+    /// migrations or write pragmas, preventing writer lock contention on both
+    /// Linux and Windows.
+    pub fn open_read_only(path: &std::path::Path) -> Result<Self, CacheError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        Ok(Self { conn })
+    }
+
+    /// Opens, or rebuilds from scratch only when the file is corrupt or not a
+    /// valid SQLite database. Transient lock contention (`SQLITE_BUSY`) is
+    /// surfaced as an error instead of deleting the database (which also stores
+    /// `downloaded_tracks`).
     pub fn open(path: &std::path::Path) -> Result<Self, CacheError> {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
 
         let fresh = |p: &std::path::Path| -> Result<Self, CacheError> {
-            let c = Self {
-                conn: Connection::open(p)?,
-            };
+            let conn = Connection::open(p)?;
+            conn.busy_timeout(BUSY_TIMEOUT)?;
+            let c = Self { conn };
             c.migrate()?;
             Ok(c)
         };
 
         match fresh(path) {
             Ok(c) => Ok(c),
-            Err(e) => {
-                // Corrupt or wrong-version file: throw it away and start over.
-                tracing::warn!(error = %e, "cache unusable, rebuilding");
-                let _ = std::fs::remove_file(path);
+            Err(e) if is_corrupt_error(&e) => {
+                // Corrupt or non-database file: remove DB plus WAL/SHM sidecars and rebuild.
+                tracing::warn!(error = %e, "cache file corrupt, rebuilding");
+                remove_sqlite_files(path);
                 fresh(path)
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -173,7 +192,7 @@ impl Cache {
             params![
                 track.video_id.as_str(),
                 track.title,
-                track.artists.join(&ARTIST_SEP.to_string()),
+                track.artists.join(ARTIST_SEP_STR),
                 track.album,
                 track.duration_secs as i64,
                 track.thumbnail_url,
@@ -251,7 +270,7 @@ impl Cache {
                     t.video_id.as_str(),
                     t.set_video_id.as_ref().map(|s| s.as_str()),
                     t.title,
-                    t.artists.join(&ARTIST_SEP.to_string()),
+                    t.artists.join(ARTIST_SEP_STR),
                     t.album,
                     t.duration.as_secs() as i64,
                     t.thumbnail_url,
@@ -291,6 +310,26 @@ impl Cache {
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
+}
+
+fn is_corrupt_error(err: &CacheError) -> bool {
+    match err {
+        CacheError::Sqlite(rusqlite::Error::SqliteFailure(ffi, _)) => matches!(
+            ffi.code,
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+        ),
+        _ => false,
+    }
+}
+
+fn remove_sqlite_files(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let _ = std::fs::remove_file(std::path::PathBuf::from(wal));
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let _ = std::fs::remove_file(std::path::PathBuf::from(shm));
 }
 
 fn privacy_to_str(p: Privacy) -> &'static str {
@@ -495,5 +534,43 @@ mod tests {
 
         cache.remove_downloaded_track(&track.video_id).unwrap();
         assert!(!cache.is_track_downloaded(&track.video_id).unwrap());
+    }
+
+    #[test]
+    fn open_read_only_reads_concurrently_without_migrating() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ytmcache-ro-{}-{nanos}", std::process::id()));
+        let path = dir.join("cache.db");
+        let writer = Cache::open(&path).unwrap();
+        writer
+            .save_playlists(&[Playlist::stub("p1", "Chill")])
+            .unwrap();
+
+        let reader = Cache::open_read_only(&path).unwrap();
+        let got = reader.load_playlists().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].title, "Chill");
+
+        drop(reader);
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_error_is_not_classified_as_corruption() {
+        let busy = CacheError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+        assert!(!is_corrupt_error(&busy));
+
+        let corrupt = CacheError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOTADB),
+            None,
+        ));
+        assert!(is_corrupt_error(&corrupt));
     }
 }

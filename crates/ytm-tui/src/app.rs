@@ -120,9 +120,16 @@ pub enum Modal {
         choices: Vec<(PlaylistId, String)>,
         selected: usize,
     },
-    Login {
-        user_code: String,
-        url: String,
+    /// Live synced / plain lyrics overlay (`y`).
+    Lyrics {
+        video_id: VideoId,
+        title: String,
+        artist: String,
+        loading: bool,
+        lyrics: Option<ytm_core::lyrics::Lyrics>,
+        error: Option<String>,
+        scroll: usize,
+        follow_sync: bool,
     },
 }
 
@@ -130,6 +137,17 @@ pub enum Modal {
 pub enum PromptAction {
     CreatePlaylist,
     RenamePlaylist(PlaylistId),
+}
+
+/// Docked live-lyrics panel shown beneath the right-side album art (`y` toggles it).
+#[derive(Debug, Clone, Default)]
+pub struct LyricsPanel {
+    pub visible: bool,
+    pub video_id: Option<VideoId>,
+    pub loading: bool,
+    pub lyrics: Option<ytm_core::lyrics::Lyrics>,
+    pub error: Option<String>,
+    pub scroll: usize,
 }
 
 #[derive(Default)]
@@ -193,7 +211,10 @@ pub struct AppState {
     pub now_playing: Option<Track>,
     pub playback: PlaybackState,
     pub position: TrackDuration,
+    /// Sub-second playback position in milliseconds for tight synced-lyrics highlighting.
+    pub position_ms: u64,
     pub duration: TrackDuration,
+    pub lyrics: LyricsPanel,
     pub volume: u8,
     pub muted: bool,
     pub shuffle: bool,
@@ -204,6 +225,9 @@ pub struct AppState {
     /// Edits applied locally that the server has not confirmed yet (FR-C6).
     pub pending: MutationLog,
     pub loading: bool,
+    /// Active background fetch count so overlapping loads do not extinguish
+    /// the spinner early and skipped loads never leave it stuck.
+    pub in_flight_loads: usize,
     pub guest: bool,
     /// True when the source handshake failed for want of a connection. The UI
     /// still works from cache and downloads; network actions are refused with
@@ -216,6 +240,49 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn begin_load(&mut self) {
+        self.in_flight_loads = self.in_flight_loads.saturating_add(1);
+        self.loading = true;
+    }
+
+    pub fn end_load(&mut self) {
+        self.in_flight_loads = self.in_flight_loads.saturating_sub(1);
+        if self.in_flight_loads == 0 {
+            self.loading = false;
+        }
+    }
+
+    pub fn clear_loads(&mut self) {
+        self.in_flight_loads = 0;
+        self.loading = false;
+    }
+
+    /// Best-available playback position in milliseconds for synced lyrics.
+    pub fn effective_position_ms(&self) -> u64 {
+        if self.position_ms > 0 {
+            self.position_ms
+        } else {
+            self.position.as_secs().saturating_mul(1000)
+        }
+    }
+
+    /// Currently active synced lyric line index if lyrics are displayed.
+    pub fn active_lyric_line(&self) -> Option<usize> {
+        let pos_ms = self.effective_position_ms();
+        if let Some(Modal::Lyrics {
+            lyrics: Some(l), ..
+        }) = &self.modal
+        {
+            return l.active_line_index(pos_ms);
+        }
+        if self.lyrics.visible
+            && let Some(l) = &self.lyrics.lyrics
+        {
+            return l.active_line_index(pos_ms);
+        }
+        None
+    }
+
     pub fn apply(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::Input(a) => self.apply_input(a),
@@ -225,15 +292,18 @@ impl AppState {
 
             AppEvent::PlaylistsLoaded(v) => {
                 self.playlists = v;
-                self.loading = false;
+                self.end_load();
             }
             AppEvent::LibrarySongsLoaded(v) => {
-                self.tracks = v;
-                self.loading = false;
+                // Never overwrite an open playlist's track list with a late library refresh.
+                if self.open_playlist.is_none() {
+                    self.tracks = v;
+                }
+                self.end_load();
             }
             AppEvent::DownloadedTracksLoaded(v) => {
                 self.downloaded_tracks = v;
-                self.loading = false;
+                self.end_load();
             }
             AppEvent::DownloadedTrackSaved(track) => {
                 let title = track.title.clone();
@@ -252,11 +322,11 @@ impl AppState {
             }
             AppEvent::AlbumsLoaded(v) => {
                 self.albums = v;
-                self.loading = false;
+                self.end_load();
             }
             AppEvent::ArtistsLoaded(v) => {
                 self.artists = v;
-                self.loading = false;
+                self.end_load();
             }
             AppEvent::ArtistSearchResults { query, artists } => {
                 // Ignore results for a query the user has already moved past —
@@ -265,39 +335,41 @@ impl AppState {
                     self.artists = artists;
                     self.selected = 0;
                     self.scroll_offset = 0;
-                    self.loading = false;
+                    self.end_load();
                 }
             }
             AppEvent::HomeLoaded(shelves) => {
                 self.set_home_shelves(shelves);
-                self.loading = false;
+                self.end_load();
             }
             AppEvent::ArtistTracksLoaded { id, name, tracks } => {
                 self.open_artist = Some((id, name));
                 self.artist_tracks = tracks;
                 self.selected = 0;
                 self.scroll_offset = 0;
-                self.loading = false;
+                self.end_load();
             }
             AppEvent::AlbumTracksLoaded { id, name, tracks } => {
                 self.open_album = Some((id, name));
                 self.album_tracks = tracks;
                 self.selected = 0;
                 self.scroll_offset = 0;
-                self.loading = false;
+                self.end_load();
             }
             AppEvent::PlaylistTracksLoaded { id, tracks } => {
                 self.open_playlist = Some(id);
                 self.tracks = tracks;
                 self.selected = 0;
-                self.loading = false;
+                self.scroll_offset = 0;
+                self.end_load();
             }
             AppEvent::SearchResults { query, tracks } => {
                 // Ignore results for a query the user has already moved past.
                 if query == self.search_query {
                     self.search_results = tracks;
                     self.selected = 0;
-                    self.loading = false;
+                    self.scroll_offset = 0;
+                    self.end_load();
                 }
             }
 
@@ -309,6 +381,49 @@ impl AppState {
             | AppEvent::ArtFailed { .. }
             | AppEvent::RowArtLoaded { .. }
             | AppEvent::RowArtFailed { .. } => {}
+
+            AppEvent::LyricsLoaded { video_id, lyrics } => {
+                if self.lyrics.video_id.as_ref() == Some(&video_id) {
+                    self.lyrics.loading = false;
+                    self.lyrics.lyrics = lyrics.clone();
+                    self.lyrics.error = None;
+                    self.lyrics.scroll = 0;
+                }
+                if let Some(Modal::Lyrics {
+                    video_id: cur_id,
+                    loading,
+                    lyrics: slot,
+                    error,
+                    scroll,
+                    follow_sync,
+                    ..
+                }) = self.modal.as_mut()
+                    && *cur_id == video_id
+                {
+                    *loading = false;
+                    *slot = lyrics;
+                    *error = None;
+                    *scroll = 0;
+                    *follow_sync = true;
+                }
+            }
+            AppEvent::LyricsFailed { video_id, message } => {
+                if self.lyrics.video_id.as_ref() == Some(&video_id) {
+                    self.lyrics.loading = false;
+                    self.lyrics.error = Some(message.clone());
+                }
+                if let Some(Modal::Lyrics {
+                    video_id: cur_id,
+                    loading,
+                    error,
+                    ..
+                }) = self.modal.as_mut()
+                    && *cur_id == video_id
+                {
+                    *loading = false;
+                    *error = Some(message);
+                }
+            }
 
             // Enqueueing is dispatched to the player and toasted by the event loop.
             AppEvent::EnqueueTracks { .. } => {}
@@ -327,16 +442,10 @@ impl AppState {
             }
 
             AppEvent::Error(m) => {
-                self.loading = false;
+                self.end_load();
                 self.push_toast(ToastKind::Error, &m, self.elapsed_ms);
             }
-            AppEvent::LoginNeeded { user_code, url } => {
-                self.modal = Some(Modal::Login { user_code, url });
-            }
-            AppEvent::LoginComplete => {
-                self.modal = None;
-                self.push_toast(ToastKind::Success, "signed in", self.elapsed_ms);
-            }
+            AppEvent::LoginNeeded { .. } | AppEvent::LoginComplete => {}
         }
     }
 
@@ -386,6 +495,65 @@ impl AppState {
                 (Modal::Prompt { value, .. }, InputAction::DeleteWordBack) => {
                     let at = crate::util::text::prev_word_boundary(value, value.len());
                     value.truncate(at);
+                }
+                (Modal::Lyrics { .. }, InputAction::OpenLyrics) => self.modal = None,
+                (
+                    Modal::Lyrics {
+                        scroll,
+                        follow_sync,
+                        ..
+                    },
+                    InputAction::Down | InputAction::ScrollDown,
+                ) => {
+                    *follow_sync = false;
+                    *scroll = scroll.saturating_add(1);
+                }
+                (
+                    Modal::Lyrics {
+                        scroll,
+                        follow_sync,
+                        ..
+                    },
+                    InputAction::Up | InputAction::ScrollUp,
+                ) => {
+                    *follow_sync = false;
+                    *scroll = scroll.saturating_sub(1);
+                }
+                (
+                    Modal::Lyrics {
+                        scroll,
+                        follow_sync,
+                        ..
+                    },
+                    InputAction::PageDown,
+                ) => {
+                    *follow_sync = false;
+                    *scroll = scroll.saturating_add(8);
+                }
+                (
+                    Modal::Lyrics {
+                        scroll,
+                        follow_sync,
+                        ..
+                    },
+                    InputAction::PageUp,
+                ) => {
+                    *follow_sync = false;
+                    *scroll = scroll.saturating_sub(8);
+                }
+                (
+                    Modal::Lyrics {
+                        scroll,
+                        follow_sync,
+                        ..
+                    },
+                    InputAction::Home,
+                ) => {
+                    *follow_sync = false;
+                    *scroll = 0;
+                }
+                (Modal::Lyrics { follow_sync, .. }, InputAction::FocusCurrent) => {
+                    *follow_sync = true;
                 }
                 // Submission is the loop's job: it owns the API calls.
                 _ => {}
@@ -598,7 +766,7 @@ impl AppState {
             // `/` filters the rows already on screen. Deliberately not a
             // request: the Search pane (`S`) is what asks YouTube.
             InputAction::OpenFilter => {
-                if self.pane != Pane::Search {
+                if !matches!(self.pane, Pane::Search | Pane::Home) {
                     self.focus = Focus::FilterInput;
                 }
             }
@@ -656,14 +824,67 @@ impl AppState {
             PlayerEvent::StateChanged(s) => self.playback = s,
             PlayerEvent::TrackChanged(t) => {
                 self.duration = t.as_ref().map(|trk| trk.duration).unwrap_or_default();
-                self.now_playing = t;
+                self.now_playing = t.clone();
                 self.position = TrackDuration::default();
+                self.position_ms = 0;
+                match t.as_ref() {
+                    Some(track) if self.lyrics.visible => {
+                        if self.lyrics.video_id.as_ref() != Some(&track.video_id) {
+                            self.lyrics.video_id = Some(track.video_id.clone());
+                            self.lyrics.loading = true;
+                            self.lyrics.lyrics = None;
+                            self.lyrics.error = None;
+                            self.lyrics.scroll = 0;
+                        }
+                    }
+                    _ => {
+                        self.lyrics.video_id = None;
+                        self.lyrics.loading = false;
+                        self.lyrics.lyrics = None;
+                        self.lyrics.error = None;
+                        self.lyrics.scroll = 0;
+                    }
+                }
+                if let (
+                    Some(Modal::Lyrics {
+                        video_id,
+                        title,
+                        artist,
+                        loading,
+                        lyrics,
+                        error,
+                        scroll,
+                        follow_sync,
+                    }),
+                    Some(track),
+                ) = (self.modal.as_mut(), t.as_ref())
+                    && *video_id != track.video_id
+                {
+                    *video_id = track.video_id.clone();
+                    *title = track.title.clone();
+                    *artist = track.artist_display();
+                    *loading = true;
+                    *lyrics = None;
+                    *error = None;
+                    *scroll = 0;
+                    *follow_sync = true;
+                }
             }
-            PlayerEvent::Progress { position, duration } => {
+            PlayerEvent::Progress {
+                position,
+                position_ms,
+                duration,
+            } => {
                 self.position = position;
+                self.position_ms = position_ms;
                 self.duration = duration;
             }
-            PlayerEvent::VolumeChanged(v) => self.volume = v,
+            PlayerEvent::VolumeChanged(v) => {
+                self.volume = v;
+                if v > 0 {
+                    self.muted = false;
+                }
+            }
             PlayerEvent::ShuffleChanged(s) => self.shuffle = s,
             PlayerEvent::RepeatChanged(r) => self.repeat = r,
             PlayerEvent::QueueChanged { tracks, current } => {
@@ -692,16 +913,16 @@ impl AppState {
                 }
             }
             PlayerEvent::Error(m) => self.push_toast(ToastKind::Error, &m, self.elapsed_ms),
-            PlayerEvent::TrackEnded(_) => {}
+            PlayerEvent::TrackEnded(_) | PlayerEvent::QueueNearlyEnded(_) => {}
         }
     }
 
     /// Focus used for key resolution. Prompts and confirms require literal text;
-    /// the playlist picker remains a navigable list.
+    /// the playlist picker and lyrics overlay remain navigable.
     pub fn input_focus(&self) -> Focus {
         match self.modal {
             Some(Modal::Prompt { .. }) | Some(Modal::Confirm { .. }) => Focus::SearchInput,
-            Some(Modal::PickPlaylist { .. }) => Focus::Main,
+            Some(Modal::PickPlaylist { .. }) | Some(Modal::Lyrics { .. }) => Focus::Main,
             _ => self.focus,
         }
     }
@@ -927,7 +1148,7 @@ impl AppState {
                 .filter(|(_, p)| self.matches_filter(&p.title))
                 .map(|(i, _)| i)
                 .nth(nth),
-            Pane::Albums => self
+            Pane::Albums if self.open_album.is_none() => self
                 .albums
                 .iter()
                 .enumerate()
@@ -969,7 +1190,7 @@ impl AppState {
                 .enumerate()
                 .filter(|(_, p)| self.matches_filter(&p.title))
                 .position(|(i, _)| i == target),
-            Pane::Albums => self
+            Pane::Albums if self.open_album.is_none() => self
                 .albums
                 .iter()
                 .enumerate()
@@ -1279,8 +1500,10 @@ impl AppState {
 
     /// Select and reveal the playing row without changing playback.
     pub fn focus_current(&mut self) {
-        let track_pane = matches!(self.pane, Pane::Songs | Pane::Search | Pane::Queue)
-            || self.pane == Pane::Playlists && self.open_playlist.is_some()
+        let track_pane = matches!(
+            self.pane,
+            Pane::Songs | Pane::Search | Pane::Queue | Pane::Downloads
+        ) || self.pane == Pane::Playlists && self.open_playlist.is_some()
             || self.pane == Pane::Albums && self.open_album.is_some()
             || self.pane == Pane::Artists && self.open_artist.is_some();
         if !track_pane {
@@ -1317,10 +1540,13 @@ impl AppState {
         }
         let height = self.page_height();
         let max_start = n.saturating_sub(height);
+        // Start from the actual rendered window top so wheel scrolling after
+        // keyboard navigation does not teleport back to a stale `scroll_offset`.
+        let current_top = tracklist::visible_window(self.selected, self.scroll_offset, height, n).0;
         self.scroll_offset = if down {
-            (self.scroll_offset + WHEEL_ROWS).min(max_start)
+            (current_top + WHEEL_ROWS).min(max_start)
         } else {
-            self.scroll_offset.saturating_sub(WHEEL_ROWS)
+            current_top.saturating_sub(WHEEL_ROWS)
         };
         // Keep the cursor on a visible row rather than letting it drift off the
         // top or bottom of the window.
@@ -1448,6 +1674,9 @@ impl AppState {
             self.close_artist_search();
         }
         self.pane = p;
+        if let Some(idx) = PANE_ORDER.iter().position(|x| *x == p) {
+            self.sidebar_selected = idx;
+        }
         self.selected = 0;
         // The filter narrows one pane's rows. Carrying it across would hide
         // rows in the new pane for a reason the user cannot see.
@@ -1489,8 +1718,25 @@ impl AppState {
             // is not necessarily the one on screen.
             Mutation::AddTracks { .. } => {}
             Mutation::RemoveTracks { removed, .. } => {
-                let drop: Vec<_> = removed.iter().map(|(_, t)| t.video_id.clone()).collect();
-                self.tracks.retain(|t| !drop.contains(&t.video_id));
+                // Match by SetVideoId when available so removing one duplicate
+                // occurrence in a playlist does not hide every other copy.
+                let drop_set: HashSet<&SetVideoId> = removed
+                    .iter()
+                    .filter_map(|(_, t)| t.set_video_id.as_ref())
+                    .collect();
+                let drop_vid: HashSet<&VideoId> = removed
+                    .iter()
+                    .filter(|(_, t)| t.set_video_id.is_none())
+                    .map(|(_, t)| &t.video_id)
+                    .collect();
+                self.tracks.retain(|t| {
+                    if let Some(svid) = &t.set_video_id
+                        && drop_set.contains(svid)
+                    {
+                        return false;
+                    }
+                    !drop_vid.contains(&t.video_id)
+                });
                 if self.pane == Pane::Playlists && self.open_playlist.is_some() {
                     self.clamp_selection();
                 }
@@ -1529,11 +1775,17 @@ impl AppState {
                 self.playlists.insert(at, snapshot);
             }
             Mutation::AddTracks { .. } => {}
-            Mutation::RemoveTracks { removed, .. } => {
-                // Ascending order so each insert lands at its original index.
-                for (idx, track) in removed {
-                    let at = idx.min(self.tracks.len());
-                    self.tracks.insert(at, track);
+            Mutation::RemoveTracks { playlist, removed } => {
+                // Only re-insert if the user has not switched away to Fav or
+                // another playlist (unit tests on Default pane still exercise rollback).
+                let same_view = self.open_playlist.as_ref() == Some(&playlist)
+                    || (self.open_playlist.is_none()
+                        && !matches!(self.pane, Pane::Songs | Pane::Playlists));
+                if same_view {
+                    for (idx, track) in removed {
+                        let at = idx.min(self.tracks.len());
+                        self.tracks.insert(at, track);
+                    }
                 }
             }
         }
@@ -1804,12 +2056,19 @@ impl AppState {
     }
 }
 
-/// Case-insensitive substring test that does not allocate per comparison.
-/// `char::to_lowercase` yields an iterator because one char can fold to several
-/// (ẛ, İ), so fold-to-fold comparison keeps non-ASCII titles matching.
+/// Case-insensitive substring test with a zero-allocation ASCII fast path.
+/// Falls back to full Unicode lowercase folding for non-ASCII titles (ẛ, İ, etc.).
 fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
     }
     let hay: Vec<char> = haystack.chars().flat_map(char::to_lowercase).collect();
     let ndl: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
@@ -2209,9 +2468,11 @@ mod tests {
         let mut s = AppState::default();
         s.apply(AppEvent::Player(PlayerEvent::Progress {
             position: TrackDuration::from_secs(30),
+            position_ms: 30_450,
             duration: TrackDuration::from_secs(200),
         }));
         assert_eq!(s.position.as_secs(), 30);
+        assert_eq!(s.position_ms, 30_450);
     }
 
     #[test]

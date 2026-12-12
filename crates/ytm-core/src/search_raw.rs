@@ -43,13 +43,8 @@ struct BylineField {
     browse_id: Option<String>,
 }
 
-/// Parse a raw song-search response into playable tracks. An empty result means
-/// "no usable songs", which the UI shows as an empty list and never an error: one
-/// odd row must not cost the user the songs around it.
-pub fn tracks_from_raw(json: &str) -> Vec<Track> {
-    let Ok(v) = serde_json::from_str::<Value>(json) else {
-        return Vec::new();
-    };
+/// Parse an already-parsed song-search JSON value into playable tracks.
+pub fn tracks_from_value(v: &Value) -> Vec<Track> {
     let Some(sections) = v.pointer(SEARCH_SECTIONS).and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -66,6 +61,19 @@ pub fn tracks_from_raw(json: &str) -> Vec<Track> {
         }
     }
     Vec::new()
+}
+
+/// Parse a raw song-search response into playable tracks.
+pub fn tracks_from_raw(json: &str) -> Vec<Track> {
+    let Ok(v) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    tracks_from_value(&v)
+}
+
+/// Parse one `musicResponsiveListItemRenderer` (used by search & playlist continuations).
+pub fn track_from_responsive_item(item: &Value) -> Option<Track> {
+    track_from_row(item)
 }
 
 /// One row, best-effort. A row whose required fields cannot be read is dropped;
@@ -93,26 +101,76 @@ fn track_from_row(item: &Value) -> Option<Track> {
         })?;
 
     let fields = byline_fields(row);
-    let artist = fields.first()?.text.clone();
-    // The last byline field is the duration; if it does not read as one, this is
-    // not a usable song row (a row with only "Artist • Album", say).
-    let duration_secs = fields
+    // Duration may live in the last byline field OR in `fixedColumns` (playlist rows).
+    let fixed_duration = row
+        .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
+        .and_then(Value::as_str)
+        .map(crate::mapping::parse_duration)
+        .unwrap_or(0);
+    let last_byline_duration = fields
         .last()
         .map(|f| crate::mapping::parse_duration(&f.text))
         .unwrap_or(0);
+    let duration_secs = if last_byline_duration > 0 {
+        last_byline_duration
+    } else {
+        fixed_duration
+    };
     if duration_secs == 0 {
         return None;
     }
 
-    // The field before the duration is the album only when it carries a
-    // `browseId`; a UGC row's `43K views` field carries none. The `>= 3` guard
-    // keeps the artist out of the album slot on a two-field "Artist • 3:26" row.
-    let album = if fields.len() >= 3 {
-        let candidate = &fields[fields.len() - 2];
-        candidate.browse_id.as_ref().map(|_| candidate.text.clone())
+    // Collect all artist fields (stop before album / duration / views).
+    let has_trailing_duration = last_byline_duration > 0;
+    let content_end = if has_trailing_duration {
+        fields.len().saturating_sub(1)
+    } else {
+        fields.len()
+    };
+
+    let album = if content_end >= 2 {
+        let candidate = &fields[content_end - 1];
+        // Album browse IDs start with MPREb_ or FEmusic; if it's a non-artist browseId, treat as album.
+        let is_album = candidate
+            .browse_id
+            .as_deref()
+            .is_some_and(|id| !id.starts_with("UC"));
+        if is_album {
+            Some(candidate.text.clone())
+        } else {
+            None
+        }
     } else {
         None
     };
+
+    let artist_end = if album.is_some() {
+        content_end - 1
+    } else {
+        content_end
+    };
+    let mut artists: Vec<String> = fields[..artist_end]
+        .iter()
+        .filter(|f| {
+            let lower = f.text.to_ascii_lowercase();
+            !lower.ends_with("views") && !lower.ends_with("plays") && f.text != "&" && f.text != ","
+        })
+        .map(|f| f.text.clone())
+        .collect();
+    if artists.is_empty() {
+        artists.push(fields.first()?.text.clone());
+    }
+
+    let is_explicit = row
+        .pointer("/badges")
+        .and_then(Value::as_array)
+        .is_some_and(|badges| {
+            badges.iter().any(|b| {
+                b.pointer("/musicInlineBadgeRenderer/icon/iconType")
+                    .and_then(Value::as_str)
+                    == Some("MUSIC_EXPLICIT_BADGE")
+            })
+        });
 
     let thumbnail_url = row
         .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
@@ -126,11 +184,11 @@ fn track_from_row(item: &Value) -> Option<Track> {
         video_id: VideoId::from(video_id),
         set_video_id: None,
         title: title.to_owned(),
-        artists: vec![artist],
+        artists,
         album,
         duration: TrackDuration::from_secs(duration_secs),
         thumbnail_url,
-        is_explicit: false,
+        is_explicit,
     })
 }
 

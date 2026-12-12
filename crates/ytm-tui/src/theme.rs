@@ -60,6 +60,7 @@ struct ThemeFile {
     fg: Option<String>,
     fg_dim: Option<String>,
     fg_bright: Option<String>,
+    bg: Option<String>,
     bg_sel: Option<String>,
     error: Option<String>,
     success: Option<String>,
@@ -67,8 +68,9 @@ struct ThemeFile {
 
 /// The built-in themes, in cycle order. `bg` stays `Reset` on the dark ones so
 /// they inherit the terminal's own background; the light ones must paint it, or
-/// dark text lands on a dark terminal.
-const PRESETS: [(&str, ThemeSpec); 6] = [
+/// dark text lands on a dark terminal. `adaptive` starts from TokyoNight and
+/// dynamically tints `accent` + `bg_sel` from the playing track's album art.
+const PRESETS: [(&str, ThemeSpec); 7] = [
     (
         "tokyonight",
         ThemeSpec {
@@ -119,6 +121,19 @@ const PRESETS: [(&str, ThemeSpec); 6] = [
             bg_sel: 0x44475a,
             error: 0xff5555,
             success: 0x50fa7b,
+        },
+    ),
+    (
+        "adaptive",
+        ThemeSpec {
+            accent: 0x7aa2f7,
+            fg: 0xc0caf5,
+            fg_dim: 0x565f89,
+            fg_bright: 0xffffff,
+            bg: None,
+            bg_sel: 0x2a2f41,
+            error: 0xf7768e,
+            success: 0x9ece6a,
         },
     ),
     (
@@ -267,11 +282,116 @@ impl Theme {
         set("fg", &f.fg, &mut t.fg)?;
         set("fg_dim", &f.fg_dim, &mut t.fg_dim)?;
         set("fg_bright", &f.fg_bright, &mut t.fg_bright)?;
+        set("bg", &f.bg, &mut t.bg)?;
         set("bg_sel", &f.bg_sel, &mut t.bg_sel)?;
         set("error", &f.error, &mut t.error)?;
         set("success", &f.success, &mut t.success)?;
         Ok(t)
     }
+
+    /// Derive an adaptive theme from album art (Sonora-inspired). Samples a
+    /// downscaled 32x32 grid, picks the most vibrant hue bucket weighted by
+    /// saturation and contrast, and adjusts luminance so text and selection
+    /// highlights stay legible on dark (or light) terminals.
+    pub fn adaptive_from_image(img: &image::DynamicImage, light: bool) -> Self {
+        let mut base = if light {
+            Self::preset("dawn").unwrap_or_default()
+        } else {
+            Self::default()
+        };
+
+        let small = img.thumbnail(32, 32).to_rgb8();
+        // 12 hue buckets (30 degrees each) summing weighted RGB + total weight.
+        let mut buckets = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 12];
+        for p in small.pixels() {
+            let (r, g, b) = (
+                p[0] as f64 / 255.0,
+                p[1] as f64 / 255.0,
+                p[2] as f64 / 255.0,
+            );
+            let (h, s, l) = rgb_to_hsl(r, g, b);
+            // Ignore near-grayscale, near-black, and near-white pixels.
+            if s < 0.18 || !(0.12..=0.88).contains(&l) {
+                continue;
+            }
+            let bin = (((h / 30.0).floor() as usize) % 12).min(11);
+            let weight = s * s * (1.0 - (l - 0.5).abs() * 1.4).max(0.15);
+            buckets[bin].0 += r * weight;
+            buckets[bin].1 += g * weight;
+            buckets[bin].2 += b * weight;
+            buckets[bin].3 += weight;
+        }
+
+        let best = buckets
+            .iter()
+            .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
+
+        let Some(&(sr, sg, sb, w)) = best else {
+            return base;
+        };
+        if w <= 0.01 {
+            // Grayscale or monotone cover: keep the clean base theme.
+            return base;
+        }
+
+        let (h, s, l) = rgb_to_hsl(sr / w, sg / w, sb / w);
+        let accent_s = s.clamp(0.45, 0.85);
+        let accent_l = if light {
+            l.clamp(0.30, 0.45)
+        } else {
+            l.clamp(0.58, 0.74)
+        };
+        let (ar, ag, ab) = hsl_to_rgb(h, accent_s, accent_l);
+        base.accent = Color::Rgb(ar, ag, ab);
+
+        let sel_s = (accent_s * 0.45).clamp(0.15, 0.40);
+        let sel_l = if light { 0.86 } else { 0.21 };
+        let (br, bg, bb) = hsl_to_rgb(h, sel_s, sel_l);
+        base.bg_sel = Color::Rgb(br, bg, bb);
+        base
+    }
+}
+
+fn rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6);
+    let mut h = if (max - r).abs() < 1e-6 {
+        ((g - b) / d) % 6.0
+    } else if (max - g).abs() < 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h *= 60.0;
+    if h < 0.0 {
+        h += 360.0;
+    }
+    (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r1, g1, b1) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (
+        ((r1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((g1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((b1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
 }
 
 #[cfg(test)]
@@ -416,5 +536,41 @@ accent = "#ff0000""##,
 
         // Without custom, paper wraps back to tokyonight.
         assert_eq!(Theme::next_preset_with_custom("paper", false), "tokyonight");
+    }
+
+    #[test]
+    fn adaptive_theme_extracts_distinct_accents_and_handles_grayscale() {
+        let red_img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32,
+            32,
+            image::Rgb([220, 40, 40]),
+        ));
+        let blue_img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32,
+            32,
+            image::Rgb([40, 90, 230]),
+        ));
+        let gray_img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32,
+            32,
+            image::Rgb([128, 128, 128]),
+        ));
+
+        let t_red = Theme::adaptive_from_image(&red_img, false);
+        let t_blue = Theme::adaptive_from_image(&blue_img, false);
+        let t_gray = Theme::adaptive_from_image(&gray_img, false);
+
+        assert_ne!(t_red.accent, t_blue.accent);
+        assert_eq!(
+            t_gray.accent,
+            Theme::default().accent,
+            "grayscale art should fall back to default accent"
+        );
+        if let Color::Rgb(r, _, b) = t_red.accent {
+            assert!(r > b, "red art should produce reddish accent");
+        }
+        if let Color::Rgb(r, _, b) = t_blue.accent {
+            assert!(b > r, "blue art should produce bluish accent");
+        }
     }
 }

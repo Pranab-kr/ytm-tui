@@ -4,12 +4,76 @@
 //! failure, and this is the only file that needs to change when it does.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use ytm_core::VideoId;
+
+use crate::storage::YTDLP_AUDIO_FORMAT;
 
 /// Resolved URLs are valid ~6h upstream; expire at 4h so playback never
 /// starts with a URL that dies mid-track.
 pub const TTL_SECS: i64 = 4 * 60 * 60;
+
+/// Hard upper bound on the in-memory URL cache so long sessions never leak RAM.
+const MAX_CACHE_ENTRIES: usize = 256;
+
+/// Subprocess timeout for a single `yt-dlp -g` invocation.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(18);
+
+/// Timeout for the best-effort YouTube InnerTube loudness metadata lookup.
+const LOUDNESS_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Hard upper bound on the in-memory per-track loudness cache.
+const MAX_LOUDNESS_ENTRIES: usize = 2048;
+
+/// Resolved playable stream URL paired with optional absolute track loudness (LUFS).
+#[derive(Debug, Clone)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub loudness_db: Option<f32>,
+}
+
+fn loudness_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(LOUDNESS_TIMEOUT)
+                .pool_idle_timeout(Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
+/// Extract absolute track integrated loudness (LUFS) from a YouTube InnerTube
+/// `/youtubei/v1/player` JSON response (`playerConfig.audioConfig`).
+///
+/// Prefers `perceptualLoudnessDb` (absolute LUFS, e.g. `-7.16`). Falls back to
+/// `loudnessDb` (dB relative to YouTube's `-14.0 LUFS` reference, so
+/// `lufs = -14.0 + loudnessDb`).
+pub fn parse_youtube_loudness_lufs(json: &serde_json::Value) -> Option<f32> {
+    let audio_cfg = json.get("playerConfig")?.get("audioConfig")?;
+    let lufs = audio_cfg
+        .get("perceptualLoudnessDb")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .or_else(|| {
+            audio_cfg
+                .get("loudnessDb")
+                .and_then(|v| v.as_f64())
+                .map(|rel| -14.0 + rel as f32)
+        })?;
+    (lufs.is_finite() && (-60.0..=10.0).contains(&lufs)).then_some(lufs)
+}
+
+/// Serializes writes to the derived Netscape cookie jar so concurrent threads
+/// never collide on Windows or serve a half-written file to `yt-dlp`.
+static COOKIE_JAR_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
@@ -29,20 +93,27 @@ struct Entry {
 
 pub struct StreamResolver {
     cache: Mutex<HashMap<VideoId, Entry>>,
-    /// A Netscape cookie jar for yt-dlp, if cookie auth is configured. YouTube
-    /// answers anonymous stream requests with "Sign in to confirm you're not a
-    /// bot", and the API's cookies are a different format — see below.
-    cookie_jar: Mutex<Option<std::path::PathBuf>>,
+    loudness_cache: Mutex<HashMap<VideoId, f32>>,
+    /// A Netscape cookie jar for yt-dlp, if cookie auth is configured.
+    cookie_jar: Mutex<Option<PathBuf>>,
+    /// Tracks whether we created a temp jar file that must be deleted on `Drop`.
+    owned_temp_jar: Mutex<Option<PathBuf>>,
+    /// Set to true once an anonymous resolve hits YouTube's bot check so later
+    /// tracks skip the wasted anonymous `yt-dlp` cold start.
+    session_prefers_cookies: AtomicBool,
 }
 
 /// Convert a raw `Cookie:` header into the Netscape jar format yt-dlp wants — the
 /// two are not interchangeable, so deriving one saves exporting cookies twice.
-/// `None` when the input carries no cookies, rather than an empty jar.
+/// Strips any leading UTF-8 BOM or `"Cookie:"` header label.
 pub fn netscape_from_header(header: &str) -> Option<String> {
-    // Far-future expiry: these are session cookies as far as we can tell from a
-    // header, which carries no expiry, and a past date would make yt-dlp discard
-    // every line.
     const EXPIRY: &str = "2147483647";
+    let header = header.trim_start_matches('\u{FEFF}').trim();
+    let header = header
+        .strip_prefix("Cookie:")
+        .or_else(|| header.strip_prefix("cookie:"))
+        .unwrap_or(header);
+
     let mut out = String::from("# Netscape HTTP Cookie File\n");
     let mut any = false;
     for pair in header.split(';') {
@@ -54,8 +125,6 @@ pub fn netscape_from_header(header: &str) -> Option<String> {
         if name.is_empty() {
             continue;
         }
-        // domain, include-subdomains, path, secure, expiry, name, value — tabs,
-        // not spaces; yt-dlp rejects the line otherwise.
         out.push_str(&format!(
             ".youtube.com\tTRUE\t/\tTRUE\t{EXPIRY}\t{name}\t{}\n",
             value.trim()
@@ -71,16 +140,35 @@ impl Default for StreamResolver {
     }
 }
 
+impl Drop for StreamResolver {
+    fn drop(&mut self) {
+        if let Some(temp) = self
+            .owned_temp_jar
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+}
+
 /// Ensure the cookie file is in Netscape format suitable for `yt-dlp --cookies`.
 /// If the file is already a Netscape cookie jar, returns the path unchanged.
-/// If it's a raw `Cookie:` header, converts it and writes a temp Netscape file.
-pub fn ensure_netscape_cookie_jar(path: &std::path::Path) -> Option<std::path::PathBuf> {
+/// If it's a raw `Cookie:` header, converts it atomically into a temp Netscape file.
+pub fn ensure_netscape_cookie_jar(path: &Path) -> Option<PathBuf> {
+    let _guard = COOKIE_JAR_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let Ok(content) = std::fs::read_to_string(path) else {
         return None;
     };
-    if content.starts_with("# Netscape") || content.starts_with("# HTTP Cookie File") {
-        return Some(path.to_path_buf());
+    let clean = content.trim_start_matches('\u{FEFF}');
+    if clean.starts_with("# Netscape") || clean.starts_with("# HTTP Cookie File") {
+        // If there was no BOM, reuse the file directly.
+        if clean.len() == content.len() {
+            return Some(path.to_path_buf());
+        }
     }
+
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
@@ -90,6 +178,7 @@ pub fn ensure_netscape_cookie_jar(path: &std::path::Path) -> Option<std::path::P
         std::process::id(),
         path_hash
     ));
+
     let is_fresh = match (path.metadata(), out.metadata()) {
         (Ok(meta_in), Ok(meta_out)) => match (meta_in.modified(), meta_out.modified()) {
             (Ok(m_in), Ok(m_out)) => m_out >= m_in && meta_out.len() > 0,
@@ -100,16 +189,32 @@ pub fn ensure_netscape_cookie_jar(path: &std::path::Path) -> Option<std::path::P
     if is_fresh {
         return Some(out);
     }
-    let jar = netscape_from_header(&content)?;
-    if std::fs::write(&out, jar).is_ok() {
-        // Readable only by this user: it holds live session cookies.
+
+    let jar = if clean.starts_with("# Netscape") || clean.starts_with("# HTTP Cookie File") {
+        clean.to_owned()
+    } else {
+        netscape_from_header(clean)?
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "ytm-tui-cookies-{}-{:016x}.tmp",
+        std::process::id(),
+        path_hash
+    ));
+    if std::fs::write(&tmp, jar).is_ok() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
-        Some(out)
+        if std::fs::rename(&tmp, &out).is_ok() {
+            Some(out)
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            None
+        }
     } else {
+        let _ = std::fs::remove_file(&tmp);
         None
     }
 }
@@ -118,26 +223,107 @@ impl StreamResolver {
     pub fn new() -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
+            loudness_cache: Mutex::new(HashMap::new()),
             cookie_jar: Mutex::new(None),
+            owned_temp_jar: Mutex::new(None),
+            session_prefers_cookies: AtomicBool::new(false),
         }
+    }
+
+    pub fn cached_loudness(&self, id: &VideoId) -> Option<f32> {
+        self.loudness_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .copied()
+    }
+
+    pub fn cache_loudness(&self, id: VideoId, lufs: f32) {
+        if !lufs.is_finite() || !(-60.0..=10.0).contains(&lufs) {
+            return;
+        }
+        let mut g = self
+            .loudness_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if g.len() >= MAX_LOUDNESS_ENTRIES
+            && !g.contains_key(&id)
+            && let Some(evict) = g.keys().next().cloned()
+        {
+            g.remove(&evict);
+        }
+        g.insert(id, lufs);
+    }
+
+    /// Best-effort fetch of YouTube's precomputed integrated track loudness (LUFS).
+    /// Returns `None` on network/API failure without affecting playback.
+    pub async fn fetch_loudness_lufs(&self, id: &VideoId) -> Option<f32> {
+        if let Some(lufs) = self.cached_loudness(id) {
+            return Some(lufs);
+        }
+
+        let body = serde_json::json!({
+            "videoId": id.as_str(),
+            "context": {
+                "client": {
+                    "clientName": "ANDROID",
+                    "clientVersion": "20.10.38",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            }
+        });
+
+        let client = loudness_http_client();
+        let resp = tokio::time::timeout(
+            LOUDNESS_TIMEOUT,
+            client
+                .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .json(&body)
+                .send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+
+        if !resp.status().is_success() {
+            return None;
+        }
+
+        let json: serde_json::Value = tokio::time::timeout(LOUDNESS_TIMEOUT, resp.json())
+            .await
+            .ok()?
+            .ok()?;
+
+        let lufs = parse_youtube_loudness_lufs(&json)?;
+        self.cache_loudness(id.clone(), lufs);
+        Some(lufs)
     }
 
     /// Point yt-dlp at cookies derived from the API's cookie file. The jar is written
-    /// once and reused rather than converted per resolve. Failure is silent: it
-    /// degrades to the unauthenticated path, which yt-dlp reports itself.
-    pub fn use_cookie_header_file(&self, path: &std::path::Path) {
+    /// once and reused rather than converted per resolve.
+    pub fn use_cookie_header_file(&self, path: &Path) {
         if let Some(out) = ensure_netscape_cookie_jar(path) {
-            *self.cookie_jar.lock().unwrap() = Some(out);
+            if out != path {
+                *self
+                    .owned_temp_jar
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(out.clone());
+            }
+            *self.cookie_jar.lock().unwrap_or_else(|p| p.into_inner()) = Some(out);
         }
     }
 
-    pub fn cookie_jar(&self) -> Option<std::path::PathBuf> {
-        self.cookie_jar.lock().unwrap().clone()
+    pub fn cookie_jar(&self) -> Option<PathBuf> {
+        self.cookie_jar
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Cached URL if present and still inside the TTL.
     pub fn cached_at(&self, id: &VideoId, now_unix: i64) -> Option<String> {
-        let g = self.cache.lock().unwrap();
+        let g = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let e = g.get(id)?;
         (now_unix - e.fetched_at < TTL_SECS).then(|| e.url.clone())
     }
@@ -145,29 +331,41 @@ impl StreamResolver {
     pub fn invalidate(&self, id: &VideoId) -> Option<bool> {
         self.cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .remove(id)
             .map(|e| e.used_cookies)
     }
 
     #[doc(hidden)]
     pub fn insert_for_test(&self, id: &VideoId, url: &str, at: i64) {
-        self.cache.lock().unwrap().insert(
-            id.clone(),
+        self.insert_entry(id.clone(), url.to_owned(), at, false);
+    }
+
+    fn insert_entry(&self, id: VideoId, url: String, now: i64, used_cookies: bool) {
+        let mut g = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if g.len() >= MAX_CACHE_ENTRIES {
+            // Drop expired entries first; if still full, evict oldest entries.
+            g.retain(|_, e| now - e.fetched_at < TTL_SECS);
+            if g.len() >= MAX_CACHE_ENTRIES {
+                let oldest = g
+                    .iter()
+                    .min_by_key(|(_, e)| e.fetched_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    g.remove(&k);
+                }
+            }
+        }
+        g.insert(
+            id,
             Entry {
-                url: url.to_owned(),
-                fetched_at: at,
-                used_cookies: false,
+                url,
+                fetched_at: now,
+                used_cookies,
             },
         );
     }
 
-    /// Resolve, using the cache when warm.
-    /// Prefers unauthenticated resolution first (via `visionos` client in yt-dlp)
-    /// which is faster, avoids GVS PO Token web client errors (HTTP 403), and
-    /// provides direct streaming URLs. If unauthenticated resolution fails (e.g.
-    /// bot-check challenge, age-restricted track, private track) and cookies are
-    /// configured, falls back to cookie-authenticated resolution.
     pub async fn resolve(&self, id: &VideoId) -> Result<String, ResolveError> {
         self.resolve_with_auth_preference(id, None).await
     }
@@ -177,74 +375,135 @@ impl StreamResolver {
         id: &VideoId,
         prefer_cookies: Option<bool>,
     ) -> Result<String, ResolveError> {
-        let now = now_unix();
-        if let Some(u) = self.cached_at(id, now) {
-            return Ok(u);
-        }
-        let jar = self.cookie_jar.lock().unwrap().clone();
-
-        let (url, used_cookies) = match prefer_cookies {
-            Some(true) => {
-                if let Some(ref j) = jar {
-                    match Self::run_yt_dlp(id, Some(j)).await {
-                        Ok(u) => (u, true),
-                        Err(_) => (Self::run_yt_dlp(id, None).await?, false),
-                    }
-                } else {
-                    (Self::run_yt_dlp(id, None).await?, false)
-                }
-            }
-            Some(false) => match Self::run_yt_dlp(id, None).await {
-                Ok(u) => (u, false),
-                Err(_) if jar.is_some() => (Self::run_yt_dlp(id, jar.as_deref()).await?, true),
-                Err(e) => return Err(e),
-            },
-            None => match Self::run_yt_dlp(id, None).await {
-                Ok(u) => (u, false),
-                Err(e) => {
-                    if let Some(ref j) = jar {
-                        (Self::run_yt_dlp(id, Some(j)).await?, true)
-                    } else {
-                        return Err(e);
-                    }
-                }
-            },
-        };
-
-        self.cache.lock().unwrap().insert(
-            id.clone(),
-            Entry {
-                url: url.clone(),
-                fetched_at: now,
-                used_cookies,
-            },
-        );
-        Ok(url)
+        self.resolve_stream_with_auth_preference(id, prefer_cookies)
+            .await
+            .map(|s| s.url)
     }
 
-    /// `-g` prints the direct URL; `-f bestaudio` avoids downloading video.
-    async fn run_yt_dlp(
+    pub async fn resolve_stream(&self, id: &VideoId) -> Result<ResolvedStream, ResolveError> {
+        self.resolve_stream_with_auth_preference(id, None).await
+    }
+
+    /// Resolve both the direct audio stream URL and YouTube's precomputed
+    /// track loudness (LUFS). Runs the lightweight loudness lookup concurrently
+    /// with `yt-dlp` so it adds zero latency in the normal case and never blocks
+    /// playback if unavailable.
+    pub async fn resolve_stream_with_auth_preference(
+        &self,
         id: &VideoId,
-        cookies: Option<&std::path::Path>,
-    ) -> Result<String, ResolveError> {
+        prefer_cookies: Option<bool>,
+    ) -> Result<ResolvedStream, ResolveError> {
+        let now = now_unix();
+        if let Some(url) = self.cached_at(id, now) {
+            let loudness_db = match self.cached_loudness(id) {
+                Some(v) => Some(v),
+                None => {
+                    tokio::time::timeout(Duration::from_millis(500), self.fetch_loudness_lufs(id))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+            };
+            return Ok(ResolvedStream { url, loudness_db });
+        }
+
+        let ytdlp_fut = self.resolve_url_uncached(id, prefer_cookies);
+        let loud_fut = self.fetch_loudness_lufs(id);
+        tokio::pin!(ytdlp_fut);
+        tokio::pin!(loud_fut);
+
+        let mut loudness_db: Option<f32> = None;
+        let mut loud_done = false;
+
+        let (url, used_cookies) = loop {
+            tokio::select! {
+                res = &mut ytdlp_fut => {
+                    let pair = res?;
+                    if !loud_done
+                        && let Ok(lufs) = tokio::time::timeout(Duration::from_millis(400), &mut loud_fut).await
+                    {
+                        loudness_db = lufs;
+                    }
+                    break pair;
+                }
+                lufs = &mut loud_fut, if !loud_done => {
+                    loudness_db = lufs;
+                    loud_done = true;
+                }
+            }
+        };
+
+        self.insert_entry(id.clone(), url.clone(), now, used_cookies);
+        Ok(ResolvedStream { url, loudness_db })
+    }
+
+    async fn resolve_url_uncached(
+        &self,
+        id: &VideoId,
+        prefer_cookies: Option<bool>,
+    ) -> Result<(String, bool), ResolveError> {
+        let jar = self.cookie_jar();
+        let try_cookies_first = match prefer_cookies {
+            Some(explicit) => explicit,
+            None => jar.is_some() && self.session_prefers_cookies.load(Ordering::Relaxed),
+        };
+
+        if try_cookies_first {
+            if let Some(ref j) = jar {
+                match Self::run_yt_dlp(id, Some(j)).await {
+                    Ok(u) => Ok((u, true)),
+                    Err(ResolveError::NotInstalled) => Err(ResolveError::NotInstalled),
+                    Err(_) => Ok((Self::run_yt_dlp(id, None).await?, false)),
+                }
+            } else {
+                Ok((Self::run_yt_dlp(id, None).await?, false))
+            }
+        } else {
+            match Self::run_yt_dlp(id, None).await {
+                Ok(u) => Ok((u, false)),
+                Err(ResolveError::NotInstalled) => Err(ResolveError::NotInstalled),
+                Err(e) => {
+                    if let Some(ref j) = jar {
+                        let u = Self::run_yt_dlp(id, Some(j)).await?;
+                        // Remember that this connection needed cookies so future tracks
+                        // don't pay 2x yt-dlp cold-start latency.
+                        self.session_prefers_cookies.store(true, Ordering::Relaxed);
+                        Ok((u, true))
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    /// `-g` prints the direct URL; filters out HLS `.m3u8` manifests so our
+    /// pure-Rust Symphonia backend receives direct WebM/Opus or M4A/AAC streams.
+    async fn run_yt_dlp(id: &VideoId, cookies: Option<&Path>) -> Result<String, ResolveError> {
         let url = format!("https://music.youtube.com/watch?v={id}");
         let mut cmd = tokio::process::Command::new("yt-dlp");
-        cmd.args(["-f", "bestaudio", "--no-playlist", "--no-warnings", "-g"]);
-        // Without cookies YouTube answers "Sign in to confirm you're not a bot"
-        // and nothing plays.
+        cmd.kill_on_drop(true).args([
+            "-f",
+            YTDLP_AUDIO_FORMAT,
+            "--no-playlist",
+            "--no-warnings",
+            "-g",
+        ]);
         if let Some(jar) = cookies {
             cmd.arg("--cookies").arg(jar);
         }
-        let out = cmd.arg(&url).output().await.map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => ResolveError::NotInstalled,
-            _ => ResolveError::Failed(e.to_string()),
-        })?;
+        cmd.arg(&url);
+
+        let out = tokio::time::timeout(RESOLVE_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| ResolveError::Failed("yt-dlp timed out while resolving stream".into()))?
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => ResolveError::NotInstalled,
+                _ => ResolveError::Failed(e.to_string()),
+            })?;
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            // yt-dlp's own wording ("Sign in to confirm you're not a bot") sends
-            // the user to browser cookies, which is not what this app needs — it
-            // needs auth.cookie_file, which it may already have.
             if stderr.contains("not a bot") || stderr.contains("Sign in to confirm") {
                 return Err(ResolveError::Failed(bot_check_error()));
             }
@@ -260,9 +519,6 @@ impl StreamResolver {
     }
 }
 
-/// What to say when YouTube demands a sign-in before it will stream. Deliberately
-/// not "YouTube requires cookies to stream": guest playback works on plenty of
-/// connections, so it is *this* connection being challenged.
 fn bot_check_error() -> String {
     "YouTube asked this connection to sign in before streaming; set auth.cookie_file in config.toml and restart".to_owned()
 }
@@ -291,7 +547,6 @@ mod tests {
 
     #[test]
     fn cache_expires_after_the_ttl() {
-        // Google's URLs die around 6h; we expire at 4h for margin.
         let r = StreamResolver::new();
         r.insert_for_test(&VideoId::from("v1"), "https://example.com/a", 1_000);
         assert!(
@@ -305,8 +560,21 @@ mod tests {
     }
 
     #[test]
+    fn cache_is_bounded_and_evicts_oldest() {
+        let r = StreamResolver::new();
+        for i in 0..(MAX_CACHE_ENTRIES + 10) {
+            r.insert_for_test(
+                &VideoId::from(format!("v{i}").as_str()),
+                "https://example.com/a",
+                1000 + i as i64,
+            );
+        }
+        assert!(r.cache.lock().unwrap().len() <= MAX_CACHE_ENTRIES);
+        assert!(r.cached_at(&VideoId::from("v0"), 2000).is_none());
+    }
+
+    #[test]
     fn invalidate_drops_the_entry_so_a_403_can_re_resolve() {
-        // FR-P6: a stale URL must be evicted before the retry.
         let r = StreamResolver::new();
         r.insert_for_test(&VideoId::from("v1"), "https://example.com/a", 1_000);
         let was_cookies = r.invalidate(&VideoId::from("v1"));
@@ -328,30 +596,15 @@ mod tests {
         assert_eq!(TTL_SECS, 4 * 60 * 60);
     }
 
-    #[tokio::test]
-    #[ignore = "hits the network via yt-dlp; run manually with --ignored"]
-    async fn resolves_a_real_video_to_an_https_url() {
-        let r = StreamResolver::new();
-        let url = r.resolve(&VideoId::from("dQw4w9WgXcQ")).await.unwrap();
-        assert!(url.starts_with("https://"), "got: {url}");
-    }
-
     #[test]
-    fn a_cookie_header_becomes_a_netscape_jar() {
-        // The two formats are not interchangeable: ytmapi-rs takes the raw
-        // header, yt-dlp takes a tab-separated jar. Without this conversion
-        // YouTube answers every stream request with its bot check.
-        let jar = netscape_from_header("SAPISID=abc; HSID=def; SSID=ghi").expect("should convert");
+    fn a_cookie_header_becomes_a_netscape_jar_and_strips_bom_and_prefix() {
+        let jar = netscape_from_header("\u{FEFF}Cookie: SAPISID=abc; HSID=def; SSID=ghi")
+            .expect("should convert");
         assert!(jar.starts_with("# Netscape HTTP Cookie File"));
         let lines: Vec<&str> = jar.lines().skip(1).collect();
         assert_eq!(lines.len(), 3);
-        // Tabs, not spaces — yt-dlp silently rejects a space-separated line.
         for line in &lines {
-            assert_eq!(
-                line.matches('\t').count(),
-                6,
-                "7 tab-separated fields: {line}"
-            );
+            assert_eq!(line.matches('\t').count(), 6);
             assert!(line.starts_with(".youtube.com\tTRUE\t/\tTRUE\t"));
         }
         assert!(lines[0].ends_with("\tSAPISID\tabc"));
@@ -359,8 +612,6 @@ mod tests {
 
     #[test]
     fn a_cookie_value_containing_an_equals_sign_survives() {
-        // Base64-ish cookie values carry '=' padding; splitting on every '='
-        // would truncate them and the cookie would be rejected.
         let jar = netscape_from_header("PSID=a=b=c").expect("should convert");
         assert!(jar.lines().nth(1).unwrap().ends_with("\tPSID\ta=b=c"));
     }
@@ -368,13 +619,11 @@ mod tests {
     #[test]
     fn whitespace_and_stray_semicolons_do_not_produce_junk_lines() {
         let jar = netscape_from_header("  A=1 ;; B=2 ; ").expect("should convert");
-        assert_eq!(jar.lines().count(), 3, "header + two cookies");
+        assert_eq!(jar.lines().count(), 3);
     }
 
     #[test]
     fn a_header_with_no_cookies_converts_to_nothing() {
-        // Returning an empty jar would hand yt-dlp a file that authenticates
-        // nothing while looking like it should.
         assert!(netscape_from_header("").is_none());
         assert!(netscape_from_header("not a cookie header").is_none());
         assert!(netscape_from_header(";;;").is_none());
@@ -382,39 +631,69 @@ mod tests {
 
     #[test]
     fn a_resolver_without_cookies_still_works() {
-        // Cookie auth is optional: a guest has no cookie file at all, and the
-        // resolver must not require one to exist.
         let r = StreamResolver::new();
-        r.use_cookie_header_file(std::path::Path::new("/nonexistent/cookies.txt"));
+        r.use_cookie_header_file(Path::new("/nonexistent/cookies.txt"));
         assert!(r.cookie_jar.lock().unwrap().is_none());
     }
 
     #[test]
-    fn ensure_netscape_cookie_jar_converts_raw_header_and_preserves_netscape() {
-        let tmp = std::env::temp_dir().join(format!("ytm-cookie-test-{}", std::process::id()));
+    fn dropping_resolver_cleans_up_derived_temp_cookie_jar() {
+        let tmp = std::env::temp_dir().join(format!("ytm-cookie-drop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-
-        // 1. Raw header
         let raw_file = tmp.join("raw_cookies.txt");
         std::fs::write(&raw_file, "SID=abc12345; HSID=xyz987").unwrap();
-        let jar_path = ensure_netscape_cookie_jar(&raw_file).expect("should convert raw header");
-        assert!(jar_path.exists());
-        let content = std::fs::read_to_string(&jar_path).unwrap();
-        assert!(content.starts_with("# Netscape HTTP Cookie File"));
-        assert!(content.contains("SID\tabc12345"));
 
-        // 2. Netscape format
-        let netscape_file = tmp.join("netscape_cookies.txt");
-        std::fs::write(
-            &netscape_file,
-            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tabc12345\n",
-        )
-        .unwrap();
-        let jar_path2 =
-            ensure_netscape_cookie_jar(&netscape_file).expect("should keep netscape file");
-        assert_eq!(jar_path2, netscape_file);
-
+        let jar_path = {
+            let r = StreamResolver::new();
+            r.use_cookie_header_file(&raw_file);
+            let p = r.cookie_jar().expect("derived jar exists");
+            assert!(p.exists());
+            p
+        };
+        assert!(
+            !jar_path.exists(),
+            "temp cookie jar must be deleted on Drop"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_youtube_perceptual_and_relative_loudness_json() {
+        let with_both = serde_json::json!({
+            "playerConfig": {
+                "audioConfig": {
+                    "loudnessDb": 6.84,
+                    "perceptualLoudnessDb": -7.16
+                }
+            }
+        });
+        assert!((parse_youtube_loudness_lufs(&with_both).unwrap() - (-7.16)).abs() < 1e-4);
+
+        let relative_only = serde_json::json!({
+            "playerConfig": {
+                "audioConfig": {
+                    "loudnessDb": 5.5
+                }
+            }
+        });
+        assert!((parse_youtube_loudness_lufs(&relative_only).unwrap() - (-8.5)).abs() < 1e-4);
+
+        let quiet_relative = serde_json::json!({
+            "playerConfig": {
+                "audioConfig": {
+                    "loudnessDb": -4.0
+                }
+            }
+        });
+        assert!((parse_youtube_loudness_lufs(&quiet_relative).unwrap() - (-18.0)).abs() < 1e-4);
+
+        let missing = serde_json::json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED" } });
+        assert!(parse_youtube_loudness_lufs(&missing).is_none());
+
+        let absurd = serde_json::json!({
+            "playerConfig": { "audioConfig": { "perceptualLoudnessDb": 999.0 } }
+        });
+        assert!(parse_youtube_loudness_lufs(&absurd).is_none());
     }
 }

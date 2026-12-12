@@ -52,11 +52,24 @@ impl Default for AuthConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default)]
 pub struct PlaybackConfig {
     pub volume: u16,
     pub shuffle: bool,
+    /// Normalize playback loudness toward -14 LUFS so quiet and loud tracks stay even.
+    #[serde(default = "default_true")]
+    pub normalize: bool,
+    /// Pre-open the next queued track near EOF for gapless transitions.
+    #[serde(default = "default_true")]
+    pub gapless: bool,
+    /// Automatically queue YouTube Music radio ("Up Next") when the queue ends.
+    #[serde(default = "default_true")]
+    pub autoplay: bool,
 }
 
 impl Default for PlaybackConfig {
@@ -64,6 +77,9 @@ impl Default for PlaybackConfig {
         Self {
             volume: 70,
             shuffle: false,
+            normalize: true,
+            gapless: true,
+            autoplay: true,
         }
     }
 }
@@ -96,6 +112,9 @@ pub struct UiConfig {
     pub tick_ms: u64,
     pub accent: Option<String>,
     pub album_art: bool,
+    /// Show the docked live-lyrics panel below the album art (`y` toggles at runtime).
+    #[serde(default = "default_true")]
+    pub lyrics: bool,
     pub theme_file: Option<PathBuf>,
     /// Automatically reload `theme_file` if it changes on disk.
     pub auto_reload_theme: bool,
@@ -148,6 +167,7 @@ impl Default for UiConfig {
             tick_ms: 250,
             accent: None,
             album_art: true,
+            lyrics: true,
             theme_file: None,
             auto_reload_theme: false,
             theme: ThemeChoice::Auto,
@@ -212,8 +232,8 @@ impl StorageConfig {
             } else {
                 user_dirs.home_dir().join("Music").join("ytm")
             }
-        } else if let Some(home) = std::env::var_os("HOME") {
-            PathBuf::from(home).join("Music").join("ytm")
+        } else if let Some(home) = home_dir() {
+            home.join("Music").join("ytm")
         } else {
             PathBuf::from("./downloads")
         }
@@ -257,6 +277,9 @@ impl Config {
                 c.behaviour.volume_step,
             ));
         }
+        if c.ui.tick_ms < 16 {
+            return Err(ConfigError::Step("ui.tick_ms", c.ui.tick_ms as i64));
+        }
         Ok(c)
     }
 
@@ -284,14 +307,31 @@ impl Config {
 /// the two do not drift.
 pub const EXAMPLE_TOML: &str = include_str!("../../../config.example.toml");
 
-/// Minimal `~` expansion so `cookie_file = "~/.config/..."` works. Not worth a
-/// dependency.
+/// Cross-platform home directory lookup (`BaseDirs`, falling back to `HOME`
+/// and `USERPROFILE` so tilde expansion works identically on Linux and Windows).
+pub fn home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new()
+        .map(|d| d.home_dir().to_path_buf())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+}
+
+/// Cross-platform `~` expansion so `cookie_file = "~/.config/..."` or
+/// `"~\\Music\\ytm"` resolves on both Linux and Windows.
 pub fn expand_tilde(p: &Path) -> PathBuf {
-    let Some(rest) = p.to_str().and_then(|s| s.strip_prefix("~/")) else {
+    let Some(s) = p.to_str() else {
         return p.to_path_buf();
     };
-    match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home).join(rest),
+    let rest = if s == "~" {
+        ""
+    } else if let Some(r) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+        r
+    } else {
+        return p.to_path_buf();
+    };
+    match home_dir() {
+        Some(home) if rest.is_empty() => home,
+        Some(home) => home.join(rest),
         None => p.to_path_buf(),
     }
 }
@@ -366,8 +406,8 @@ mod tests {
         // The bug: build_theme (startup) expanded ~ and resolve_theme (reload,
         // pressed with `,`) did not, so a ~ path loaded at launch and then
         // failed the moment the user saved the config.
-        let home = std::env::var("HOME").expect("HOME is set in tests");
-        let path = std::path::PathBuf::from(&home).join(".ytm-test-theme.toml");
+        let home = home_dir().expect("home dir is available in tests");
+        let path = home.join(".ytm-test-theme.toml");
         std::fs::write(&path, "preset = \"gruvbox\"\naccent = \"#ff0000\"\n")
             .expect("write the temp theme");
 
@@ -385,14 +425,40 @@ mod tests {
     fn paths_point_to_ytm_tui() {
         let cfg_dir = paths::config_dir();
         let cache_dir = paths::cache_dir();
+        // On Linux ProjectDirs yields `.../ytm-tui`; on Windows it yields
+        // `...\ytm-tui\config` and `...\ytm-tui\cache`.
         assert!(
-            cfg_dir.ends_with("ytm-tui"),
+            cfg_dir.components().any(|c| c.as_os_str() == "ytm-tui"),
             "expected ytm-tui in {cfg_dir:?}"
         );
         assert!(
-            cache_dir.ends_with("ytm-tui"),
+            cache_dir.components().any(|c| c.as_os_str() == "ytm-tui"),
             "expected ytm-tui in {cache_dir:?}"
         );
+    }
+
+    #[test]
+    fn expand_tilde_handles_forward_and_backslash_separators() {
+        let home = home_dir().expect("home dir available");
+        assert_eq!(expand_tilde(Path::new("~")), home);
+        assert_eq!(expand_tilde(Path::new("~/music")), home.join("music"));
+        assert_eq!(expand_tilde(Path::new("~\\music")), home.join("music"));
+    }
+
+    #[test]
+    fn tick_ms_below_sixteen_is_rejected() {
+        let err = Config::from_toml_str("[ui]\ntick_ms = 0")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tick_ms"), "got: {err}");
+    }
+
+    #[test]
+    fn playback_sonora_defaults_are_enabled() {
+        let c = Config::from_toml_str("").unwrap();
+        assert!(c.playback.normalize);
+        assert!(c.playback.gapless);
+        assert!(c.playback.autoplay);
     }
 
     #[test]
@@ -589,6 +655,15 @@ theme = "gruvbox""#,
 
         let c = Config::from_toml_str("[ui]\nauto_reload_theme = true").unwrap();
         assert!(c.ui.auto_reload_theme);
+    }
+
+    #[test]
+    fn ui_lyrics_defaults_to_true_and_parses_override() {
+        let c = Config::from_toml_str("").unwrap();
+        assert!(c.ui.lyrics);
+
+        let c = Config::from_toml_str("[ui]\nlyrics = false").unwrap();
+        assert!(!c.ui.lyrics);
     }
 
     #[test]

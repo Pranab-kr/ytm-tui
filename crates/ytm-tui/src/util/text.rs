@@ -1,14 +1,16 @@
 //! Column-accurate text helpers. Terminal layout is measured in display
 //! columns, never bytes or chars — `str::len()` breaks on CJK and emoji.
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub fn display_width(s: &str) -> usize {
     s.width()
 }
 
 /// Truncate to at most `width` columns, appending `…` when text was dropped.
-/// Never splits a multi-column character.
+/// Operates on Unicode grapheme clusters so combining marks and ZWJ emoji are
+/// never split across a boundary.
 pub fn truncate_to_width(s: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -23,12 +25,12 @@ pub fn truncate_to_width(s: &str, width: usize) -> String {
     let budget = width - 1; // reserve one column for the ellipsis
     let mut out = String::new();
     let mut used = 0usize;
-    for c in s.chars() {
-        let w = c.width().unwrap_or(0);
+    for g in s.graphemes(true) {
+        let w = g.width();
         if used + w > budget {
             break;
         }
-        out.push(c);
+        out.push_str(g);
         used += w;
     }
     out.push('…');
@@ -44,21 +46,90 @@ pub fn pad_to_width(s: &str, width: usize) -> String {
     out
 }
 
+/// Wrap `s` into lines each at most `width` display columns wide, breaking on
+/// whitespace when possible and falling back to grapheme boundaries for long
+/// words or CJK text. Never splits a grapheme cluster.
+pub fn wrap_to_width(s: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return vec![String::new()];
+    }
+    if trimmed.width() <= width {
+        return vec![trimmed.to_owned()];
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+
+    for word in trimmed.split_whitespace() {
+        let word_w = word.width();
+        if cur_w == 0 {
+            if word_w <= width {
+                cur.push_str(word);
+                cur_w = word_w;
+            } else {
+                // Single token exceeds `width`: break on grapheme boundaries.
+                for g in word.graphemes(true) {
+                    let gw = g.width();
+                    if cur_w > 0 && cur_w + gw > width {
+                        lines.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                    }
+                    cur.push_str(g);
+                    cur_w += gw;
+                }
+            }
+        } else if cur_w + 1 + word_w <= width {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_w += 1 + word_w;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+            if word_w <= width {
+                cur.push_str(word);
+                cur_w = word_w;
+            } else {
+                for g in word.graphemes(true) {
+                    let gw = g.width();
+                    if cur_w > 0 && cur_w + gw > width {
+                        lines.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                    }
+                    cur.push_str(g);
+                    cur_w += gw;
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
 /// Keep the **end** of a string within `width` columns. `truncate_to_width`
-/// keeps the start, which would hide the characters just typed.
+/// keeps the start, which would hide the characters just typed. Operates on
+/// grapheme clusters so combining accents never detach from their base char.
 pub fn tail_to_width(s: &str, width: usize) -> String {
-    use unicode_width::UnicodeWidthChar;
     if width == 0 {
         return String::new();
     }
     let mut used = 0usize;
     let mut take_from = s.len();
-    for (i, c) in s.char_indices().rev() {
-        let cw = c.width().unwrap_or(0);
-        if used + cw > width {
+    for (i, g) in s.grapheme_indices(true).rev() {
+        let gw = g.width();
+        if used + gw > width {
             break;
         }
-        used += cw;
+        used += gw;
         take_from = i;
     }
     s[take_from..].to_owned()
@@ -227,5 +298,31 @@ mod tests {
         let s = "one two three";
         let back = prev_word_boundary(s, s.len());
         assert_eq!(next_word_boundary(s, back), s.len());
+    }
+
+    #[test]
+    fn combining_diacritic_stays_attached_on_truncation_and_tail() {
+        // "e\u{0301}" is one grapheme cluster ("é").
+        let s = "cafe\u{0301} world";
+        let trunc = truncate_to_width(s, 5);
+        assert_eq!(trunc, "cafe\u{0301}…");
+        let tail = tail_to_width("abce\u{0301}", 1);
+        assert_eq!(tail, "e\u{0301}");
+    }
+
+    #[test]
+    fn wrap_to_width_respects_word_boundaries_and_wide_cjk() {
+        assert_eq!(
+            wrap_to_width("Catch my heart baby", 12),
+            vec!["Catch my", "heart baby"]
+        );
+        let cjk = wrap_to_width("커다란 나무도 잘 올라요", 10);
+        assert!(cjk.len() >= 2);
+        for line in cjk {
+            assert!(
+                display_width(&line) <= 10,
+                "wrapped line exceeded width 10: {line:?}"
+            );
+        }
     }
 }

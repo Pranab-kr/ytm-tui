@@ -26,9 +26,10 @@ use ratatui::{
     widgets::{List, ListItem, Paragraph},
 };
 
-/// Lines one item consumes. Two-line rows are what make the click and paging
-/// math item-based: a heading and a song cost the same number of lines.
-pub const HEIGHT: u16 = 2;
+/// Content lines one item draws (title + subtitle, and the cover thumbnail height).
+pub const CONTENT_HEIGHT: u16 = 2;
+/// Vertical stride per item, including the 1-row breathing gap between rows.
+pub const HEIGHT: u16 = 3;
 /// Columns reserved for the cover.
 pub const ART_WIDTH: u16 = 4;
 /// Blank columns between the cover and the text.
@@ -40,6 +41,15 @@ pub const RIGHT_WIDTH: usize = 10;
 /// Largest cover requested from the CDN. Four columns is under 96px on any
 /// sane font, so a bigger image would only waste memory.
 pub const ROW_ART_PX: u32 = 96;
+
+/// Maximum number of items that fit in `lines` vertical rows.
+///
+/// The last visible item does not need a trailing blank gap row below it, so
+/// `k` items fit in `k * HEIGHT - (HEIGHT - CONTENT_HEIGHT)` lines.
+pub fn capacity(lines: u16) -> usize {
+    let gap = HEIGHT.saturating_sub(CONTENT_HEIGHT);
+    (usize::from(lines) + usize::from(gap)) / usize::from(HEIGHT)
+}
 
 /// Column where the text starts: cover plus the gap.
 const TEXT_X: usize = ART_WIDTH as usize + ART_GAP as usize;
@@ -107,7 +117,7 @@ pub fn draw_list<F>(
         return;
     }
 
-    let viewport = area.height as usize / HEIGHT as usize;
+    let viewport = capacity(area.height);
     if viewport == 0 {
         return;
     }
@@ -117,6 +127,7 @@ pub fn draw_list<F>(
     }
 
     let rows: Vec<Row> = (start..end).map(&mut row_at).collect();
+    let row_count = rows.len();
     let width = area.width as usize;
     let title_w = width.saturating_sub(CONTENT_X);
     let right_w = RIGHT_WIDTH.min(title_w);
@@ -126,6 +137,11 @@ pub fn draw_list<F>(
     let gutter = format!("\u{266a}{}", " ".repeat(TEXT_X - 1));
     let blank_gutter = " ".repeat(TEXT_X);
     let mark_blank = " ".repeat(MARK_WIDTH);
+    let spacer_style = if t.bg != ratatui::style::Color::Reset {
+        Style::default().bg(t.bg)
+    } else {
+        Style::default()
+    };
 
     let items: Vec<ListItem> = rows
         .iter()
@@ -133,15 +149,11 @@ pub fn draw_list<F>(
         .map(|(i, row)| {
             let is_sel = start + i == s.selected;
             let highlighted = is_sel || row.marked;
-            let item_style = if highlighted {
-                Style::default().bg(t.bg_sel)
-            } else {
-                Style::default()
-            };
+            let has_spacer = i + 1 < row_count;
 
             if row.heading {
-                // A heading is a label at the pane's left edge, but it still
-                // consumes two lines so navigation and click math stay uniform.
+                // A heading is a label at the pane's left edge, consuming the
+                // same vertical stride so navigation and click math stay uniform.
                 let style = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
                 let style = if highlighted {
                     style.bg(t.bg_sel)
@@ -151,13 +163,16 @@ pub fn draw_list<F>(
                 let blank = if highlighted {
                     Style::default().bg(t.bg_sel)
                 } else {
-                    Style::default()
+                    spacer_style
                 };
-                return ListItem::new(vec![
+                let mut lines = vec![
                     Line::from(Span::styled(pad_to_width(&row.title, width), style)),
                     Line::from(Span::styled(" ".repeat(width), blank)),
-                ])
-                .style(item_style);
+                ];
+                if has_spacer {
+                    lines.push(Line::from(Span::styled(" ".repeat(width), spacer_style)));
+                }
+                return ListItem::new(lines);
             }
 
             let base = if row.accent {
@@ -188,7 +203,11 @@ pub fn draw_list<F>(
                 Span::styled(pad_to_width(&row.subtitle, subtitle_w), dim),
                 Span::styled(right_aligned(&row.right, right_w), dim),
             ]);
-            ListItem::new(vec![line1, line2]).style(item_style)
+            let mut lines = vec![line1, line2];
+            if has_spacer {
+                lines.push(Line::from(Span::styled(" ".repeat(width), spacer_style)));
+            }
+            ListItem::new(lines)
         })
         .collect();
 
@@ -208,7 +227,7 @@ pub fn draw_list<F>(
         if y >= bottom {
             continue;
         }
-        let height = HEIGHT.min(bottom - y);
+        let height = CONTENT_HEIGHT.min(bottom - y);
         let width = ART_WIDTH.min(area.width);
         if width == 0 || height == 0 {
             continue;
@@ -373,7 +392,7 @@ mod tests {
     fn a_heading_uses_the_panes_left_edge_and_leaves_the_second_line_blank() {
         let s = AppState::default();
         let mut art = ArtCache::disabled();
-        let buf = render_rows(30, 4, &s, &mut art, 2, |idx| {
+        let buf = render_rows(30, 5, &s, &mut art, 2, |idx| {
             if idx == 0 {
                 Row {
                     title: "Quick picks".to_owned(),
@@ -395,8 +414,13 @@ mod tests {
             "the heading's second line is blank, got {:?}",
             rows[1]
         );
+        assert!(
+            rows[2].trim().is_empty(),
+            "a 1-row spacer separates consecutive items, got {:?}",
+            rows[2]
+        );
         assert_eq!(
-            buf.cell((0, 2)).unwrap().symbol(),
+            buf.cell((0, 3)).unwrap().symbol(),
             "♪",
             "the item below the heading gets the cover gutter"
         );
@@ -437,19 +461,40 @@ mod tests {
     }
 
     #[test]
-    fn the_window_counts_two_line_items_not_screen_lines() {
+    fn the_window_counts_spaced_items_not_screen_lines() {
         let s = AppState {
             selected: 4,
             ..Default::default()
         };
         let mut art = ArtCache::disabled();
-        let buf = render_rows(30, 6, &s, &mut art, 10, |idx| song(&format!("Track {idx}")));
+        // 8 lines fit 3 spaced items: (0..2), gap 2, (3..5), gap 5, (6..8).
+        let buf = render_rows(30, 8, &s, &mut art, 10, |idx| song(&format!("Track {idx}")));
         let text = text_rows(&buf).concat();
         assert!(text.contains("Track 2"), "first visible row");
         assert!(text.contains("Track 3"));
         assert!(text.contains("Track 4"), "selection must stay visible");
         assert!(!text.contains("Track 1"), "one row above the window");
         assert!(!text.contains("Track 5"), "one row below the window");
+    }
+
+    #[test]
+    fn consecutive_song_rows_have_an_unhighlighted_blank_gap_row() {
+        let s = AppState {
+            selected: 0,
+            ..Default::default()
+        };
+        let mut art = ArtCache::disabled();
+        let buf = render_rows(40, 5, &s, &mut art, 2, |idx| song(&format!("Track {idx}")));
+        let theme = Theme::default();
+        let rows = text_rows(&buf);
+        assert!(rows[0].contains("Track 0"));
+        assert!(rows[2].trim().is_empty(), "row 2 is the blank gap");
+        assert_ne!(
+            buf.cell((0, 2)).unwrap().bg,
+            theme.bg_sel,
+            "the gap row must not inherit the selection highlight"
+        );
+        assert!(rows[3].contains("Track 1"));
     }
 
     #[test]

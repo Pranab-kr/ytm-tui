@@ -10,7 +10,7 @@ use crate::{
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
@@ -21,8 +21,8 @@ const MAX_WIDTH_PCT: u16 = 90;
 const MAX_HEIGHT_PCT: u16 = 90;
 /// Most columns worth trying. Beyond this the eye stops tracking rows.
 const MAX_COLS: usize = 3;
-/// Columns reserved for the key itself; the rest goes to the action name.
-const KEY_WIDTH: usize = 4;
+/// Columns reserved for the key itself; wide enough for `^d/^u` without clipping.
+const KEY_WIDTH: usize = 6;
 /// Below this, an action name is truncated past recognition, so use one fewer
 /// column instead.
 const MIN_LABEL_WIDTH: usize = 8;
@@ -58,6 +58,7 @@ fn action_label(a: &InputAction) -> Option<&'static str> {
         A::FocusCurrent => "focus playing song",
         A::OpenQueue => "queue",
         A::OpenHelp => "this help",
+        A::OpenLyrics => "toggle lyrics panel",
         A::AddToQueue => "add to queue",
         A::PlayNext => "play next",
         A::MoveEntryUp => "move entry up",
@@ -105,14 +106,13 @@ fn rows(km: &KeyMap) -> Vec<(String, &'static str)> {
 }
 
 /// Fixed bindings that `KeyMap::bindings` cannot report (FR-U2).
-const FIXED_ROWS: [(&str, &str); 7] = [
+const FIXED_ROWS: [(&str, &str); 6] = [
     ("1-8", "jump to source"),
     ("tab", "next source"),
     ("^d/^u", "half page down/up"),
     ("^w", "delete word (search)"),
     ("^\u{2190}\u{2192}", "word motion (search)"),
     ("^a/^e", "line start/end (search)"),
-    (",", "edit config"),
 ];
 
 /// Fewest readable columns that fit all bindings in the available area.
@@ -164,7 +164,7 @@ pub fn draw(f: &mut Frame, area: Rect, km: &KeyMap, t: &Theme) {
         height: want_h,
     };
 
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(
             " Help ",
@@ -173,6 +173,9 @@ pub fn draw(f: &mut Frame, area: Rect, km: &KeyMap, t: &Theme) {
                 .add_modifier(Modifier::BOLD),
         ))
         .border_style(Style::default().fg(t.accent));
+    if t.bg != Color::Reset {
+        block = block.style(Style::default().bg(t.bg));
+    }
     let inner = block.inner(rect);
 
     // Clear first, or the list underneath shows through the overlay.
@@ -203,7 +206,12 @@ pub fn draw(f: &mut Frame, area: Rect, km: &KeyMap, t: &Theme) {
         })
         .collect();
 
-    f.render_widget(Paragraph::new(lines), inner);
+    let para = if t.bg != Color::Reset {
+        Paragraph::new(lines).style(Style::default().bg(t.bg))
+    } else {
+        Paragraph::new(lines)
+    };
+    f.render_widget(para, inner);
 }
 
 #[cfg(test)]

@@ -8,27 +8,43 @@ use crate::{
     theme::Theme,
     util::text::{display_width, truncate_to_width},
     widgets::{
-        art, help, modal, nowplaying, playlists, queue, row, search, sidebar, toast, tracklist,
+        art, help, lyrics, modal, nowplaying, playlists, queue, row, search, sidebar, toast,
+        tracklist,
     },
 };
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Paragraph},
 };
 
 /// Spec §6: sidebar ~22 columns. The bar's own height comes from the widget that
 /// draws it, so adding a row there cannot leave the layout reserving too few.
 pub const SIDEBAR_WIDTH: u16 = 22;
+/// Below this terminal width the sidebar collapses so the main track list stays legible.
+const SIDEBAR_HIDE_BELOW: u16 = 44;
+
+pub fn sidebar_width_for(total_width: u16) -> u16 {
+    if total_width < SIDEBAR_HIDE_BELOW {
+        0
+    } else {
+        SIDEBAR_WIDTH
+    }
+}
 const NOWPLAYING_HEIGHT: u16 = nowplaying::HEIGHT;
-/// Columns the art panel takes when it appears.
+/// Minimum columns the right-side art + lyrics panel takes when it appears.
 const ART_WIDTH: u16 = 24;
-/// Blank columns between the track list and the art panel. Without it the
-/// artwork's left edge sits flush against the duration column and the two read
-/// as one smeared block.
-const ART_GAP: u16 = 2;
+/// Wider right-side panel on spacious terminals so album art and wrapped lyrics
+/// both read cleanly without wasting center whitespace.
+const ART_WIDTH_WIDE: u16 = 32;
+/// Main-container width threshold at which the right panel expands to `ART_WIDTH_WIDE`.
+const ART_WIDE_THRESHOLD: u16 = 110;
+/// Columns between the track list and the right-side art/lyrics panel:
+/// 1 space of padding, 1 vertical `│` rule matching the left sidebar divider,
+/// and 1 space of padding before the art/lyrics panel.
+const ART_GAP: u16 = 3;
 /// The main pane keeps at least this much, or the art panel does not appear.
 /// A shredded track list is worse than absent art (FR-U5).
 const MAIN_MIN_WIDTH: u16 = 48;
@@ -46,6 +62,10 @@ pub enum ClickTarget {
     /// `nowplaying` knows where the bar starts, so the caller turns the column
     /// into a position — duplicating that here seeks to the wrong second.
     Progress(u16),
+    /// The `[y] lyrics` / `[y] hide` toggle row beneath the right-side album art.
+    ToggleLyrics,
+    /// The docked lyrics body below the album art (used for mouse-wheel scrolling).
+    LyricsPanel,
     /// Chrome: the heading, the rest of the now-playing bar, the rule.
     Nothing,
 }
@@ -59,6 +79,39 @@ pub fn click_target(
     filter_row: bool,
     header_row: bool,
 ) -> ClickTarget {
+    click_target_with_art(area, col, row, search_row, filter_row, header_row, false)
+}
+
+/// Resolve a click at `(col, row)`, also accounting for the right-side panel
+/// when reserved (using default 1:2 cell aspect ratio for the art height).
+pub fn click_target_with_art(
+    area: Rect,
+    col: u16,
+    row: u16,
+    search_row: bool,
+    filter_row: bool,
+    header_row: bool,
+    art_shown: bool,
+) -> ClickTarget {
+    click_target_with_panel(
+        area, col, row, search_row, filter_row, header_row, art_shown, None,
+    )
+}
+
+/// Resolve a click at `(col, row)` with exact detected square art height so
+/// clicks on the `[y] lyrics` / `[y] hide` row right beneath the album art
+/// hit `ClickTarget::ToggleLyrics`.
+#[allow(clippy::too_many_arguments)]
+pub fn click_target_with_panel(
+    area: Rect,
+    col: u16,
+    row: u16,
+    search_row: bool,
+    filter_row: bool,
+    header_row: bool,
+    panel_reserved: bool,
+    square_art_h: Option<u16>,
+) -> ClickTarget {
     let (body, np) = body_and_nowplaying(area);
     // The progress row is the one clickable part of the now-playing bar. The
     // margin, the rule, and the title row stay inert, so a click on the title
@@ -70,35 +123,65 @@ pub fn click_target(
             ClickTarget::Nothing
         };
     }
-    if col < SIDEBAR_WIDTH {
-        // The sidebar draws grouped rows with blank spacers between them, so a
-        // screen row maps to a source through `source_at_row` rather than
-        // directly — a click on a spacer selects nothing.
-        return match sidebar::source_at_row(row as usize) {
-            Some(i) => ClickTarget::Source(i),
-            None => ClickTarget::Nothing,
-        };
+    let sw = sidebar_width_for(area.width);
+    if sw > 0 {
+        if col < sw {
+            return match sidebar::source_at_row(row as usize) {
+                Some(i) => ClickTarget::Source(i),
+                None => ClickTarget::Nothing,
+            };
+        }
+        // The rule column between sidebar and list.
+        if col == sw {
+            return ClickTarget::Nothing;
+        }
     }
-    // The rule column between sidebar and list.
-    if col == SIDEBAR_WIDTH {
+    let main_x = if sw > 0 { sw + 1 } else { 0 };
+    let main_container = Rect::new(
+        body.x.saturating_add(main_x),
+        body.y,
+        body.width.saturating_sub(main_x),
+        body.height,
+    );
+    let (main_area, panel_area) = split_for_art(main_container, panel_reserved, true);
+    if let Some(panel) = panel_area
+        && col >= panel.x
+        && col < panel.x + panel.width
+    {
+        let art_h = square_art_h.unwrap_or_else(|| (panel.width / 2).max(1));
+        let (_, lyrics_area) = split_art_and_lyrics(panel, art_h);
+        if let Some(la) = lyrics_area
+            && row >= la.y
+            && row < la.y + la.height
+        {
+            return if row == la.y {
+                ClickTarget::ToggleLyrics
+            } else {
+                ClickTarget::LyricsPanel
+            };
+        }
+        return ClickTarget::Nothing;
+    }
+    if col >= main_area.x + main_area.width {
         return ClickTarget::Nothing;
     }
     let top = list_top_for(search_row, filter_row, header_row);
+    let visible_items = list_rows_for(area, search_row, filter_row, header_row);
     match row.checked_sub(top) {
-        // Rows are two lines tall: either line of an item selects that item.
-        // The list area is not necessarily an even number of lines, so a click
-        // on the leftover blank line below the last row must select nothing
-        // rather than a row just past the end.
-        Some(offset)
-            if usize::from(offset)
-                < list_rows_for(area, search_row, filter_row, header_row)
-                    * usize::from(row::HEIGHT) =>
-        {
-            ClickTarget::Row((offset / row::HEIGHT) as usize)
+        // Items are two content lines tall separated by a 1-row blank gap.
+        // Clicking either content line selects the item; clicking the blank
+        // gap between items or below the last row selects nothing.
+        Some(offset) => {
+            let item = (offset / row::HEIGHT) as usize;
+            let in_item = offset % row::HEIGHT;
+            if item < visible_items && in_item < row::CONTENT_HEIGHT {
+                ClickTarget::Row(item)
+            } else {
+                ClickTarget::Nothing
+            }
         }
-        // The heading row, any query/filter/column-header rows above the list,
-        // and the blank line below the last row.
-        _ => ClickTarget::Nothing,
+        // The heading row and any query/filter/column-header rows above the list.
+        None => ClickTarget::Nothing,
     }
 }
 
@@ -122,7 +205,7 @@ pub fn list_rows_for(area: Rect, search_row: bool, filter_row: bool, header_row:
         .saturating_sub(u16::from(search_row))
         .saturating_sub(u16::from(filter_row))
         .saturating_sub(u16::from(header_row));
-    (lines / row::HEIGHT) as usize
+    row::capacity(lines)
 }
 
 /// The body area and the now-playing bar below it. Shared with the click handler:
@@ -136,23 +219,74 @@ pub fn body_and_nowplaying(area: Rect) -> (Rect, Rect) {
     (rows[0], rows[1])
 }
 
-/// Split the main area into list and art panel, or leave it whole. Pure math, so
-/// the rule is testable with no terminal or image protocol: the panel appears only
-/// when art is displayable, something is playing, and the list stays readable.
-pub fn split_for_art(area: Rect, art_enabled: bool, has_art: bool) -> (Rect, Option<Rect>) {
-    if !art_enabled || !has_art || area.width < MAIN_MIN_WIDTH + ART_WIDTH + ART_GAP {
+/// Right-side panel column width for `container_width`, or `None` if too narrow.
+pub fn side_panel_width_for(container_width: u16) -> Option<u16> {
+    if container_width < MAIN_MIN_WIDTH + ART_WIDTH + ART_GAP {
+        return None;
+    }
+    if container_width >= ART_WIDE_THRESHOLD {
+        Some(ART_WIDTH_WIDE)
+    } else {
+        Some(ART_WIDTH)
+    }
+}
+
+/// True when the full terminal `area` has enough horizontal space to reserve the
+/// docked right-side panel (album art + lyrics).
+pub fn has_side_panel_room(area: Rect) -> bool {
+    let sw = sidebar_width_for(area.width);
+    let main_x = if sw > 0 { sw + 1 } else { 0 };
+    let container_w = area.width.saturating_sub(main_x);
+    side_panel_width_for(container_w).is_some()
+}
+
+/// Split the main area into list and reserved right-side panel (album art +
+/// docked lyrics), or leave it whole when disabled or too narrow.
+///
+/// The right panel stays reserved whenever `panel_enabled` is true (regardless
+/// of whether cover bytes have finished arriving for the current track) so the
+/// track list never jumps open and closed between songs.
+pub fn split_for_art(area: Rect, panel_enabled: bool, _has_art: bool) -> (Rect, Option<Rect>) {
+    if !panel_enabled {
         return (area, None);
     }
+    let Some(panel_w) = side_panel_width_for(area.width) else {
+        return (area, None);
+    };
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Min(0),
             Constraint::Length(ART_GAP),
-            Constraint::Length(ART_WIDTH),
+            Constraint::Length(panel_w),
         ])
         .split(area);
     // cols[1] is the gap: deliberately left unpainted.
     (cols[0], Some(cols[2]))
+}
+
+/// Split the right-side panel vertically into the top square album-art region
+/// and the docked lyrics region directly beneath it (with a 1-row gap).
+///
+/// Uses a fixed art height derived only from `panel` and `square_art_h` so
+/// toggling lyrics on/off never resizes or flickers the album artwork.
+pub fn split_art_and_lyrics(panel: Rect, square_art_h: u16) -> (Rect, Option<Rect>) {
+    if square_art_h == 0 {
+        return (Rect::new(panel.x, panel.y, panel.width, 0), Some(panel));
+    }
+    if panel.height <= 4 {
+        return (panel, None);
+    }
+    let max_art_h = panel.height.saturating_sub(6).max(6).min(panel.height);
+    let art_h = square_art_h.clamp(1, max_art_h);
+    let remaining = panel.height.saturating_sub(art_h);
+    if remaining < 2 {
+        return (panel, None);
+    }
+    let art_rect = Rect::new(panel.x, panel.y, panel.width, art_h);
+    // Leave 1 blank row below the artwork before the lyrics toggle / body.
+    let lyrics_rect = Rect::new(panel.x, panel.y + art_h + 1, panel.width, remaining - 1);
+    (art_rect, Some(lyrics_rect))
 }
 
 pub fn render(f: &mut Frame, s: &AppState, t: &Theme, km: &KeyMap, art: &mut art::ArtCache) {
@@ -161,41 +295,68 @@ pub fn render(f: &mut Frame, s: &AppState, t: &Theme, km: &KeyMap, art: &mut art
         return;
     }
 
+    // Paint the explicit background for light/custom themes (e.g. `dawn`, `paper`)
+    // so dark text never lands on an inherited dark terminal background.
+    if t.bg != Color::Reset {
+        f.render_widget(Block::default().style(Style::default().bg(t.bg)), area);
+    }
+
     let (body, np) = body_and_nowplaying(area);
     let rows = [body, np];
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(SIDEBAR_WIDTH),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .split(rows[0]);
+    let sw = sidebar_width_for(area.width);
+    let (sidebar_area, rule_area, main_container) = if sw > 0 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(sw),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(rows[0]);
+        (Some(cols[0]), Some(cols[1]), cols[2])
+    } else {
+        (None, None, rows[0])
+    };
 
-    // Art is keyed by the playing track's thumbnail, and only drawn once the
-    // bytes have arrived — an in-flight URL leaves the layout unsplit rather
-    // than reserving a gap that may never fill.
+    // Always reserve the right-side panel when art or lyrics are active and the
+    // terminal is wide enough so changing tracks never shifts the main list.
+    let panel_enabled = art.is_enabled() || s.lyrics.visible;
     let art_url = s.art_url();
-    let has_art = art_url.as_deref().is_some_and(|u| art.get(u).is_some());
-    let (main_area, art_area) = split_for_art(cols[2], art.is_enabled(), has_art);
+    let (main_area, panel_area) = split_for_art(main_container, panel_enabled, true);
 
-    sidebar::draw(f, cols[0], s, t);
-    draw_rule(f, cols[1], t);
+    if let Some(sa) = sidebar_area {
+        sidebar::draw(f, sa, s, t);
+    }
+    if let Some(ra) = rule_area {
+        draw_rule(f, ra, t);
+    }
     draw_main(f, main_area, s, t, art);
-    if let Some(a) = art_area {
-        art::draw(f, a, art_url.as_deref(), art);
+    if let Some(panel) = panel_area {
+        let right_rule = Rect::new(main_area.x + main_area.width + 1, panel.y, 1, panel.height);
+        draw_rule(f, right_rule, t);
+        let square_h = if art.is_enabled() {
+            art.square_art_height(panel.width)
+        } else {
+            0
+        };
+        let (art_rect, lyrics_rect) = split_art_and_lyrics(panel, square_h);
+        art::draw(f, art_rect, art_url.as_deref(), art);
+        if let Some(lr) = lyrics_rect {
+            lyrics::draw_panel(f, lr, s, t);
+        }
     }
     nowplaying::draw(f, rows[1], s, t);
 
     // Overlays go last, over everything they describe.
-    // The login modal belongs to the auth pane (Task 33).
-    if let Some(Modal::Help) = &s.modal {
-        help::draw(f, area, km, t);
-    } else {
-        modal::draw(f, area, s, t);
+    match &s.modal {
+        Some(Modal::Help) => help::draw(f, area, km, t),
+        Some(Modal::Lyrics { .. }) => lyrics::draw(f, area, s, t),
+        Some(_) => modal::draw(f, area, s, t),
+        None => {}
     }
-    toast::draw(f, area, s, t);
+    // Anchor toasts inside `body` so they never overlap the Now-Playing bar.
+    toast::draw(f, body, s, t);
 }
 
 /// A single dim vertical rule between sidebar and main. No heavy boxes.
@@ -420,11 +581,49 @@ mod tests {
     }
 
     #[test]
-    fn art_is_skipped_when_nothing_is_playing() {
+    fn right_panel_stays_reserved_when_nothing_is_playing() {
         let wide = Rect::new(0, 0, 100, 30);
         let (main, art) = split_for_art(wide, true, false);
-        assert_eq!(main, wide, "no track means no panel");
-        assert!(art.is_none());
+        assert!(
+            main.width < wide.width,
+            "reserved panel keeps main width stable across tracks"
+        );
+        assert!(art.is_some());
+    }
+
+    #[test]
+    fn split_art_and_lyrics_keeps_art_height_fixed_and_leaves_gap() {
+        let panel = Rect::new(80, 0, 32, 40);
+        let (art_rect, lyrics_rect) = split_art_and_lyrics(panel, 16);
+        assert_eq!(art_rect, Rect::new(80, 0, 32, 16));
+        assert_eq!(lyrics_rect, Some(Rect::new(80, 17, 32, 23)));
+
+        // When album art is disabled (`square_art_h == 0`), lyrics use the full panel.
+        let (zero_art, full_lyrics) = split_art_and_lyrics(panel, 0);
+        assert_eq!(zero_art.height, 0);
+        assert_eq!(full_lyrics, Some(panel));
+    }
+
+    #[test]
+    fn click_on_lyrics_toggle_and_panel_body_returns_right_targets() {
+        let area = Rect::new(0, 0, 140, 40);
+        // Sidebar 22 + rule 1 = 23; main_container width = 117 (>= 110 => 32-col panel).
+        // Panel x = 140 - 32 = 108..140. With square_art_h = 16, lyrics start at row 17.
+        assert_eq!(
+            click_target_with_panel(area, 112, 5, false, false, false, true, Some(16)),
+            ClickTarget::Nothing,
+            "clicks on the album art itself are inert"
+        );
+        assert_eq!(
+            click_target_with_panel(area, 112, 17, false, false, false, true, Some(16)),
+            ClickTarget::ToggleLyrics,
+            "row 0 of the docked lyrics section toggles lyrics"
+        );
+        assert_eq!(
+            click_target_with_panel(area, 112, 22, false, false, false, true, Some(16)),
+            ClickTarget::LyricsPanel,
+            "rows below the header target the lyrics body for scrolling"
+        );
     }
 
     #[test]
@@ -624,14 +823,15 @@ mod tests {
     fn the_viewport_row_count_excludes_the_chrome() {
         // Paging and `zz` are computed from this. If it counted the now-playing
         // bar or the heading, a half-page jump would overshoot the screen.
-        // Rows are two lines tall, so the count is item slots, not text lines.
+        // Items are 2 content lines tall with a 1-row gap between items:
+        // k items fit in 3k - 1 lines => (lines + 1) / 3.
         let area = Rect::new(0, 0, 80, 24);
-        // 24 - 5 (now playing) - 1 (heading) = 18 lines / 2 = 9 items.
-        assert_eq!(list_rows_for(area, false, false, false), 9);
-        // The search pane also spends a row on the query line: 17 / 2 = 8.
-        assert_eq!(list_rows_for(area, true, false, false), 8);
-        // The compatibility header flag still costs a line when a caller sets it.
-        assert_eq!(list_rows_for(area, false, false, true), 8);
+        // 24 - 5 (now playing) - 1 (heading) = 18 lines => (18 + 1) / 3 = 6 items.
+        assert_eq!(list_rows_for(area, false, false, false), 6);
+        // The search pane also spends a row on the query line: 17 lines => (17 + 1) / 3 = 6.
+        assert_eq!(list_rows_for(area, true, false, false), 6);
+        // Search + header spend 2 rows: 16 lines => (16 + 1) / 3 = 5 items.
+        assert_eq!(list_rows_for(area, true, false, true), 5);
     }
 
     #[test]
@@ -692,9 +892,9 @@ mod tests {
             click_target(area, 40, 1, false, false, false),
             ClickTarget::Row(0)
         );
-        // Rows are two lines tall: screen offsets 4 and 5 are item 2, not 4.
+        // Items are 2 content lines + 1 gap row: item 2 sits on screen offsets 6 and 7.
         assert_eq!(
-            click_target(area, 40, 5, false, false, false),
+            click_target(area, 40, 7, false, false, false),
             ClickTarget::Row(2)
         );
         // Search spends another row on the query line.
@@ -711,9 +911,9 @@ mod tests {
     }
 
     #[test]
-    fn clicking_either_line_of_a_row_selects_the_same_item() {
-        // The two-line layout is only usable if a click on the artist line does
-        // not land on the next track (or on a nonexistent one).
+    fn clicking_either_line_of_a_row_selects_the_same_item_and_gap_selects_nothing() {
+        // The two-line layout with a 1-row gap is only usable if a click on the
+        // artist line stays on the same item and a click in the gap selects nothing.
         let area = Rect::new(0, 0, 80, 24);
         assert_eq!(
             click_target(area, 40, 1, false, false, false),
@@ -726,10 +926,15 @@ mod tests {
         );
         assert_eq!(
             click_target(area, 40, 3, false, false, false),
-            ClickTarget::Row(1)
+            ClickTarget::Nothing,
+            "the blank gap between songs is inert"
         );
         assert_eq!(
             click_target(area, 40, 4, false, false, false),
+            ClickTarget::Row(1)
+        );
+        assert_eq!(
+            click_target(area, 40, 5, false, false, false),
             ClickTarget::Row(1),
             "the second line belongs to row 1"
         );
@@ -777,8 +982,8 @@ mod tests {
             selected: 0,
             ..Default::default()
         };
-        let mut t1 = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        let mut t2 = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut t1 = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let mut t2 = Terminal::new(TestBackend::new(80, 30)).unwrap();
         let theme = Theme::default();
         let km = KeyMap::default();
 
@@ -799,19 +1004,38 @@ mod tests {
 
     #[test]
     fn a_click_on_the_blank_line_below_the_last_row_selects_nothing() {
-        // With an odd number of list lines the last one belongs to no item.
-        // Mapping it by division would name a row one past the end.
-        let area = Rect::new(0, 0, 80, 23);
-        assert_eq!(list_rows_for(area, false, false, false), 8);
+        // 24 - 5 (np) - 1 (heading) = 18 list lines -> 6 items occupy offsets 0..17,
+        // leaving offset 17 (screen row 18) as an inert trailing blank line.
+        let area = Rect::new(0, 0, 80, 24);
+        assert_eq!(list_rows_for(area, false, false, false), 6);
         assert_eq!(
-            click_target(area, 40, 16, false, false, false),
-            ClickTarget::Row(7),
+            click_target(area, 40, 17, false, false, false),
+            ClickTarget::Row(5),
             "the last real row is still clickable"
         );
         assert_eq!(
-            click_target(area, 40, 17, false, false, false),
+            click_target(area, 40, 18, false, false, false),
             ClickTarget::Nothing,
             "the leftover line is not a row"
         );
+    }
+
+    #[test]
+    fn right_side_panel_draws_a_vertical_divider_rule() {
+        let s = playing();
+        let mut t = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        let theme = Theme::default();
+        t.draw(|f| render(f, &s, &theme, &KeyMap::default(), &mut ArtCache::for_test()))
+            .unwrap();
+        let buf = t.backend().buffer();
+        // Width 140 => sidebar(22) + left rule(1) = 23; container = 117 (>= 110 => 32-col panel).
+        // Panel x = 140 - 32 = 108; ART_GAP = 3 => right rule sits at x = 106.
+        assert_eq!(
+            buf.cell((106, 5)).unwrap().symbol(),
+            "│",
+            "right panel should be separated by a vertical rule matching the sidebar"
+        );
+        assert_eq!(buf.cell((105, 5)).unwrap().symbol(), " ");
+        assert_eq!(buf.cell((107, 5)).unwrap().symbol(), " ");
     }
 }

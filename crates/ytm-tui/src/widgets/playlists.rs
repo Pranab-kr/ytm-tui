@@ -341,19 +341,20 @@ mod tests {
             "heading text must not be pushed right, got {:?}",
             pane_line(&buf, top)
         );
+        let stride = crate::widgets::row::HEIGHT;
         assert_eq!(
-            buf.cell((left, top + 2)).unwrap().symbol(),
+            buf.cell((left, top + stride)).unwrap().symbol(),
             "\u{266a}",
             "an item below the heading begins with the cover gutter"
         );
         assert!(
-            pane_line(&buf, top + 2).contains("Song 1"),
+            pane_line(&buf, top + stride).contains("Song 1"),
             "the item's title follows the cover and mark gutters"
         );
     }
 
     #[test]
-    fn a_home_heading_consumes_two_lines_so_items_sit_on_even_offsets() {
+    fn a_home_heading_uses_uniform_row_stride_with_items() {
         use crate::app::HomeRow;
         use ytm_core::{HomeItem, HomeTarget, VideoId};
 
@@ -377,6 +378,7 @@ mod tests {
         };
         let buf = buffer_of(&s);
         let top = list_top();
+        let stride = crate::widgets::row::HEIGHT;
         let find_line = |needle: &str| {
             (0..buf.area.height)
                 .find(|&y| line_of(&buf, y).contains(needle))
@@ -386,13 +388,13 @@ mod tests {
         assert_eq!(find_line("Quick picks"), top, "the heading starts the list");
         assert_eq!(
             find_line("Song 1"),
-            top + 2,
-            "the item after a heading starts two rows below it"
+            top + stride,
+            "the item after a heading starts one stride below it"
         );
         assert_eq!(
             find_line("Song 2"),
-            top + 4,
-            "every home row is exactly two lines tall"
+            top + stride * 2,
+            "every home row advances by the shared row stride"
         );
     }
 
@@ -544,19 +546,20 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let rendered: String = buffer.content().iter().map(|c| c.symbol()).collect();
         assert!(rendered.contains('•'), "marked home track needs a bullet");
-        // The heading occupies lines 0-1, so the marked Song 1 is on lines 2-3.
+        // The heading occupies lines 0-1 + gap line 2, so the marked Song 1 is on lines 3-4.
+        let stride = crate::widgets::row::HEIGHT;
         assert_eq!(
-            buffer.cell((5, 2)).unwrap().symbol(),
+            buffer.cell((5, stride)).unwrap().symbol(),
             "\u{2022}",
             "the bullet sits in the mark gutter after the cover"
         );
         assert_eq!(
-            buffer.cell((0, 2)).unwrap().bg,
+            buffer.cell((0, stride)).unwrap().bg,
             theme.bg_sel,
             "marked home track needs background highlight"
         );
         assert_eq!(
-            buffer.cell((0, 3)).unwrap().bg,
+            buffer.cell((0, stride + 1)).unwrap().bg,
             theme.bg_sel,
             "the highlight covers the marked row's second line too"
         );

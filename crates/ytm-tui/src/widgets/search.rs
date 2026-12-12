@@ -102,14 +102,13 @@ pub fn draw_filter(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     let w = area.width as usize;
     let budget = w.saturating_sub(FILTER_PROMPT.len() + 1);
 
+    let shown = tail_to_width(&s.filter, budget);
+    let shown_w = display_width(&shown);
     let mut spans = vec![Span::styled(
         FILTER_PROMPT,
         Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
     )];
-    spans.push(Span::styled(
-        tail_to_width(&s.filter, budget),
-        Style::default().fg(t.fg_bright),
-    ));
+    spans.push(Span::styled(shown, Style::default().fg(t.fg_bright)));
     if focused {
         spans.push(Span::styled(CURSOR, Style::default().fg(t.accent)));
     }
@@ -120,9 +119,7 @@ pub fn draw_filter(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     } else {
         "  esc: clear filter"
     };
-    let used = display_width(FILTER_PROMPT)
-        + display_width(&tail_to_width(&s.filter, budget))
-        + usize::from(focused);
+    let used = display_width(FILTER_PROMPT) + shown_w + usize::from(focused);
     if used + display_width(hint) <= w {
         spans.push(Span::styled(hint, Style::default().fg(t.fg_dim)));
     }

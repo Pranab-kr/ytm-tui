@@ -12,6 +12,7 @@ struct Inner {
     shelves: Vec<HomeShelf>,
     artist_tracks: Vec<Track>,
     album_tracks: Vec<Track>,
+    radio_tracks: Vec<Track>,
     calls: Vec<String>,
     fail_next: Option<SourceError>,
     next_id: u32,
@@ -49,6 +50,11 @@ impl MockSource {
 
     pub fn with_album_tracks(self, t: Vec<Track>) -> Self {
         self.inner.lock().unwrap().album_tracks = t;
+        self
+    }
+
+    pub fn with_radio_tracks(self, t: Vec<Track>) -> Self {
+        self.inner.lock().unwrap().radio_tracks = t;
         self
     }
 
@@ -238,6 +244,13 @@ impl MusicSource for MockSource {
         Box::pin(async move {
             self.record(format!("remove_tracks({id},{})", entries.len()))?;
             Ok(())
+        })
+    }
+
+    fn radio_tracks(&self, video_id: VideoId) -> BoxFut<'_, Vec<Track>> {
+        Box::pin(async move {
+            self.record(format!("radio_tracks({video_id})"))?;
+            Ok(self.inner.lock().unwrap().radio_tracks.clone())
         })
     }
 }

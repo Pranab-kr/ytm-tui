@@ -97,6 +97,10 @@ pub trait MusicSource: Send + Sync {
 
     /// Needs `SetVideoId`, not `VideoId` — see the doc comment on `SetVideoId`.
     fn remove_tracks(&self, id: PlaylistId, entries: Vec<SetVideoId>) -> BoxFut<'_, ()>;
+
+    /// "Up Next" radio tracks seeded from `video_id` (`RDAMVM{id}`), for autoplay
+    /// when the queue runs out.
+    fn radio_tracks(&self, video_id: VideoId) -> BoxFut<'_, Vec<Track>>;
 }
 
 #[cfg(test)]

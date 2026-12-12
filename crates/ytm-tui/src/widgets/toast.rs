@@ -8,7 +8,7 @@ use crate::{
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::Style,
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Clear, Paragraph},
 };
@@ -79,10 +79,12 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
         // Clear first: a toast sits over the list, and leftover glyphs
         // underneath would read as part of the message.
         f.render_widget(Clear, rect);
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(text, Style::default().fg(color)))),
-            rect,
-        );
+        let style = if t.bg != Color::Reset {
+            Style::default().fg(color).bg(t.bg)
+        } else {
+            Style::default().fg(color)
+        };
+        f.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), rect);
     }
 }
 
@@ -93,10 +95,15 @@ pub fn draw_spinner(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     if !s.loading || area.width == 0 || area.height == 0 {
         return;
     }
-    let throbber =
-        throbber_widgets_tui::Throbber::default().throbber_style(Style::default().fg(t.accent));
+    let style = if t.bg != Color::Reset {
+        Style::default().fg(t.accent).bg(t.bg)
+    } else {
+        Style::default().fg(t.accent)
+    };
+    let throbber = throbber_widgets_tui::Throbber::default().throbber_style(style);
     let mut state = throbber_widgets_tui::ThrobberState::default();
-    state.calc_step((s.elapsed_ms / 100) as i8);
+    // Wrap inside positive i8 range so the spinner never reverses/jumps after 12.7s.
+    state.calc_step(((s.elapsed_ms / 100) % 120) as i8);
 
     let span = throbber.to_symbol_span(&state);
     let w = display_width(&span.content) as u16;

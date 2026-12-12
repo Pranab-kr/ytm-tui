@@ -11,6 +11,7 @@ pub use source::{BoxFut, MusicSource, SourceError};
 pub mod cache;
 pub mod home_feed;
 pub mod library_raw;
+pub mod lyrics;
 pub mod mapping;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;

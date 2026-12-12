@@ -7,12 +7,297 @@
 //! exactly as it would have been.
 
 use ratatui::{Frame, layout::Rect};
+#[cfg(windows)]
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
+#[cfg(any(windows, test))]
+use ratatui_image::{
+    FontSize,
+    picker::{
+        ProtocolType,
+        cap_parser::{Parser, Response},
+    },
+};
 use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// True when running inside tmux, where probing stdio breaks key input.
 fn in_tmux() -> bool {
     std::env::var_os("TMUX").is_some() || std::env::var("TERM").is_ok_and(|t| t.starts_with("tmux"))
+}
+
+/// True when environment variables indicate a terminal supporting the iTerm2
+/// inline image protocol (matching `ratatui-image`'s own env heuristic).
+#[cfg(windows)]
+fn iterm2_hint_from_env() -> bool {
+    std::env::var("TERM_PROGRAM").is_ok_and(|tp| {
+        tp.contains("iTerm")
+            || tp.contains("WezTerm")
+            || tp.contains("mintty")
+            || tp.contains("vscode")
+            || tp.contains("Tabby")
+            || tp.contains("Hyper")
+            || tp.contains("rio")
+            || tp.contains("Bobcat")
+            || tp.contains("WarpTerminal")
+    }) || std::env::var("LC_TERMINAL").is_ok_and(|lc| lc.contains("iTerm"))
+}
+
+/// Turn parsed VT capability responses (`DA1`, `CSI 16 t`, Kitty APC) into a
+/// configured `Picker`. Used by the synchronous Windows ConPTY probe so Windows
+/// Terminal 1.22+ selects native Sixel graphics (and WezTerm/mintty select
+/// iTerm2) instead of falling back to halfblocks.
+#[cfg(any(windows, test))]
+fn picker_from_probe_responses(responses: &[Response], iterm2_hint: bool) -> Picker {
+    let mut proto: Option<ProtocolType> = None;
+    let mut font_size: Option<FontSize> = None;
+
+    for resp in responses {
+        match resp {
+            Response::Kitty => proto = Some(ProtocolType::Kitty),
+            Response::Sixel if proto.is_none() => proto = Some(ProtocolType::Sixel),
+            Response::CellSize(Some((w, h))) if *w > 0 && *h > 0 => {
+                font_size = Some(FontSize::new(*w, *h));
+            }
+            _ => {}
+        }
+    }
+
+    let protocol_type = proto
+        .or_else(|| iterm2_hint.then_some(ProtocolType::Iterm2))
+        .unwrap_or(ProtocolType::Halfblocks);
+
+    // Windows Terminal 1.22+ reports Sixel (`;4;`) in DA1 and cell pixels via
+    // `CSI 16 t`; if a terminal advertises Sixel without answering `CSI 16 t`,
+    // use Windows Terminal's virtual cell size (10x20) rather than discarding Sixel.
+    let resolved_font_size = match (protocol_type, font_size) {
+        (_, Some(fs)) => fs,
+        (ProtocolType::Sixel, None) => FontSize::new(10, 20),
+        _ => return Picker::halfblocks(),
+    };
+
+    #[allow(deprecated)]
+    let mut picker = Picker::from_fontsize(resolved_font_size);
+    picker.set_protocol_type(protocol_type);
+    picker
+}
+
+/// True on Windows only when running inside a visible legacy `conhost.exe`
+/// window (`ConsoleWindowClass`) with no modern terminal environment hints.
+///
+/// Double-clicking `ytm-tui.exe` on Windows 11 hands off to Windows Terminal
+/// via ConPTY DefTerm *without* setting `WT_SESSION`; in that case
+/// `GetConsoleWindow()` is either null or a hidden `PseudoConsoleWindow`, so
+/// this returns `false` and lets us probe Windows Terminal for Sixel support.
+#[cfg(windows)]
+fn is_legacy_windows_console() -> bool {
+    if std::env::var_os("WT_SESSION").is_some()
+        || std::env::var_os("TERM_PROGRAM").is_some()
+        || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+        || std::env::var_os("ALACRITTY_WINDOW_ID").is_some()
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+    {
+        return false;
+    }
+    is_visible_legacy_conhost_window()
+}
+
+#[cfg(windows)]
+fn is_visible_legacy_conhost_window() -> bool {
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsWindowVisible};
+
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return false;
+        }
+        String::from_utf16_lossy(&buf[..len as usize]) == "ConsoleWindowClass"
+    }
+}
+
+/// RAII guard that temporarily enables `ENABLE_VIRTUAL_TERMINAL_INPUT` on
+/// `STD_INPUT_HANDLE` and `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on
+/// `STD_OUTPUT_HANDLE` while querying Windows ConPTY / Windows Terminal for
+/// Sixel & cell-size capabilities. Restores exact previous console modes
+/// synchronously on drop before `crossterm` starts reading Win32 events.
+#[cfg(windows)]
+struct WindowsVtProbeGuard {
+    in_handle: windows_sys::Win32::Foundation::HANDLE,
+    orig_in_mode: u32,
+    out_handle: Option<(windows_sys::Win32::Foundation::HANDLE, u32)>,
+}
+
+#[cfg(windows)]
+impl WindowsVtProbeGuard {
+    fn enter() -> Option<Self> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+            FlushConsoleInputBuffer, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+            STD_OUTPUT_HANDLE, SetConsoleMode,
+        };
+
+        unsafe {
+            let in_handle = GetStdHandle(STD_INPUT_HANDLE);
+            if in_handle.is_null() || in_handle == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut orig_in_mode = 0u32;
+            if GetConsoleMode(in_handle, &mut orig_in_mode) == 0 {
+                // Stdin is not a console (e.g. piped or headless test).
+                return None;
+            }
+            let probe_in_mode = (orig_in_mode
+                & !(ENABLE_ECHO_INPUT
+                    | ENABLE_LINE_INPUT
+                    | ENABLE_PROCESSED_INPUT
+                    | ENABLE_MOUSE_INPUT))
+                | ENABLE_VIRTUAL_TERMINAL_INPUT;
+            if SetConsoleMode(in_handle, probe_in_mode) == 0 {
+                return None;
+            }
+            let _ = FlushConsoleInputBuffer(in_handle);
+
+            let out_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            let out_saved = if !out_handle.is_null() && out_handle != INVALID_HANDLE_VALUE {
+                let mut orig_out_mode = 0u32;
+                if GetConsoleMode(out_handle, &mut orig_out_mode) != 0 {
+                    if (orig_out_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0 {
+                        let _ = SetConsoleMode(
+                            out_handle,
+                            orig_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+                        );
+                    }
+                    Some((out_handle, orig_out_mode))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            Some(Self {
+                in_handle,
+                orig_in_mode,
+                out_handle: out_saved,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsVtProbeGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Console::SetConsoleMode;
+        unsafe {
+            let _ = SetConsoleMode(self.in_handle, self.orig_in_mode);
+            if let Some((out_h, orig_out)) = self.out_handle {
+                let _ = SetConsoleMode(out_h, orig_out);
+            }
+        }
+    }
+}
+
+/// Synchronously probe Windows Terminal / ConPTY for graphics support (`DA1`
+/// Sixel, Kitty APC, `CSI 16 t` cell size) without spawning a leaking stdin
+/// thread or racing console-mode restoration against `crossterm`.
+#[cfg(windows)]
+fn probe_windows_terminal() -> Option<Picker> {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Console::{INPUT_RECORD, KEY_EVENT, ReadConsoleInputW};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let guard = WindowsVtProbeGuard::enter()?;
+
+    let mut options = QueryStdioOptions::default();
+    if std::env::var("WEZTERM_EXECUTABLE").is_ok_and(|s| !s.is_empty()) {
+        // WezTerm renders crispest via iTerm2 (matching `ratatui-image`).
+        options.blacklist_protocols = vec![ProtocolType::Kitty, ProtocolType::Sixel];
+    }
+
+    let query = Parser::query(false, options);
+    {
+        let mut out = std::io::stdout();
+        if out.write_all(query.as_bytes()).is_err() || out.flush().is_err() {
+            return None;
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(800);
+    let mut parser = Parser::new();
+    let mut responses = Vec::new();
+    let mut records: [INPUT_RECORD; 64] = unsafe { std::mem::zeroed() };
+
+    'probe: loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining_ms = (deadline - now).as_millis().min(800) as u32;
+        let wait = unsafe { WaitForSingleObject(guard.in_handle, remaining_ms) };
+        if wait != WAIT_OBJECT_0 {
+            break;
+        }
+
+        let mut read_count = 0u32;
+        let ok = unsafe {
+            ReadConsoleInputW(
+                guard.in_handle,
+                records.as_mut_ptr(),
+                records.len() as u32,
+                &mut read_count,
+            )
+        };
+        if ok == 0 || read_count == 0 {
+            break;
+        }
+
+        for rec in &records[..read_count as usize] {
+            if u32::from(rec.EventType) != KEY_EVENT {
+                continue;
+            }
+            let key = unsafe { rec.Event.KeyEvent };
+            if key.bKeyDown == 0 {
+                continue;
+            }
+            let ch_u16 = unsafe { key.uChar.UnicodeChar };
+            if ch_u16 == 0 {
+                continue;
+            }
+            let Some(ch) = char::from_u32(u32::from(ch_u16)) else {
+                continue;
+            };
+            let repeat = key.wRepeatCount.max(1);
+            for _ in 0..repeat {
+                let mut more = parser.push(ch);
+                if more.contains(&Response::Status) {
+                    more.retain(|r| !matches!(r, Response::Status));
+                    responses.append(&mut more);
+                    break 'probe;
+                }
+                responses.append(&mut more);
+            }
+        }
+    }
+
+    drop(guard);
+
+    let picker = picker_from_probe_responses(&responses, iterm2_hint_from_env());
+    tracing::info!(
+        protocol = ?picker.protocol_type(),
+        font_size = ?picker.font_size(),
+        responses = ?responses,
+        "Windows terminal graphics probe finished"
+    );
+    Some(picker)
 }
 
 /// Below this the image is noise, not art.
@@ -55,6 +340,10 @@ impl ArtCache {
     /// a list does not re-download every cover.
     pub const MAX_ROWS: usize = 128;
 
+    /// Cap failed URL sets so long offline sessions cannot leak unbounded memory
+    /// or poison cover fetches forever.
+    pub const MAX_FAILED: usize = 512;
+
     pub fn len(&self) -> usize {
         self.images.len()
     }
@@ -87,9 +376,28 @@ impl ArtCache {
             tracing::info!("tmux detected, using halfblocks without probing stdio");
             return Self::with_picker(Some(Picker::halfblocks()));
         }
+        #[cfg(windows)]
+        {
+            if is_legacy_windows_console() {
+                tracing::info!("legacy Windows console detected, using halfblocks without probing");
+                return Self::with_picker(Some(Picker::halfblocks()));
+            }
+            if let Some(picker) = probe_windows_terminal() {
+                return Self::with_picker(Some(picker));
+            }
+            tracing::info!(
+                "Windows terminal console probe unavailable; falling back to halfblocks"
+            );
+            Self::with_picker(Some(Picker::halfblocks()))
+        }
+        #[cfg(not(windows))]
         match Picker::from_query_stdio() {
             Ok(picker) => {
-                tracing::info!(protocol = ?picker.protocol_type(), "album art enabled");
+                tracing::info!(
+                    protocol = ?picker.protocol_type(),
+                    font_size = ?picker.font_size(),
+                    "album art enabled"
+                );
                 Self::with_picker(Some(picker))
             }
             Err(e) => {
@@ -122,6 +430,21 @@ impl ArtCache {
         self.picker.is_some()
     }
 
+    /// Rows needed for a 1:1 square cover image inside `width_cols` terminal
+    /// columns, using the detected cell pixel aspect ratio (falling back to 1:2).
+    pub fn square_art_height(&self, width_cols: u16) -> u16 {
+        let (fw, fh) = self
+            .picker
+            .as_ref()
+            .map(|p| {
+                let fs = p.font_size();
+                (u32::from(fs.width).max(1), u32::from(fs.height).max(1))
+            })
+            .unwrap_or((10, 20));
+        let px_w = u32::from(width_cols) * fw;
+        px_w.div_ceil(fh).max(1) as u16
+    }
+
     pub fn get(&self, url: &str) -> Option<&StatefulProtocol> {
         self.images.get(url)
     }
@@ -144,7 +467,16 @@ impl ArtCache {
 
     pub fn mark_failed(&mut self, url: &str) {
         self.in_flight.remove(url);
+        if self.failed.len() >= Self::MAX_FAILED {
+            self.failed.clear();
+        }
         self.failed.insert(url.to_owned());
+    }
+
+    /// Clear cached failure markers (e.g., when transitioning back online).
+    pub fn clear_failed(&mut self) {
+        self.failed.clear();
+        self.row_failed.clear();
     }
 
     /// Mark a row cover as just drawn, so eviction drops the least recently
@@ -152,6 +484,9 @@ impl ArtCache {
     /// while the user scrolls back up through it.
     fn touch_row(&mut self, url: &str) {
         if !self.rows.contains_key(url) {
+            return;
+        }
+        if self.row_order.back().is_some_and(|back| back == url) {
             return;
         }
         if let Some(pos) = self.row_order.iter().position(|u| u == url)
@@ -175,6 +510,9 @@ impl ArtCache {
 
     pub fn mark_row_failed(&mut self, url: &str) {
         self.row_in_flight.remove(url);
+        if self.row_failed.len() >= Self::MAX_FAILED {
+            self.row_failed.clear();
+        }
         self.row_failed.insert(url.to_owned());
     }
 
@@ -236,12 +574,14 @@ pub fn draw(f: &mut Frame, area: Rect, url: Option<&str>, art: &mut ArtCache) {
 }
 
 /// A list-row cover is four columns wide, never 600px. Fitting it inside 96px
-/// keeps a screenful of covers down to kilobytes without visible blur.
-fn downscale_for_rows(image: image::DynamicImage) -> image::DynamicImage {
-    image.thumbnail(
-        crate::widgets::row::ROW_ART_PX,
-        crate::widgets::row::ROW_ART_PX,
-    )
+/// keeps a screenful of covers down to kilobytes without visible blur. Skips
+/// rescaling if the caller already downscaled it off the UI thread.
+pub fn downscale_for_rows(image: image::DynamicImage) -> image::DynamicImage {
+    let px = crate::widgets::row::ROW_ART_PX;
+    if image.width() <= px && image.height() <= px {
+        return image;
+    }
+    image.thumbnail(px, px)
 }
 
 /// Draw one list row's cover, or nothing at all. Deliberately bypasses
@@ -539,5 +879,56 @@ mod tests {
             c.get_row("r1").is_none(),
             "the least recently drawn cover is the one to drop"
         );
+    }
+
+    #[test]
+    fn windows_terminal_da1_and_cell_size_selects_sixel() {
+        let mut parser = Parser::new();
+        let mut responses = Vec::new();
+        // Typical Windows Terminal 1.22+ response to DA1 + CSI 16 t + DSR.
+        for ch in "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42c\x1b[6;20;10t\x1b[0n".chars() {
+            responses.extend(parser.push(ch));
+        }
+        let picker = picker_from_probe_responses(&responses, false);
+        assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
+        let fs = picker.font_size();
+        assert_eq!((fs.width, fs.height), (10, 20));
+    }
+
+    #[test]
+    fn sixel_without_cell_size_uses_windows_terminal_virtual_cell_size() {
+        let picker = picker_from_probe_responses(&[Response::Sixel], false);
+        assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
+        let fs = picker.font_size();
+        assert_eq!((fs.width, fs.height), (10, 20));
+    }
+
+    #[test]
+    fn kitty_response_takes_priority_over_sixel() {
+        let picker = picker_from_probe_responses(
+            &[
+                Response::Kitty,
+                Response::Sixel,
+                Response::CellSize(Some((8, 16))),
+            ],
+            false,
+        );
+        assert_eq!(picker.protocol_type(), ProtocolType::Kitty);
+        let fs = picker.font_size();
+        assert_eq!((fs.width, fs.height), (8, 16));
+    }
+
+    #[test]
+    fn iterm2_hint_with_cell_size_selects_iterm2() {
+        let picker = picker_from_probe_responses(&[Response::CellSize(Some((9, 18)))], true);
+        assert_eq!(picker.protocol_type(), ProtocolType::Iterm2);
+        let fs = picker.font_size();
+        assert_eq!((fs.width, fs.height), (9, 18));
+    }
+
+    #[test]
+    fn terminal_without_graphics_falls_back_to_halfblocks() {
+        let picker = picker_from_probe_responses(&[Response::CellSize(Some((9, 18)))], false);
+        assert_eq!(picker.protocol_type(), ProtocolType::Halfblocks);
     }
 }

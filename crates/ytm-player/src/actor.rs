@@ -1,13 +1,25 @@
-//! The player actor: owns the Mpv handle on its own OS thread because
-//! `wait_event` blocks and must never touch the tokio runtime (NFR-2).
+//! The player actor: coordinates the queue, async cancellable `yt-dlp` stream
+//! resolution, bounded lookahead prefetch, gapless pre-buffering, and the
+//! pure-Rust `AudioEngine`.
 
-use crate::{
-    mpv_backend::MpvHandle, player::*, queue::Queue, resolver::StreamResolver,
-    storage::AudioStorageManager,
-};
-use std::sync::mpsc as std_mpsc;
-use tokio::sync::mpsc;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use ytm_core::{Track, TrackDuration, VideoId};
+
+use crate::audio_backend::{AudioEngine, AudioEvent, AudioSourceSpec, EndReason};
+use crate::player::*;
+use crate::queue::Queue;
+use crate::resolver::{ResolvedStream, StreamResolver};
+use crate::storage::AudioStorageManager;
+use crate::stream_spool::{VaultTarget, build_stream_client};
+
+/// Seconds before EOF at which gapless pre-buffering starts opening the next track.
+const GAPLESS_LEAD_SECS: u64 = 15;
 
 /// One retry per track, per FR-P6.
 #[derive(Default)]
@@ -29,83 +41,139 @@ impl RetryState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EndReason {
-    Eof,
-    Error,
-    Stop,
-    Quit,
+/// Startup tuning options for the player actor.
+#[derive(Debug, Clone)]
+pub struct PlayerOptions {
+    pub volume: u8,
+    pub normalize: bool,
+    pub gapless: bool,
+    pub cookie_header_file: Option<PathBuf>,
+    pub storage: Option<AudioStorageManager>,
 }
 
-/// `EndFileReason` is a `c_uint` alias in libmpv2 6.0.0, not a Rust enum, so
-/// this maps by value. Anything unrecognized is treated as an error rather than
-/// a clean finish — guessing "clean" would silently skip a track.
-pub fn map_end_reason(reason: libmpv2::EndFileReason) -> EndReason {
-    use libmpv2_sys::{
-        mpv_end_file_reason_MPV_END_FILE_REASON_EOF as EOF,
-        mpv_end_file_reason_MPV_END_FILE_REASON_QUIT as QUIT,
-        mpv_end_file_reason_MPV_END_FILE_REASON_STOP as STOP,
-    };
-    match reason {
-        r if r == EOF => EndReason::Eof,
-        r if r == STOP => EndReason::Stop,
-        r if r == QUIT => EndReason::Quit,
-        _ => EndReason::Error,
+impl Default for PlayerOptions {
+    fn default() -> Self {
+        Self {
+            volume: 70,
+            normalize: true,
+            gapless: true,
+            cookie_header_file: None,
+            storage: None,
+        }
     }
 }
 
 /// Handle held by the event loop. Never blocks.
-pub struct MpvPlayer {
-    tx: std_mpsc::Sender<PlayerCommand>,
+pub struct AudioPlayer {
+    tx: mpsc::UnboundedSender<PlayerCommand>,
 }
 
-impl Player for MpvPlayer {
+/// Backwards-compatible alias for callers expecting `MpvPlayer`.
+pub type MpvPlayer = AudioPlayer;
+
+impl Player for AudioPlayer {
     fn send(&self, cmd: PlayerCommand) -> Result<(), PlayerError> {
         self.tx.send(cmd).map_err(|_| PlayerError::ActorGone)
     }
 }
 
-/// Start the actor thread. Returns the handle plus the event stream to select on.
+/// Start the actor with default options (normalize=true, gapless=true).
 pub fn spawn_player(
     volume: u8,
-    cookie_header_file: Option<std::path::PathBuf>,
+    cookie_header_file: Option<PathBuf>,
     storage: Option<AudioStorageManager>,
-) -> Result<(MpvPlayer, mpsc::UnboundedReceiver<PlayerEvent>), PlayerError> {
-    // Probe before spawning so a missing libmpv is a clean startup error.
-    let handle = MpvHandle::new()?;
-    handle.set_volume(volume)?;
+) -> Result<(AudioPlayer, mpsc::UnboundedReceiver<PlayerEvent>), PlayerError> {
+    spawn_player_with_options(PlayerOptions {
+        volume,
+        cookie_header_file,
+        storage,
+        ..Default::default()
+    })
+}
 
-    let (cmd_tx, cmd_rx) = std_mpsc::channel::<PlayerCommand>();
+/// Start the actor thread with explicit options. Probes the audio output device
+/// before returning so an unavailable device fails cleanly at startup.
+pub fn spawn_player_with_options(
+    opts: PlayerOptions,
+) -> Result<(AudioPlayer, mpsc::UnboundedReceiver<PlayerEvent>), PlayerError> {
+    let (audio_ev_tx, audio_ev_rx) = mpsc::unbounded_channel::<AudioEvent>();
+    let engine = AudioEngine::new(audio_ev_tx)?;
+    engine.set_volume(opts.volume);
+    engine.set_normalize(opts.normalize);
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<PlayerCommand>();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<PlayerEvent>();
 
     std::thread::Builder::new()
         .name("ytm-player".into())
-        .spawn(move || run_actor(handle, cmd_rx, ev_tx, volume, cookie_header_file, storage))
-        .map_err(|e| PlayerError::MpvUnavailable(e.to_string()))?;
+        .spawn(move || run_actor_thread(engine, audio_ev_rx, cmd_rx, ev_tx, opts))
+        .map_err(|e| PlayerError::AudioUnavailable(e.to_string()))?;
 
-    Ok((MpvPlayer { tx: cmd_tx }, ev_rx))
+    Ok((AudioPlayer { tx: cmd_tx }, ev_rx))
 }
 
-/// Everything the actor owns. Grouped so the helpers take one argument rather
-/// than ten.
+/// Internal result sent back when an async resolve task finishes.
+enum ResolveOutcome {
+    Primary {
+        gen_id: u64,
+        video_id: VideoId,
+        result: Result<ResolvedStream, String>,
+    },
+    Gapless {
+        for_gen: u64,
+        next_gen: u64,
+        next_track: Track,
+        result: Result<ResolvedStream, String>,
+    },
+    GaplessLocal {
+        for_gen: u64,
+        next_gen: u64,
+        next_track: Track,
+        path: PathBuf,
+        loudness_db: Option<f32>,
+    },
+}
+
 struct Actor {
-    mpv: MpvHandle,
-    rt: tokio::runtime::Runtime,
-    resolver: StreamResolver,
+    engine: AudioEngine,
+    rt_handle: tokio::runtime::Handle,
+    stream_client: reqwest::Client,
+    resolver: Arc<StreamResolver>,
     storage: Option<AudioStorageManager>,
-    active_prefetches: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<VideoId>>>,
+    prefetch_tx: Option<watch::Sender<Vec<VideoId>>>,
     queue: Queue,
     retry: RetryState,
     state: PlaybackState,
+    /// Preserves a Pause issued while the track is still `Loading`.
+    want_paused: bool,
     volume: u8,
-    /// Volume before muting, so unmute restores it rather than guessing.
     muted_at: Option<u8>,
+    gapless: bool,
+    /// Monotonic load generation ID — every `play_track` bumps this so stale
+    /// resolves or `AudioEvent`s from previous tracks are silently discarded.
+    active_gen: Arc<AtomicU64>,
+    /// Local path loaded for `active_gen`, if any (so corrupt cache files can be
+    /// evicted on retry instead of reloaded twice).
+    active_local_path: Option<PathBuf>,
+    /// In-flight primary resolve handle; aborted immediately on Skip/PlayNow/Stop.
+    resolve_task: Option<JoinHandle<()>>,
+    /// In-flight gapless preload resolve handle.
+    gapless_task: Option<JoinHandle<()>>,
+    /// The `(gen_id, track)` already preloaded into `AudioEngine` for gapless swap.
+    preloaded_next: Option<(u64, Track)>,
+    /// Guard so we only trigger gapless preload once per playing track.
+    gapless_requested_for: Option<u64>,
+    /// Guard so we only emit `QueueNearlyEnded` once per track generation.
+    autoplay_requested_for: Option<u64>,
+    /// Set when the queue finishes naturally so an arriving `AppendAutoplay`
+    /// starts playing immediately.
+    awaiting_autoplay: bool,
+    resolve_tx: mpsc::UnboundedSender<ResolveOutcome>,
     events: mpsc::UnboundedSender<PlayerEvent>,
 }
 
 impl Actor {
     fn emit(&self, e: PlayerEvent) {
-        // A closed receiver means the UI is gone; the loop will exit on Shutdown.
         let _ = self.events.send(e);
     }
 
@@ -123,154 +191,416 @@ impl Actor {
         });
     }
 
-    /// Resolve and load a track. Blocking `block_on` is correct here — this is
-    /// the actor's own thread, not the runtime (NFR-2).
+    fn next_gen(&self) -> u64 {
+        self.active_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.active_gen.load(Ordering::Acquire)
+    }
+
+    fn cancel_in_flight(&mut self) {
+        if let Some(h) = self.resolve_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.gapless_task.take() {
+            h.abort();
+        }
+        self.preloaded_next = None;
+        self.gapless_requested_for = None;
+        self.engine.clear_preload();
+    }
+
     fn play_track(&mut self, track: &Track) {
         self.play_track_with_pref(track, None);
     }
 
     fn play_track_with_pref(&mut self, track: &Track, pref: Option<bool>) {
+        self.cancel_in_flight();
+        self.awaiting_autoplay = false;
+        self.want_paused = false;
+        self.active_local_path = None;
+        self.autoplay_requested_for = None;
+
+        let gen_id = self.next_gen();
         self.emit(PlayerEvent::TrackChanged(Some(track.clone())));
         self.set_state(PlaybackState::Loading);
 
-        let mut local_path = self
+        // Local download / vault cache hit plays instantly with zero yt-dlp call!
+        if let Some(path) = self
             .storage
             .as_ref()
-            .and_then(|s| s.find_local_audio(&track.video_id));
-
-        // If not in local storage yet, check if it's currently being prefetched in the background.
-        if local_path.is_none() {
-            let is_prefetching = match self.active_prefetches.lock() {
-                Ok(g) => g.contains(&track.video_id),
-                Err(p) => p.into_inner().contains(&track.video_id),
-            };
-
-            if is_prefetching {
-                let start_wait = std::time::Instant::now();
-                while start_wait.elapsed().as_millis() < 250 {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                    let still_active = match self.active_prefetches.lock() {
-                        Ok(g) => g.contains(&track.video_id),
-                        Err(p) => p.into_inner().contains(&track.video_id),
-                    };
-                    if !still_active {
-                        break;
+            .and_then(|s| s.find_local_audio(&track.video_id))
+        {
+            let loudness_db = self
+                .storage
+                .as_ref()
+                .and_then(|s| s.cached_loudness(&track.video_id))
+                .or_else(|| self.resolver.cached_loudness(&track.video_id));
+            if loudness_db.is_none()
+                && let Some(storage) = self.storage.clone()
+            {
+                // Populate loudness cache asynchronously for subsequent/offline plays
+                // without delaying local playback startup.
+                let resolver = Arc::clone(&self.resolver);
+                let vid = track.video_id.clone();
+                self.rt_handle.spawn(async move {
+                    if let Some(lufs) = resolver.fetch_loudness_lufs(&vid).await {
+                        storage.save_loudness(&vid, lufs);
                     }
-                }
-                local_path = self
-                    .storage
-                    .as_ref()
-                    .and_then(|s| s.find_local_audio(&track.video_id));
+                });
             }
-        }
-
-        if let Some(path) = local_path {
-            if let Err(e) = self.mpv.load(path.to_str().unwrap_or_default()) {
+            self.active_local_path = Some(path.clone());
+            self.engine.set_pause(false);
+            if let Err(e) = self
+                .engine
+                .load(gen_id, AudioSourceSpec::LocalFile(path), loudness_db)
+            {
                 self.emit(PlayerEvent::Error(e.to_string()));
                 self.set_state(PlaybackState::Stopped);
             }
         } else {
-            match self.rt.block_on(
-                self.resolver
-                    .resolve_with_auth_preference(&track.video_id, pref),
-            ) {
-                Ok(url) => {
-                    if let Err(e) = self.mpv.load(&url) {
-                        self.emit(PlayerEvent::Error(e.to_string()));
-                        self.set_state(PlaybackState::Stopped);
-                    }
-                }
-                Err(e) => {
-                    self.emit(PlayerEvent::Error(e.to_string()));
-                    self.set_state(PlaybackState::Stopped);
-                }
-            }
+            // Spawn async cancellable resolution so Pause/Skip/Volume stay 100% responsive.
+            let resolver = Arc::clone(&self.resolver);
+            let video_id = track.video_id.clone();
+            let tx = self.resolve_tx.clone();
+            let handle = self.rt_handle.spawn(async move {
+                let res = resolver
+                    .resolve_stream_with_auth_preference(&video_id, pref)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(ResolveOutcome::Primary {
+                    gen_id,
+                    video_id,
+                    result: res,
+                });
+            });
+            self.resolve_task = Some(handle);
         }
 
         self.trigger_lookahead_prefetch();
+        self.maybe_request_autoplay(gen_id, track);
     }
 
-    fn trigger_lookahead_prefetch(&mut self) {
+    fn maybe_request_autoplay(&mut self, gen_id: u64, track: &Track) {
+        if self.queue.is_on_last_track() && self.autoplay_requested_for != Some(gen_id) {
+            self.autoplay_requested_for = Some(gen_id);
+            self.emit(PlayerEvent::QueueNearlyEnded(track.video_id.clone()));
+        }
+    }
+
+    fn trigger_lookahead_prefetch(&self) {
         let Some(storage) = self.storage.as_ref() else {
+            return;
+        };
+        let Some(tx) = self.prefetch_tx.as_ref() else {
             return;
         };
         let count = storage.prefetch_count();
         if count == 0 {
             return;
         }
+        let upcoming = self.queue.upcoming_ids(count);
+        let _ = tx.send(upcoming);
+    }
 
-        let Some(current_idx) = self.queue.current_index() else {
+    fn maybe_preload_gapless(&mut self) {
+        if !self.gapless || self.state != PlaybackState::Playing {
+            return;
+        }
+        let cur_gen = self.current_gen();
+        if self.gapless_requested_for == Some(cur_gen) {
+            return;
+        }
+        let Some(next_track) = self.queue.peek_next().cloned() else {
             return;
         };
 
-        let tracks = self.queue.tracks();
-        let upcoming: Vec<VideoId> = tracks
-            .iter()
-            .skip(current_idx + 1)
-            .take(count)
-            .map(|t| t.video_id.clone())
-            .collect();
-
-        if upcoming.is_empty() {
+        let pos = self.engine.position().unwrap_or(0);
+        let dur = self
+            .engine
+            .duration()
+            .or_else(|| self.queue.current().map(|t| t.duration.as_secs()))
+            .unwrap_or(0);
+        if dur == 0 || pos + GAPLESS_LEAD_SECS < dur {
             return;
         }
 
-        let cookie_jar = self.resolver.cookie_jar();
-        for id in upcoming {
-            if storage.find_local_audio(&id).is_some() {
-                continue;
+        self.gapless_requested_for = Some(cur_gen);
+        let next_gen = cur_gen.wrapping_add(1_000_000);
+
+        if let Some(path) = self
+            .storage
+            .as_ref()
+            .and_then(|s| s.find_local_audio(&next_track.video_id))
+        {
+            let cached_lufs = self
+                .storage
+                .as_ref()
+                .and_then(|s| s.cached_loudness(&next_track.video_id))
+                .or_else(|| self.resolver.cached_loudness(&next_track.video_id));
+            if cached_lufs.is_some() {
+                if self
+                    .engine
+                    .preload_next(next_gen, AudioSourceSpec::LocalFile(path), cached_lufs)
+                    .is_ok()
+                {
+                    self.preloaded_next = Some((next_gen, next_track));
+                }
+            } else {
+                // We have ~15s before EOF: fetch track loudness asynchronously before preloading.
+                let resolver = Arc::clone(&self.resolver);
+                let tx = self.resolve_tx.clone();
+                let vid = next_track.video_id.clone();
+                let handle = self.rt_handle.spawn(async move {
+                    let loudness_db = resolver.fetch_loudness_lufs(&vid).await;
+                    let _ = tx.send(ResolveOutcome::GaplessLocal {
+                        for_gen: cur_gen,
+                        next_gen,
+                        next_track,
+                        path,
+                        loudness_db,
+                    });
+                });
+                self.gapless_task = Some(handle);
             }
+            return;
+        }
 
-            let mut active = match self.active_prefetches.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            if active.contains(&id) {
-                continue;
-            }
-            active.insert(id.clone());
-            drop(active);
+        let resolver = Arc::clone(&self.resolver);
+        let tx = self.resolve_tx.clone();
+        let vid = next_track.video_id.clone();
+        let handle = self.rt_handle.spawn(async move {
+            let res = resolver
+                .resolve_stream(&vid)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ResolveOutcome::Gapless {
+                for_gen: cur_gen,
+                next_gen,
+                next_track,
+                result: res,
+            });
+        });
+        self.gapless_task = Some(handle);
+    }
 
-            let active_set = std::sync::Arc::clone(&self.active_prefetches);
-            let storage_clone = storage.clone();
-            let target_path = storage.cache_dir().join(format!("{}.opus", id.as_str()));
-            let cookie_jar_clone = cookie_jar.clone();
-
-            std::thread::Builder::new()
-                .name(format!("prefetch-{}", id.as_str()))
-                .spawn(move || {
-                    let _ = storage_clone.download_track_sync(
-                        &id,
-                        &target_path,
-                        cookie_jar_clone.as_deref(),
-                    );
-                    let _ = storage_clone.prune_cache();
-                    if let Ok(mut set) = active_set.lock() {
-                        set.remove(&id);
+    fn handle_resolve_outcome(&mut self, outcome: ResolveOutcome) {
+        match outcome {
+            ResolveOutcome::Primary {
+                gen_id,
+                video_id,
+                result,
+            } => {
+                if gen_id != self.current_gen() {
+                    return; // Stale resolve from a skipped track!
+                }
+                self.resolve_task = None;
+                match result {
+                    Ok(stream) => {
+                        if let Some(lufs) = stream.loudness_db
+                            && let Some(storage) = self.storage.as_ref()
+                        {
+                            storage.save_loudness(&video_id, lufs);
+                        }
+                        let loudness_db = stream.loudness_db.or_else(|| {
+                            self.storage
+                                .as_ref()
+                                .and_then(|s| s.cached_loudness(&video_id))
+                        });
+                        let vault = self.storage.as_ref().map(|s| VaultTarget {
+                            video_id,
+                            storage: s.clone(),
+                        });
+                        self.engine.set_pause(self.want_paused);
+                        let spec = AudioSourceSpec::RemoteUrl {
+                            url: stream.url,
+                            client: self.stream_client.clone(),
+                            vault,
+                            rt: self.rt_handle.clone(),
+                        };
+                        if let Err(e) = self.engine.load(gen_id, spec, loudness_db) {
+                            self.emit(PlayerEvent::Error(e.to_string()));
+                            self.set_state(PlaybackState::Stopped);
+                        }
                     }
-                })
-                .ok();
+                    Err(msg) => {
+                        self.emit(PlayerEvent::Error(msg));
+                        self.set_state(PlaybackState::Stopped);
+                    }
+                }
+            }
+            ResolveOutcome::Gapless {
+                for_gen,
+                next_gen,
+                next_track,
+                result,
+            } => {
+                self.gapless_task = None;
+                if for_gen != self.current_gen() {
+                    return;
+                }
+                if let Ok(stream) = result {
+                    if let Some(lufs) = stream.loudness_db
+                        && let Some(storage) = self.storage.as_ref()
+                    {
+                        storage.save_loudness(&next_track.video_id, lufs);
+                    }
+                    let loudness_db = stream.loudness_db.or_else(|| {
+                        self.storage
+                            .as_ref()
+                            .and_then(|s| s.cached_loudness(&next_track.video_id))
+                    });
+                    let vault = self.storage.as_ref().map(|s| VaultTarget {
+                        video_id: next_track.video_id.clone(),
+                        storage: s.clone(),
+                    });
+                    let spec = AudioSourceSpec::RemoteUrl {
+                        url: stream.url,
+                        client: self.stream_client.clone(),
+                        vault,
+                        rt: self.rt_handle.clone(),
+                    };
+                    if self
+                        .engine
+                        .preload_next(next_gen, spec, loudness_db)
+                        .is_ok()
+                    {
+                        self.preloaded_next = Some((next_gen, next_track));
+                    }
+                }
+            }
+            ResolveOutcome::GaplessLocal {
+                for_gen,
+                next_gen,
+                next_track,
+                path,
+                loudness_db,
+            } => {
+                self.gapless_task = None;
+                if for_gen != self.current_gen() {
+                    return;
+                }
+                if let Some(lufs) = loudness_db
+                    && let Some(storage) = self.storage.as_ref()
+                {
+                    storage.save_loudness(&next_track.video_id, lufs);
+                }
+                if self
+                    .engine
+                    .preload_next(next_gen, AudioSourceSpec::LocalFile(path), loudness_db)
+                    .is_ok()
+                {
+                    self.preloaded_next = Some((next_gen, next_track));
+                }
+            }
         }
     }
 
-    /// Re-resolve the current track after a stale URL, once (FR-P6).
-    fn retry_current(&mut self) {
+    fn handle_audio_event(&mut self, ev: AudioEvent) {
+        match ev {
+            AudioEvent::Loaded {
+                gen_id,
+                duration_secs,
+            } => {
+                if gen_id != self.current_gen() {
+                    return;
+                }
+                self.engine.set_pause(self.want_paused);
+                self.set_state(if self.want_paused {
+                    PlaybackState::Paused
+                } else {
+                    PlaybackState::Playing
+                });
+                let dur = duration_secs
+                    .or_else(|| self.queue.current().map(|t| t.duration.as_secs()))
+                    .unwrap_or(0);
+                self.emit(PlayerEvent::Progress {
+                    position: TrackDuration::from_secs(0),
+                    position_ms: 0,
+                    duration: TrackDuration::from_secs(dur),
+                });
+            }
+            AudioEvent::GaplessTransition {
+                from_gen,
+                to_gen,
+                duration_secs,
+            } => {
+                if from_gen != self.current_gen() {
+                    return;
+                }
+                let finished = self.queue.current().map(|t| t.video_id.clone());
+                if let Some(id) = finished {
+                    self.emit(PlayerEvent::TrackEnded(id));
+                }
+                // Sync active_gen to the preloaded track's generation ID.
+                self.active_gen.store(to_gen, Ordering::Release);
+                self.preloaded_next = None;
+                self.gapless_requested_for = None;
+                self.active_local_path = None;
+                self.retry.reset();
+
+                if let Some(next_t) = self.queue.advance().cloned() {
+                    self.emit_queue();
+                    self.emit(PlayerEvent::TrackChanged(Some(next_t.clone())));
+                    let dur = duration_secs.unwrap_or(next_t.duration.as_secs());
+                    self.emit(PlayerEvent::Progress {
+                        position: TrackDuration::from_secs(0),
+                        position_ms: 0,
+                        duration: TrackDuration::from_secs(dur),
+                    });
+                    self.trigger_lookahead_prefetch();
+                    self.maybe_request_autoplay(to_gen, &next_t);
+                }
+            }
+            AudioEvent::Ended { gen_id, reason } => {
+                if gen_id != self.current_gen() {
+                    return; // Stale end event from an earlier track!
+                }
+                let finished = self.queue.current().map(|t| t.video_id.clone());
+                match reason {
+                    EndReason::Eof => {
+                        if let Some(id) = finished {
+                            self.emit(PlayerEvent::TrackEnded(id));
+                        }
+                        self.advance_and_play_natural();
+                    }
+                    EndReason::Expired | EndReason::Error(_) => self.retry_current(reason),
+                    EndReason::Stop => {}
+                }
+            }
+        }
+    }
+
+    fn retry_current(&mut self, reason: EndReason) {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
         if self.retry.should_retry() {
+            // If we failed playing a corrupt local cache file (never touch permanent
+            // downloads!), remove the broken cache entry so retry streams fresh.
+            if let Some(local) = self.active_local_path.take()
+                && self.storage.as_ref().is_some_and(|s| s.is_in_cache(&local))
+            {
+                let _ = std::fs::remove_file(&local);
+            }
             let was_with_cookies = self.resolver.invalidate(&track.video_id);
             let alt_pref = was_with_cookies.map(|c| !c);
             self.play_track_with_pref(&track, alt_pref);
         } else {
-            self.emit(PlayerEvent::Error(
-                "this track's stream expired and could not be renewed".into(),
-            ));
+            let msg = match reason {
+                EndReason::Expired => {
+                    "this track's stream expired and could not be renewed".to_owned()
+                }
+                EndReason::Error(e) => format!("playback failed: {e}"),
+                _ => "this track could not be played".to_owned(),
+            };
+            self.emit(PlayerEvent::Error(msg));
             self.set_state(PlaybackState::Stopped);
         }
     }
 
-    fn advance_and_play(&mut self) {
+    fn advance_and_play_natural(&mut self) {
         self.retry.reset();
         match self.queue.advance().cloned() {
             Some(t) => {
@@ -278,7 +608,23 @@ impl Actor {
                 self.play_track(&t);
             }
             None => {
-                // Queue ran out — FR-P: report it rather than looping.
+                self.awaiting_autoplay = true;
+                self.set_state(PlaybackState::Stopped);
+                self.emit(PlayerEvent::TrackChanged(None));
+            }
+        }
+    }
+
+    fn advance_and_play_manual(&mut self) {
+        self.retry.reset();
+        match self.queue.advance_manual().cloned() {
+            Some(t) => {
+                self.emit_queue();
+                self.play_track(&t);
+            }
+            None => {
+                let _ = self.engine.stop();
+                self.cancel_in_flight();
                 self.set_state(PlaybackState::Stopped);
                 self.emit(PlayerEvent::TrackChanged(None));
             }
@@ -294,11 +640,8 @@ impl Actor {
     }
 
     fn set_volume(&mut self, v: u8) {
-        let v = clamp_volume(v as i64);
-        if let Err(e) = self.mpv.set_volume(v) {
-            self.emit(PlayerEvent::Error(e.to_string()));
-            return;
-        }
+        let v = clamp_volume(i64::from(v));
+        self.engine.set_volume(v);
         self.volume = v;
         self.muted_at = None;
         self.emit(PlayerEvent::VolumeChanged(v));
@@ -306,52 +649,69 @@ impl Actor {
 
     fn toggle_mute(&mut self) {
         match self.muted_at.take() {
-            // Unmute: restore what it was before.
             Some(prev) => {
-                if self.mpv.set_volume(prev).is_ok() {
-                    self.volume = prev;
-                    self.emit(PlayerEvent::VolumeChanged(prev));
-                }
+                self.engine.set_volume(prev);
+                self.volume = prev;
+                self.emit(PlayerEvent::VolumeChanged(prev));
             }
             None => {
                 let prev = self.volume;
-                if self.mpv.set_volume(0).is_ok() {
-                    self.muted_at = Some(prev);
-                    self.volume = 0;
-                    self.emit(PlayerEvent::VolumeChanged(0));
-                }
+                self.engine.set_volume(0);
+                self.muted_at = Some(prev);
+                self.volume = 0;
+                self.emit(PlayerEvent::VolumeChanged(0));
             }
         }
     }
 
     fn seek_relative(&mut self, delta: i64) {
-        let pos = self.mpv.position().unwrap_or(0) as i64;
-        let dur = self.mpv.duration().unwrap_or(0) as i64;
-        let target = apply_seek(pos, delta, dur);
-        if let Err(e) = self.mpv.seek_absolute(target as u64) {
-            self.emit(PlayerEvent::Error(e.to_string()));
+        if matches!(self.state, PlaybackState::Stopped | PlaybackState::Loading) {
+            return;
         }
+        let pos = self.engine.position().unwrap_or(0) as i64;
+        let dur = self
+            .engine
+            .duration()
+            .or_else(|| self.queue.current().map(|t| t.duration.as_secs()))
+            .unwrap_or(0) as i64;
+        let target = if dur > 0 {
+            apply_seek(pos, delta, dur)
+        } else {
+            (pos + delta).max(0)
+        };
+        let gen_id = self.current_gen();
+        if let Err(e) = self.engine.seek_absolute(gen_id, target as u64) {
+            self.emit(PlayerEvent::Error(e.to_string()));
+        } else {
+            self.emit(PlayerEvent::Progress {
+                position: TrackDuration::from_secs(target as u64),
+                position_ms: (target as u64).saturating_mul(1000),
+                duration: TrackDuration::from_secs(dur.max(0) as u64),
+            });
+        }
+    }
+
+    fn invalidate_preload_on_queue_change(&mut self) {
+        if let Some(h) = self.gapless_task.take() {
+            h.abort();
+        }
+        self.preloaded_next = None;
+        self.gapless_requested_for = None;
+        self.engine.clear_preload();
+        self.trigger_lookahead_prefetch();
     }
 
     fn handle(&mut self, cmd: PlayerCommand) {
         match cmd {
-            // Handled by the caller so the loop can return.
             PlayerCommand::Shutdown => {}
 
             PlayerCommand::PlayNow(t) => {
                 self.retry.reset();
-                self.queue.push_next(vec![t.clone()]);
-                // push_next inserts after current; step onto it.
-                if self.queue.len() > 1 {
-                    self.queue.advance();
-                }
+                let track = self.queue.push_next_and_select(t).clone();
                 self.emit_queue();
-                self.play_track(&t);
+                self.play_track(&track);
             }
 
-            // Play an entry that is already queued, rather than inserting a copy
-            // of it. Enter on a queue row went through `PlayNow`, which inserts,
-            // so replaying a finished track left two rows for the same song.
             PlayerCommand::JumpTo(idx) => {
                 self.retry.reset();
                 if let Some(t) = self.queue.jump_to(idx) {
@@ -361,37 +721,71 @@ impl Actor {
             }
 
             PlayerCommand::Pause => {
-                if self.mpv.set_pause(true).is_ok() {
+                if matches!(self.state, PlaybackState::Stopped) {
+                    return;
+                }
+                self.want_paused = true;
+                self.engine.set_pause(true);
+                if self.state == PlaybackState::Playing {
                     self.set_state(PlaybackState::Paused);
                 }
             }
             PlayerCommand::Resume => {
-                if self.mpv.set_pause(false).is_ok() {
+                if matches!(self.state, PlaybackState::Stopped) {
+                    return;
+                }
+                self.want_paused = false;
+                self.engine.set_pause(false);
+                if self.state == PlaybackState::Paused {
                     self.set_state(PlaybackState::Playing);
                 }
             }
-            PlayerCommand::TogglePause => {
-                let want_paused = self.state.is_active();
-                if self.mpv.set_pause(want_paused).is_ok() {
-                    self.set_state(if want_paused {
-                        PlaybackState::Paused
-                    } else {
-                        PlaybackState::Playing
-                    });
+            PlayerCommand::TogglePause => match self.state {
+                PlaybackState::Stopped => {}
+                PlaybackState::Loading => {
+                    self.want_paused = !self.want_paused;
+                    self.engine.set_pause(self.want_paused);
                 }
-            }
+                PlaybackState::Playing => {
+                    self.want_paused = true;
+                    self.engine.set_pause(true);
+                    self.set_state(PlaybackState::Paused);
+                }
+                PlaybackState::Paused => {
+                    self.want_paused = false;
+                    self.engine.set_pause(false);
+                    self.set_state(PlaybackState::Playing);
+                }
+            },
             PlayerCommand::Stop => {
-                let _ = self.mpv.stop();
+                self.cancel_in_flight();
+                self.awaiting_autoplay = false;
+                self.next_gen();
+                let _ = self.engine.stop();
                 self.set_state(PlaybackState::Stopped);
             }
 
-            PlayerCommand::Next => self.advance_and_play(),
+            PlayerCommand::Next => self.advance_and_play_manual(),
             PlayerCommand::Previous => self.play_previous(),
 
             PlayerCommand::SeekRelative(d) => self.seek_relative(d),
             PlayerCommand::SeekAbsolute(s) => {
-                if let Err(e) = self.mpv.seek_absolute(s) {
-                    self.emit(PlayerEvent::Error(e.to_string()));
+                if !matches!(self.state, PlaybackState::Stopped | PlaybackState::Loading) {
+                    let gen_id = self.current_gen();
+                    if let Err(e) = self.engine.seek_absolute(gen_id, s) {
+                        self.emit(PlayerEvent::Error(e.to_string()));
+                    } else {
+                        let dur = self
+                            .engine
+                            .duration()
+                            .or_else(|| self.queue.current().map(|t| t.duration.as_secs()))
+                            .unwrap_or(0);
+                        self.emit(PlayerEvent::Progress {
+                            position: TrackDuration::from_secs(s),
+                            position_ms: s.saturating_mul(1000),
+                            duration: TrackDuration::from_secs(dur),
+                        });
+                    }
                 }
             }
 
@@ -402,21 +796,32 @@ impl Actor {
                 self.queue.set_shuffle(on);
                 self.emit(PlayerEvent::ShuffleChanged(on));
                 self.emit_queue();
+                self.invalidate_preload_on_queue_change();
             }
             PlayerCommand::SetRepeat(m) => {
                 self.queue.set_repeat(m);
                 self.emit(PlayerEvent::RepeatChanged(m));
+                self.invalidate_preload_on_queue_change();
+            }
+            PlayerCommand::SetNormalize(on) => {
+                self.engine.set_normalize(on);
+            }
+            PlayerCommand::SetGapless(on) => {
+                self.gapless = on;
+                if !on {
+                    self.invalidate_preload_on_queue_change();
+                }
             }
 
             PlayerCommand::EnqueueBack(ts) => {
                 let was_empty = self.queue.is_empty();
                 self.queue.push_back(ts);
                 self.emit_queue();
-                // Nothing was playing, so start.
                 if let Some(t) = self.queue.current().cloned().filter(|_| was_empty) {
+                    self.retry.reset();
                     self.play_track(&t);
                 } else {
-                    self.trigger_lookahead_prefetch();
+                    self.invalidate_preload_on_queue_change();
                 }
             }
             PlayerCommand::EnqueueNext(ts) => {
@@ -424,34 +829,80 @@ impl Actor {
                 self.queue.push_next(ts);
                 self.emit_queue();
                 if let Some(t) = self.queue.current().cloned().filter(|_| was_empty) {
+                    self.retry.reset();
                     self.play_track(&t);
                 } else {
-                    self.trigger_lookahead_prefetch();
+                    self.invalidate_preload_on_queue_change();
+                }
+            }
+            PlayerCommand::AppendAutoplay(ts) => {
+                if ts.is_empty() {
+                    return;
+                }
+                let prev_len = self.queue.len();
+                self.queue.push_back(ts);
+                self.emit_queue();
+                if self.awaiting_autoplay && self.state == PlaybackState::Stopped {
+                    self.awaiting_autoplay = false;
+                    if let Some(t) = self.queue.jump_to(prev_len) {
+                        self.retry.reset();
+                        self.emit_queue();
+                        self.play_track(&t);
+                    }
+                } else {
+                    self.invalidate_preload_on_queue_change();
                 }
             }
             PlayerCommand::RemoveFromQueue(i) => {
                 let was_current = self.queue.current_index() == Some(i);
                 self.queue.remove(i);
                 self.emit_queue();
-                // Removing what is playing must change what is playing.
                 if was_current {
+                    self.retry.reset();
                     match self.queue.current().cloned() {
                         Some(t) => self.play_track(&t),
                         None => {
-                            let _ = self.mpv.stop();
+                            self.cancel_in_flight();
+                            self.next_gen();
+                            let _ = self.engine.stop();
                             self.set_state(PlaybackState::Stopped);
                             self.emit(PlayerEvent::TrackChanged(None));
                         }
                     }
+                } else {
+                    self.invalidate_preload_on_queue_change();
+                }
+            }
+            PlayerCommand::RemoveManyFromQueue(indices) => {
+                let was_current = self.queue.remove_many(&indices);
+                self.emit_queue();
+                if was_current {
+                    self.retry.reset();
+                    match self.queue.current().cloned() {
+                        Some(t) => self.play_track(&t),
+                        None => {
+                            self.cancel_in_flight();
+                            self.next_gen();
+                            let _ = self.engine.stop();
+                            self.set_state(PlaybackState::Stopped);
+                            self.emit(PlayerEvent::TrackChanged(None));
+                        }
+                    }
+                } else {
+                    self.invalidate_preload_on_queue_change();
                 }
             }
             PlayerCommand::MoveInQueue { from, to } => {
                 self.queue.move_item(from, to);
                 self.emit_queue();
+                self.invalidate_preload_on_queue_change();
             }
             PlayerCommand::ClearQueue => {
+                self.cancel_in_flight();
+                self.awaiting_autoplay = false;
+                self.next_gen();
                 self.queue.clear();
-                let _ = self.mpv.stop();
+                let _ = self.engine.stop();
                 self.set_state(PlaybackState::Stopped);
                 self.emit(PlayerEvent::TrackChanged(None));
                 self.emit_queue();
@@ -460,15 +911,52 @@ impl Actor {
     }
 }
 
-fn run_actor(
-    mpv: MpvHandle,
-    cmds: std_mpsc::Receiver<PlayerCommand>,
-    events: mpsc::UnboundedSender<PlayerEvent>,
-    volume: u8,
-    cookie_header_file: Option<std::path::PathBuf>,
-    storage: Option<AudioStorageManager>,
+/// Bounded single-worker lookahead prefetch loop. Never spawns unbounded OS
+/// threads, skips already-cached tracks, and exits cleanly when `watch` closes.
+fn spawn_prefetch_worker(
+    storage: AudioStorageManager,
+    resolver: Arc<StreamResolver>,
+    mut rx: watch::Receiver<Vec<VideoId>>,
+    rt: &tokio::runtime::Handle,
 ) {
-    // The actor thread needs its own small runtime for the async resolver.
+    rt.spawn(async move {
+        loop {
+            if rx.changed().await.is_err() {
+                break;
+            }
+            let targets = rx.borrow_and_update().clone();
+            for id in targets {
+                if rx.has_changed().unwrap_or(true) {
+                    break;
+                }
+                if storage.cached_loudness(&id).is_none()
+                    && let Some(lufs) = resolver.fetch_loudness_lufs(&id).await
+                {
+                    storage.save_loudness(&id, lufs);
+                }
+                if storage.find_local_audio(&id).is_some() {
+                    continue;
+                }
+                let st = storage.clone();
+                let jar = resolver.cookie_jar();
+                let vid = id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = st.download_track_to_dir(&vid, st.cache_dir(), jar.as_deref());
+                    let _ = st.prune_cache();
+                })
+                .await;
+            }
+        }
+    });
+}
+
+fn run_actor_thread(
+    engine: AudioEngine,
+    mut audio_events: mpsc::UnboundedReceiver<AudioEvent>,
+    mut cmds: mpsc::UnboundedReceiver<PlayerCommand>,
+    events: mpsc::UnboundedSender<PlayerEvent>,
+    opts: PlayerOptions,
+) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -480,111 +968,125 @@ fn run_actor(
         }
     };
 
-    let mut actor = Actor {
-        mpv,
-        rt,
-        resolver: {
-            // YouTube refuses anonymous stream requests ("Sign in to confirm
-            // you're not a bot"), so yt-dlp needs the same cookies the API uses.
+    rt.block_on(async move {
+        let resolver = Arc::new({
             let r = StreamResolver::new();
-            if let Some(path) = cookie_header_file.as_deref() {
+            if let Some(path) = opts.cookie_header_file.as_deref() {
                 r.use_cookie_header_file(path);
             }
             r
-        },
-        storage,
-        active_prefetches: std::sync::Arc::new(std::sync::Mutex::new(
-            std::collections::HashSet::new(),
-        )),
-        queue: Queue::default(),
-        retry: RetryState::default(),
-        state: PlaybackState::Stopped,
-        volume,
-        muted_at: None,
-        events,
-    };
+        });
+        let prefetch_tx = opts.storage.as_ref().map(|st| {
+            let (tx, rx) = watch::channel(Vec::new());
+            spawn_prefetch_worker(
+                st.clone(),
+                Arc::clone(&resolver),
+                rx,
+                &tokio::runtime::Handle::current(),
+            );
+            tx
+        });
 
-    let mut last_progress = std::time::Instant::now();
+        let (resolve_tx, mut resolve_rx) = mpsc::unbounded_channel::<ResolveOutcome>();
+        let mut actor = Actor {
+            engine,
+            rt_handle: tokio::runtime::Handle::current(),
+            stream_client: build_stream_client(),
+            resolver,
+            storage: opts.storage,
+            prefetch_tx,
+            queue: Queue::default(),
+            retry: RetryState::default(),
+            state: PlaybackState::Stopped,
+            want_paused: false,
+            volume: opts.volume,
+            muted_at: None,
+            gapless: opts.gapless,
+            active_gen: Arc::new(AtomicU64::new(0)),
+            active_local_path: None,
+            resolve_task: None,
+            gapless_task: None,
+            preloaded_next: None,
+            gapless_requested_for: None,
+            autoplay_requested_for: None,
+            awaiting_autoplay: false,
+            resolve_tx,
+            events,
+        };
 
-    loop {
-        // 1. Drain pending commands without blocking.
+        let mut progress_tick = tokio::time::interval(Duration::from_millis(80));
+        progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
-            match cmds.try_recv() {
-                Ok(PlayerCommand::Shutdown) => {
-                    let _ = actor.mpv.stop();
-                    return;
-                }
-                Ok(cmd) => actor.handle(cmd),
-                // The UI dropped its handle; nothing more can arrive.
-                Err(std_mpsc::TryRecvError::Disconnected) => {
-                    let _ = actor.mpv.stop();
-                    return;
-                }
-                Err(std_mpsc::TryRecvError::Empty) => break,
-            }
-        }
+            tokio::select! {
+                biased;
 
-        // 2. Pump mpv events with a short timeout so commands stay responsive.
-        //    Borrow-scoped: `ev` borrows from mpv, so decide here and act after.
-        let mut ended: Option<EndReason> = None;
-        let mut loaded = false;
-        let mut first = true;
-        while let Some(res) = actor.mpv.poll_event(if first { 0.1 } else { 0.0 }) {
-            first = false;
-            match res {
-                Ok(ev) => {
-                    use libmpv2::events::Event as E;
-                    match ev {
-                        E::EndFile(reason) => ended = Some(map_end_reason(reason)),
-                        E::FileLoaded => loaded = true,
-                        _ => {}
+                cmd = cmds.recv() => {
+                    match cmd {
+                        Some(PlayerCommand::Shutdown) | None => {
+                            actor.cancel_in_flight();
+                            actor.engine.shutdown();
+                            return;
+                        }
+                        Some(c) => {
+                            actor.handle(c);
+                            // Coalesce burst commands (e.g. rapid skips) before next progress tick.
+                            while let Ok(next_c) = cmds.try_recv() {
+                                if matches!(next_c, PlayerCommand::Shutdown) {
+                                    actor.cancel_in_flight();
+                                    actor.engine.shutdown();
+                                    return;
+                                }
+                                actor.handle(next_c);
+                            }
+                        }
                     }
                 }
-                Err(_) => {
-                    ended = Some(EndReason::Error);
-                }
-            }
-        }
 
-        if loaded {
-            let _ = actor.mpv.set_pause(false);
-            actor.set_state(PlaybackState::Playing);
-        }
-        if let Some(reason) = ended {
-            let finished = actor.queue.current().map(|t| t.video_id.clone());
-            match reason {
-                EndReason::Eof => {
-                    if let Some(id) = finished {
-                        actor.emit(PlayerEvent::TrackEnded(id));
+                Some(ev) = audio_events.recv() => {
+                    actor.handle_audio_event(ev);
+                }
+
+                Some(outcome) = resolve_rx.recv() => {
+                    actor.handle_resolve_outcome(outcome);
+                }
+
+                _ = progress_tick.tick() => {
+                    if actor.state.is_active() {
+                        let pos_ms = actor.engine.position_ms().unwrap_or(0);
+                        let dur = actor
+                            .engine
+                            .duration()
+                            .or_else(|| actor.queue.current().map(|t| t.duration.as_secs()))
+                            .unwrap_or(0);
+                        actor.emit(PlayerEvent::Progress {
+                            position: TrackDuration::from_secs(pos_ms / 1000),
+                            position_ms: pos_ms,
+                            duration: TrackDuration::from_secs(dur),
+                        });
+                        actor.maybe_preload_gapless();
                     }
-                    actor.advance_and_play();
                 }
-                // A stale stream URL surfaces here as an error, not as a log
-                // line: libmpv2 6.0.0 exposes no `request_log_messages`, so
-                // Event::LogMessage never arrives and cannot be the signal.
-                EndReason::Error => actor.retry_current(),
-                // Stop and Quit are our own doing; state is already set.
-                EndReason::Stop | EndReason::Quit => {}
             }
         }
-
-        // 3. Emit progress at ~4Hz (FR-P7).
-        if actor.state.is_active() && last_progress.elapsed().as_millis() >= 240 {
-            last_progress = std::time::Instant::now();
-            let position = TrackDuration::from_secs(actor.mpv.position().unwrap_or(0));
-            let duration = TrackDuration::from_secs(actor.mpv.duration().unwrap_or(0));
-            actor.emit(PlayerEvent::Progress { position, duration });
-        }
-    }
+    });
 }
+
+// Keep std_mpsc unused warning free cleanly by not importing it if unneeded.
+#[allow(dead_code)]
+fn _assert_send<T: Send>() {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn audio_player_is_send() {
+        _assert_send::<AudioPlayer>();
+    }
+
+    #[test]
     fn a_403_is_retried_exactly_once() {
-        // FR-P6: stale URL -> invalidate, re-resolve, retry once. Never loop.
         let mut r = RetryState::default();
         assert!(r.should_retry(), "first failure retries");
         assert!(!r.should_retry(), "second failure gives up");
@@ -599,312 +1101,79 @@ mod tests {
     }
 
     #[test]
-    fn libmpv_end_reasons_map_to_ours() {
-        // libmpv2 6.0.0 exposes EndFileReason as a c_uint alias with integer
-        // constants, not a Rust enum — so this mapping is by value and needs a
-        // test to stay honest.
-        use libmpv2_sys::{
-            mpv_end_file_reason_MPV_END_FILE_REASON_EOF as EOF,
-            mpv_end_file_reason_MPV_END_FILE_REASON_ERROR as ERROR,
-            mpv_end_file_reason_MPV_END_FILE_REASON_QUIT as QUIT,
-            mpv_end_file_reason_MPV_END_FILE_REASON_STOP as STOP,
-        };
-        assert_eq!(map_end_reason(EOF), EndReason::Eof);
-        assert_eq!(map_end_reason(STOP), EndReason::Stop);
-        assert_eq!(map_end_reason(QUIT), EndReason::Quit);
-        assert_eq!(map_end_reason(ERROR), EndReason::Error);
-        // REDIRECT (5) and anything unknown must not look like a clean finish,
-        // or the queue would advance and silently skip a track.
-        assert_eq!(map_end_reason(5), EndReason::Error);
-        assert_eq!(map_end_reason(99), EndReason::Error);
+    fn play_now_advances_under_repeat_one() {
+        let mut q = Queue::default();
+        q.push_back(vec![Track::stub("v1", "One"), Track::stub("v2", "Two")]);
+        q.set_repeat(RepeatMode::One);
+        let picked = q.push_next_and_select(Track::stub("v3", "Three")).clone();
+        assert_eq!(picked.video_id.as_str(), "v3");
+        assert_eq!(q.current().unwrap().video_id.as_str(), "v3");
     }
 
     #[test]
-    fn play_track_loads_local_file_without_network_resolve() {
-        use ytm_core::VideoId;
-
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("ytm-actor-test-{}", nanos));
-        let dl_dir = tmp.join("dl");
-        std::fs::create_dir_all(&dl_dir).unwrap();
-
-        let id = VideoId::from("local_track");
-        let file = dl_dir.join("local_track.opus");
-        std::fs::write(&file, b"test audio").unwrap();
-
-        let storage = crate::storage::AudioStorageManager::new(dl_dir, tmp.join("cache"), 1024);
-        assert_eq!(storage.find_local_audio(&id), Some(file));
-
-        let _ = std::fs::remove_dir_all(&tmp);
+    fn manual_next_skips_past_repeat_one() {
+        let mut q = Queue::default();
+        q.push_back(vec![Track::stub("v1", "One"), Track::stub("v2", "Two")]);
+        q.set_repeat(RepeatMode::One);
+        assert_eq!(q.advance().unwrap().video_id.as_str(), "v1");
+        assert_eq!(q.advance_manual().unwrap().video_id.as_str(), "v2");
     }
 
     #[test]
-    fn prefetch_skips_existing_tracks_and_fetches_upcoming() {
-        use ytm_core::VideoId;
-
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("ytm-actor-prefetch-{}", nanos));
-        let dl_dir = tmp.join("dl");
-        let cache_dir = tmp.join("cache");
-        std::fs::create_dir_all(&dl_dir).unwrap();
-        std::fs::create_dir_all(&cache_dir).unwrap();
-
-        let id1 = VideoId::from("t1");
-        let id2 = VideoId::from("t2");
-        let f1 = dl_dir.join("t1.opus");
-        std::fs::write(&f1, b"opus").unwrap();
-
-        let storage = crate::storage::AudioStorageManager::new(dl_dir, cache_dir, 1024);
-        assert!(storage.find_local_audio(&id1).is_some());
-        assert!(storage.find_local_audio(&id2).is_none());
-
-        let _ = std::fs::remove_dir_all(&tmp);
+    fn push_back_shuffles_when_shuffle_was_enabled_on_empty_queue() {
+        let mut q = Queue::default();
+        q.set_shuffle(true);
+        let input: Vec<Track> = (0..30)
+            .map(|i| Track::stub(&format!("v{i}"), &format!("Track {i}")))
+            .collect();
+        q.push_back(input.clone());
+        assert_eq!(q.len(), 30);
+        // Disable shuffle restores the exact original insertion order.
+        q.set_shuffle(false);
+        let ids: Vec<&str> = q.tracks().iter().map(|t| t.video_id.as_str()).collect();
+        let expected: Vec<String> = (0..30).map(|i| format!("v{i}")).collect();
+        let exp_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_eq!(ids, exp_refs);
     }
 
     #[test]
-    fn play_track_waits_for_active_prefetch_to_complete() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("ytm-actor-wait-test-{}", nanos));
-        let dl_dir = tmp.join("dl");
-        let cache_dir = tmp.join("cache");
-        std::fs::create_dir_all(&dl_dir).unwrap();
-        std::fs::create_dir_all(&cache_dir).unwrap();
-
-        let storage = crate::storage::AudioStorageManager::new(dl_dir, cache_dir.clone(), 1024);
-        let id = VideoId::from("prefetch_track");
-        let active_set =
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-        active_set.lock().unwrap().insert(id.clone());
-
-        let active_clone = std::sync::Arc::clone(&active_set);
-        let cache_file = cache_dir.join("prefetch_track.opus");
-        let id_clone = id.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            std::fs::write(&cache_file, b"test opus content").unwrap();
-            active_clone.lock().unwrap().remove(&id_clone);
-        });
-
-        let mut local_path = storage.find_local_audio(&id);
-        if local_path.is_none() {
-            let is_prefetching = active_set.lock().unwrap().contains(&id);
-            if is_prefetching {
-                let start_wait = std::time::Instant::now();
-                while start_wait.elapsed().as_secs() < 5 {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    if !active_set.lock().unwrap().contains(&id) {
-                        break;
-                    }
-                }
-                local_path = storage.find_local_audio(&id);
-            }
-        }
-
-        assert!(
-            local_path.is_some(),
-            "local_path should be found after prefetch finishes"
-        );
-        let _ = std::fs::remove_dir_all(&tmp);
+    fn clear_preserves_shuffle_mode_for_future_enqueues() {
+        let mut q = Queue::default();
+        q.set_shuffle(true);
+        q.push_back(vec![Track::stub("v1", "One")]);
+        q.clear();
+        q.push_back(vec![Track::stub("a", "A"), Track::stub("b", "B")]);
+        q.set_shuffle(false);
+        let ids: Vec<&str> = q.tracks().iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b"]);
     }
 
-    #[tokio::test]
-    #[ignore = "reproduction test"]
-    async fn natural_track_transition_to_uncached_track() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("ytm-actor-repro-{}", nanos));
-        let dl_dir = tmp.join("dl");
-        let cache_dir = tmp.join("cache");
-        std::fs::create_dir_all(&dl_dir).unwrap();
-        std::fs::create_dir_all(&cache_dir).unwrap();
-
-        // Create t1.wav (0.2s)
-        let t1_path = cache_dir.join("t1.opus");
-        std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "anullsrc=r=44100:cl=mono",
-                "-t",
-                "0.2",
-                t1_path.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-
-        let storage = crate::storage::AudioStorageManager::new(dl_dir, cache_dir, 1024);
-        let (player, mut ev_rx) = spawn_player(100, None, Some(storage)).unwrap();
-
-        let track1 = Track::stub("t1", "Track 1 (short)");
-        let track2 = Track::stub("BJM-Gs0taqA", "Track 2 (Janiye - uncached)");
-
-        player
-            .send(PlayerCommand::EnqueueBack(vec![track1, track2]))
-            .unwrap();
-
-        let start = std::time::Instant::now();
-        let mut current_track: Option<Track> = None;
-        let mut got_track2_playing = false;
-        while start.elapsed().as_secs() < 25 {
-            match tokio::time::timeout(std::time::Duration::from_millis(500), ev_rx.recv()).await {
-                Ok(Some(ev)) => match &ev {
-                    PlayerEvent::TrackChanged(t) => current_track = t.clone(),
-                    PlayerEvent::StateChanged(PlaybackState::Playing) => {
-                        if let Some(t) = &current_track
-                            && t.video_id.as_str() == "BJM-Gs0taqA"
-                        {
-                            got_track2_playing = true;
-                            break;
-                        }
-                    }
-                    _ => {}
-                },
-                Ok(None) => break,
-                Err(_) => {}
-            }
-        }
-
-        let _ = player.send(PlayerCommand::Shutdown);
-        let _ = std::fs::remove_dir_all(&tmp);
-        assert!(
-            got_track2_playing,
-            "Expected track 2 (BJM-Gs0taqA) to reach Playing state"
-        );
+    #[test]
+    fn remove_many_drops_all_requested_indices_in_one_batch() {
+        let mut q = Queue::default();
+        q.push_back(vec![
+            Track::stub("v0", "0"),
+            Track::stub("v1", "1"),
+            Track::stub("v2", "2"),
+            Track::stub("v3", "3"),
+        ]);
+        let hit_current = q.remove_many(&[1, 3]);
+        assert!(!hit_current);
+        let ids: Vec<&str> = q.tracks().iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["v0", "v2"]);
     }
 
-    #[tokio::test]
-    #[ignore = "reproduction test without prefetch"]
-    async fn natural_track_transition_without_prefetch() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("ytm-actor-repro-noprefetch-{}", nanos));
-        let dl_dir = tmp.join("dl");
-        let cache_dir = tmp.join("cache");
-        std::fs::create_dir_all(&dl_dir).unwrap();
-        std::fs::create_dir_all(&cache_dir).unwrap();
-
-        // Create t1.opus (0.2s)
-        let t1_path = cache_dir.join("t1.opus");
-        std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "anullsrc=r=44100:cl=mono",
-                "-t",
-                "0.2",
-                t1_path.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-
-        let storage = crate::storage::AudioStorageManager::new(dl_dir, cache_dir, 1024)
-            .with_prefetch_count(0);
-        let (player, mut ev_rx) = spawn_player(100, None, Some(storage)).unwrap();
-
-        let track1 = Track::stub("t1", "Track 1 (short)");
-        let track2 = Track::stub("BJM-Gs0taqA", "Track 2 (Janiye - uncached)");
-
-        player
-            .send(PlayerCommand::EnqueueBack(vec![track1, track2]))
-            .unwrap();
-
-        let start = std::time::Instant::now();
-        let mut current_track: Option<Track> = None;
-        let mut got_track2_playing = false;
-        while start.elapsed().as_secs() < 25 {
-            match tokio::time::timeout(std::time::Duration::from_millis(500), ev_rx.recv()).await {
-                Ok(Some(ev)) => match &ev {
-                    PlayerEvent::TrackChanged(t) => current_track = t.clone(),
-                    PlayerEvent::StateChanged(PlaybackState::Playing) => {
-                        if let Some(t) = &current_track
-                            && t.video_id.as_str() == "BJM-Gs0taqA"
-                        {
-                            got_track2_playing = true;
-                            break;
-                        }
-                    }
-                    _ => {}
-                },
-                Ok(None) => break,
-                Err(_) => {}
-            }
-        }
-
-        let _ = player.send(PlayerCommand::Shutdown);
-        let _ = std::fs::remove_dir_all(&tmp);
-        assert!(
-            got_track2_playing,
-            "Expected track 2 (BJM-Gs0taqA) to reach Playing state"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "tests playback of online track with user cookie configuration"]
-    async fn plays_online_track_with_cookie_auth_configured() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("ytm-actor-cookie-test-{}", nanos));
-        let dl_dir = tmp.join("dl");
-        let cache_dir = tmp.join("cache");
-        std::fs::create_dir_all(&dl_dir).unwrap();
-        std::fs::create_dir_all(&cache_dir).unwrap();
-
-        let storage = crate::storage::AudioStorageManager::new(dl_dir, cache_dir, 1024)
-            .with_prefetch_count(0);
-        let cookie_file = std::path::PathBuf::from("/home/pranab/.config/ytm-tui/cookies.txt");
-        let cookie_opt = if cookie_file.exists() {
-            Some(cookie_file)
-        } else {
-            None
-        };
-        let (player, mut ev_rx) = spawn_player(100, cookie_opt, Some(storage)).unwrap();
-
-        let track = Track::stub("0CN73wWv3Sc", "Love Me (ORIGINAL)");
-        player.send(PlayerCommand::PlayNow(track)).unwrap();
-
-        let start = std::time::Instant::now();
-        let mut got_playing = false;
-        let mut got_error = None;
-        while start.elapsed().as_secs() < 12 {
-            match tokio::time::timeout(std::time::Duration::from_millis(500), ev_rx.recv()).await {
-                Ok(Some(ev)) => match &ev {
-                    PlayerEvent::StateChanged(PlaybackState::Playing) => {
-                        got_playing = true;
-                        break;
-                    }
-                    PlayerEvent::Error(err) => {
-                        got_error = Some(err.clone());
-                        break;
-                    }
-                    _ => {}
-                },
-                Ok(None) => break,
-                Err(_) => {}
-            }
-        }
-
-        let _ = player.send(PlayerCommand::Shutdown);
-        let _ = std::fs::remove_dir_all(&tmp);
-        assert!(got_error.is_none(), "Got error: {:?}", got_error);
-        assert!(got_playing, "Expected track to reach Playing state");
+    #[test]
+    fn upcoming_ids_wraps_under_repeat_all() {
+        let mut q = Queue::default();
+        q.push_back(vec![
+            Track::stub("v0", "0"),
+            Track::stub("v1", "1"),
+            Track::stub("v2", "2"),
+        ]);
+        q.set_repeat(RepeatMode::All);
+        q.jump_to(2);
+        let owned = q.upcoming_ids(2);
+        assert_eq!(owned, vec![VideoId::from("v0"), VideoId::from("v1")]);
     }
 }

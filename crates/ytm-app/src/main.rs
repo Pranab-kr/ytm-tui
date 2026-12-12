@@ -28,14 +28,31 @@ impl TerminalGuard {
     /// own text selection.
     pub fn new(mouse: bool) -> io::Result<Self> {
         enable_raw_mode()?;
-        let mut out = io::stdout();
-        execute!(out, EnterAlternateScreen, crossterm::cursor::Hide)?;
-        if mouse {
-            execute!(out, EnableMouseCapture)?;
+        let setup = (|| -> io::Result<Self> {
+            let mut out = io::stdout();
+            execute!(
+                out,
+                EnterAlternateScreen,
+                crossterm::cursor::Hide,
+                crossterm::terminal::SetTitle("ytm-tui")
+            )?;
+            if mouse {
+                execute!(out, EnableMouseCapture)?;
+            }
+            Ok(Self {
+                terminal: Terminal::new(CrosstermBackend::new(out))?,
+            })
+        })();
+        if setup.is_err() {
+            restore_terminal();
         }
-        Ok(Self {
-            terminal: Terminal::new(CrosstermBackend::new(out))?,
-        })
+        setup
+    }
+
+    /// Enable terminal mouse capture after any stdio graphics probe finishes so
+    /// stray mouse motion sequences cannot interleave with capability replies.
+    pub fn enable_mouse(&mut self) -> io::Result<()> {
+        execute!(self.terminal.backend_mut(), EnableMouseCapture)
     }
 }
 
@@ -248,11 +265,13 @@ fn is_section_header(line: &str) -> bool {
 }
 
 /// The key a line defines, commented out or not — which is what separates a
-/// documented default from prose.
+/// documented default from prose. Requires `=` so plain comment prose is never
+/// mistaken for a TOML key.
 fn toml_key_of(line: &str) -> Option<&str> {
     let t = line.trim();
     let t = t.strip_prefix('#').map_or(t, str::trim_start);
-    let k = t.split('=').next()?.trim();
+    let (k, _) = t.split_once('=')?;
+    let k = k.trim();
     (!k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(k)
 }
 
@@ -412,6 +431,7 @@ fn top_up(path: &std::path::Path) -> color_eyre::Result<()> {
         return Ok(());
     }
 
+    let uses_crlf = text.contains("\r\n");
     let mut topped = text;
     for (name, entries) in &g.partial {
         if let Some(t) = insert_into_section(&topped, name, entries) {
@@ -435,6 +455,9 @@ fn top_up(path: &std::path::Path) -> color_eyre::Result<()> {
         println!("\nsome settings are missing from this file, but adding them would not");
         println!("parse. config.example.toml in the repo lists them all.");
         return Ok(());
+    }
+    if uses_crlf {
+        topped = topped.replace("\r\n", "\n").replace('\n', "\r\n");
     }
     std::fs::write(path, &topped)?;
 
@@ -498,10 +521,10 @@ fn run_config(path_override: Option<&std::path::Path>, no_edit: bool) -> color_e
         return Ok(());
     };
 
-    let mut parts = editor.split_whitespace();
-    let bin = parts.next().unwrap_or("vi");
+    let parts = app_loop::parse_command_line(&editor);
+    let bin = parts.first().map(String::as_str).unwrap_or("vi");
     let status = std::process::Command::new(bin)
-        .args(parts)
+        .args(parts.get(1..).unwrap_or(&[]))
         .arg(&path)
         .status()?;
     if !status.success() {
@@ -535,8 +558,37 @@ fn run_cache_clear() -> color_eyre::Result<()> {
     Ok(())
 }
 
+/// True on Windows when `ytm-tui.exe` was double-clicked from Explorer (this
+/// process is the sole process attached to a fresh console window).
+#[cfg(windows)]
+fn launched_from_explorer() -> bool {
+    let mut pids = [0u32; 2];
+    let count = unsafe {
+        windows_sys::Win32::System::Console::GetConsoleProcessList(
+            pids.as_mut_ptr(),
+            pids.len() as u32,
+        )
+    };
+    count == 1
+}
+
 #[tokio::main]
 async fn main() -> color_eyre::Result<()> {
+    let res = run_main().await;
+    #[cfg(windows)]
+    if let Err(ref e) = res
+        && launched_from_explorer()
+    {
+        eprintln!("\nytm-tui could not start:\n  {e:?}\n");
+        eprint!("Press Enter to close...");
+        let _ = io::Write::flush(&mut io::stderr());
+        let mut buf = String::new();
+        let _ = io::stdin().read_line(&mut buf);
+    }
+    res
+}
+
+async fn run_main() -> color_eyre::Result<()> {
     use clap::Parser;
     color_eyre::install()?;
     // Held for the process lifetime; dropping it loses buffered log lines.
@@ -602,9 +654,9 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
     // the source's handshake returns.
     let guest = guest_startup(&cfg);
 
-    // Fails cleanly here rather than mid-frame if libmpv is missing. yt-dlp gets the
-    // same cookie file the API uses, or YouTube bot-checks every stream request. A
-    // guest has none to give and runs bare, which works unless the IP is checked.
+    // Pure-Rust audio engine (symphonia + cpal): no external mpv library needed.
+    // yt-dlp gets the same cookie file the API uses, or YouTube bot-checks every
+    // stream request. A guest has none to give and runs bare.
     let cookie_path = if guest {
         None
     } else {
@@ -617,7 +669,13 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
     )
     .with_prefetch_count(cfg.storage.prefetch_count);
     let (player, player_events) =
-        ytm_player::actor::spawn_player(volume, cookie_path.clone(), Some(audio_storage.clone()))?;
+        ytm_player::actor::spawn_player_with_options(ytm_player::actor::PlayerOptions {
+            volume,
+            normalize: cfg.playback.normalize,
+            gapless: cfg.playback.gapless,
+            cookie_header_file: cookie_path.clone(),
+            storage: Some(audio_storage.clone()),
+        })?;
     apply_startup_shuffle(&player, cfg.playback.shuffle);
 
     // A guest cannot enter the account panes, so `ui.start_pane` would strand
@@ -631,6 +689,10 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
         volume,
         shuffle: cfg.playback.shuffle,
         guest,
+        lyrics: ytm_tui::app::LyricsPanel {
+            visible: cfg.ui.lyrics,
+            ..Default::default()
+        },
         // Playlists by default rather than Home: your own playlists are what
         // most sessions start from, and Home costs a multi-page fetch before the
         // first useful frame. `ui.start_pane` changes it.
@@ -670,11 +732,11 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
         );
     }
 
-    // The writer owns its connection: `rusqlite::Connection` is `Send` but not
-    // `Sync`, so the loop cannot share one. A second reader handle is what WAL mode
-    // is for, and a failure here costs only the preload, not the writes.
-    let cache_reader = if cache.is_some() && !guest {
-        match ytm_core::cache::Cache::open(&cache_path) {
+    // Open a dedicated read-only SQLite connection so readers never contend with
+    // the writer thread or fail on Windows file locks. Enabled in guest mode too
+    // so the Downloads pane refreshes live after new offline downloads.
+    let cache_reader = if cache.is_some() {
+        match ytm_core::cache::Cache::open_read_only(&cache_path) {
             Ok(c) => Some(c),
             Err(e) => {
                 tracing::warn!(error = %e, "no cache reader; playlists will load blank");
@@ -689,7 +751,9 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
     let cache_writer = cache.map(app_loop::spawn_cache_writer);
 
     install_panic_hook();
-    let mut guard = TerminalGuard::new(cfg.ui.mouse)?;
+    // Defer mouse capture until after `ArtCache::detect()` so mouse-motion VT
+    // events cannot interleave with the terminal graphics capability query.
+    let mut guard = TerminalGuard::new(false)?;
 
     // The cached frame goes up before anything touches the network (NFR-1): building
     // the source awaits a cookie round trip, which put a blank terminal on screen for
@@ -718,6 +782,9 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
     } else {
         ytm_tui::widgets::art::ArtCache::disabled()
     };
+    if cfg.ui.mouse {
+        guard.enable_mouse()?;
+    }
 
     // Optional by design: no bus means no media keys and nothing else changes.
     let (media_tx, media_keys) = tokio::sync::mpsc::unbounded_channel();
@@ -726,22 +793,17 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
     // NOT awaited here — see `app_loop::run`'s `source_fut` parameter.
     let source_fut = build_source_or_guest(&cfg);
     let theme_file = cfg.ui.theme_file.as_deref().map(config::expand_tilde);
-    let custom_theme = if theme_name == "custom" {
-        Some(theme)
-    } else if let Some(path) = &theme_file {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| ytm_tui::theme::Theme::from_toml_str(&t).ok())
-    } else {
-        None
-    };
+    let custom_theme = (theme_name == "custom").then_some(theme);
     let auto_reload_theme = cfg.ui.auto_reload_theme;
     // Persistent cover storage. Cheap to construct: the directory is created on
     // the first write and indexed lazily on the first read, so a launch with
     // album art disabled pays nothing.
     let disk_art = art_disk::DiskArtCache::with_limit(
         config::paths::cache_dir().join("art"),
-        cfg.storage.art_cache_size_mb * 1024 * 1024,
+        cfg.storage
+            .art_cache_size_mb
+            .saturating_mul(1024)
+            .saturating_mul(1024),
     );
     let result = app_loop::run(
         &mut guard.terminal,
@@ -751,24 +813,28 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
         player_events,
         keymap,
         theme,
-        cfg.ui.tick_ms,
-        cfg.behaviour.clone(),
-        // The empty-library hint is about an expired cookie, so it only applies
-        // when there was a cookie to expire.
-        cfg.auth.kind == config::AuthKind::Cookie && !guest,
         cache_reader,
         cache_writer,
         art,
         disk_art,
         media,
         media_keys,
-        cfg.config_path.clone(),
-        theme_name,
-        custom_theme,
-        theme_file,
-        auto_reload_theme,
-        Some(audio_storage),
-        cookie_path,
+        app_loop::RunOptions {
+            tick_ms: cfg.ui.tick_ms,
+            behaviour: cfg.behaviour.clone(),
+            // The empty-library hint is about an expired cookie, so it only applies
+            // when there was a cookie to expire.
+            cookie_auth: cfg.auth.kind == config::AuthKind::Cookie && !guest,
+            mouse_enabled: cfg.ui.mouse,
+            autoplay: cfg.playback.autoplay,
+            config_path: cfg.config_path.clone(),
+            theme_name,
+            custom_theme,
+            theme_file,
+            auto_reload_theme,
+            storage: Some(audio_storage),
+            cookie_file: cookie_path,
+        },
     )
     .await;
 

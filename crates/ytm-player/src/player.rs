@@ -1,4 +1,4 @@
-//! The Player seam. The TUI speaks only these types — never libmpv2.
+//! The Player seam. The TUI speaks only these types — never the audio backend.
 
 use ytm_core::{Track, TrackDuration, VideoId};
 
@@ -63,12 +63,17 @@ pub enum PlayerCommand {
     ToggleMute,
     SetShuffle(bool),
     SetRepeat(RepeatMode),
+    SetNormalize(bool),
+    SetGapless(bool),
     EnqueueBack(Vec<Track>),
     EnqueueNext(Vec<Track>),
+    /// Append radio/autoplay tracks without restarting an already-playing track,
+    /// or immediately begin playing if the queue had just finished.
+    AppendAutoplay(Vec<Track>),
     RemoveFromQueue(usize),
-    /// Play the entry already at this index (FR-Q1). Distinct from `PlayNow`, which
-    /// *inserts*: Enter on a queue row went through `PlayNow`, so replaying a
-    /// finished track pushed a second copy in beside the first.
+    /// Batch removal (descending or arbitrary indices) emitting one QueueChanged.
+    RemoveManyFromQueue(Vec<usize>),
+    /// Play the entry already at this index (FR-Q1).
     JumpTo(usize),
     MoveInQueue {
         from: usize,
@@ -84,9 +89,10 @@ pub enum PlayerEvent {
     StateChanged(PlaybackState),
     /// Now-playing changed. `None` means the queue ran out.
     TrackChanged(Option<Track>),
-    /// Emitted at least 4x/second while playing (FR-P7).
+    /// Emitted at ~12.5Hz while playing so synced lyrics track audio smoothly.
     Progress {
         position: TrackDuration,
+        position_ms: u64,
         duration: TrackDuration,
     },
     VolumeChanged(u8),
@@ -96,13 +102,16 @@ pub enum PlayerEvent {
         tracks: Vec<Track>,
         current: Option<usize>,
     },
+    /// Emitted when playing the final track in the queue with RepeatMode::Off
+    /// so the app can fetch Radio / Autoplay recommendations proactively.
+    QueueNearlyEnded(VideoId),
     /// Human-readable; goes straight into a toast (NFR-9).
     Error(String),
     /// The current track finished naturally.
     TrackEnded(VideoId),
 }
 
-/// Implemented by `MpvPlayer` and `MockPlayer`. Commands are fire-and-forget;
+/// Implemented by `AudioPlayer` and `MockPlayer`. Commands are fire-and-forget;
 /// everything observable comes back as a `PlayerEvent`.
 pub trait Player: Send {
     fn send(&self, cmd: PlayerCommand) -> Result<(), PlayerError>;
@@ -112,8 +121,10 @@ pub trait Player: Send {
 pub enum PlayerError {
     #[error("the audio player stopped responding")]
     ActorGone,
-    #[error("mpv is not available: {0} — install libmpv to play audio")]
-    MpvUnavailable(String),
+    #[error(
+        "audio playback is not available: {0} — check that an audio output device is connected"
+    )]
+    AudioUnavailable(String),
 }
 
 #[cfg(test)]
@@ -122,7 +133,6 @@ mod tests {
 
     #[test]
     fn repeat_mode_cycles_off_one_all() {
-        // FR-P5: one key cycles through the three modes in this order.
         assert_eq!(RepeatMode::Off.next(), RepeatMode::One);
         assert_eq!(RepeatMode::One.next(), RepeatMode::All);
         assert_eq!(RepeatMode::All.next(), RepeatMode::Off);
@@ -148,5 +158,11 @@ mod tests {
         assert_eq!(apply_seek(10, -30, 200), 0);
         assert_eq!(apply_seek(100, 30, 200), 130);
         assert_eq!(apply_seek(190, 30, 200), 200, "clamps to duration");
+    }
+
+    #[test]
+    fn unavailable_audio_produces_an_actionable_hint() {
+        let e = PlayerError::AudioUnavailable("no device".into());
+        assert!(e.to_string().contains("audio output device"), "got: {e}");
     }
 }

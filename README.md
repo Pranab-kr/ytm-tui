@@ -1,48 +1,58 @@
 # ytm-tui
 
-YouTube Music client for the terminal, written in Rust. Audio plays through `mpv`.
+YouTube Music client for the terminal, written in Rust — runs natively on **Linux** and **Windows** with a built-in pure-Rust audio engine (no `mpv` required).
 
-Browse Home, playlists, liked songs, albums and artists. Search tracks, manage the queue, and play music from the keyboard.
+Browse Home, playlists, liked songs, albums and artists. Search tracks, manage the queue, view live synced lyrics, and play music from the keyboard.
 
 ## Features
 
-- Home recommendations, playlists, liked songs, albums, artists and online search.
-- Download songs with `d`, or pre-cache the queue lookahead so the next track does not wait on a download.
-- Vim and arrow navigation: `j`/`k` or arrows, `g`/`G`, Ctrl+d/u, visual range selection with `V`, and `1` through `8` to switch tabs.
-- Queue controls: reorder tracks, play next, append with `a`, and clear.
-- Album art in graphics-capable terminals such as Kitty, Sixel and iTerm2. Six themes: tokyonight, gruvbox, nord, dracula, dawn and paper.
-- `ytm-tui` caches cover art on disk, up to 128 MiB by default with least-recently-used eviction. Repeat visits and later launches read from the cache instead of downloading the image again.
-- Media keys and MPRIS desktop integration.
+- **Pure-Rust audio engine** (`symphonia` + `symphonia-opus` + `cpal` + lock-free `rtrb`): single standalone binary with zero `mpv` / DLL dependencies on Linux and Windows.
+- **Stream-into-cache ("Vault") + gapless playback**: streamed audio saves straight into your LRU cache as it plays, and the next queued track pre-buffers before EOF for zero-gap transitions.
+- **Loudness normalization (`-14 LUFS`)**: automatic gentle volume leveling across quiet and loud tracks (`playback.normalize`).
+- **Live synced lyrics (`y`)**: time-synced LRC lyrics from LRCLIB highlighted live against playback position, with scrolling and plain-lyrics fallback.
+- **Adaptive theme (`theme = "adaptive"`)**: dynamically tints the UI accent and selection highlight from the playing track's album art, alongside six built-in themes (`tokyonight`, `gruvbox`, `nord`, `dracula`, `dawn`, `paper`).
+- **Radio / Autoplay (`playback.autoplay`)**: automatically queues YouTube Music's "Up Next" radio tracks when the queue runs out.
+- Home recommendations, playlists (including >100-track continuations), liked songs, albums, artists, online search, and offline downloads (`d`).
+- Vim and arrow navigation (`j`/`k`, `g`/`G`, Ctrl+d/u, visual selection `V`, `1`–`8` tabs) plus mouse scroll/click support.
+- Album art in Kitty, Sixel, iTerm2, and Windows Terminal (with automatic safe halfblock fallback) backed by a 128 MiB persistent disk cache.
+- OS media keys and now-playing integration (**MPRIS** on Linux, **Windows SMTC** on Windows 10/11).
 - Guest mode without an account, or sign in with cookies to reach your library.
 
 ## Installation
 
 ### Prerequisites
 
-`ytm-tui` needs `mpv` for audio playback and `yt-dlp` for streaming and downloads.
+`ytm-tui` has a built-in pure-Rust audio engine — **no `mpv` needed**. The only runtime dependency is `yt-dlp` for extracting YouTube stream URLs and offline downloads.
 
-- Arch, Manjaro, CachyOS and EndeavourOS:
-    ```bash
-    sudo pacman -S mpv yt-dlp
+- **Windows (Native)**:
+    ```powershell
+    winget install yt-dlp.yt-dlp
     ```
-- Debian and Ubuntu:
+- **Arch, Manjaro, CachyOS and EndeavourOS**:
     ```bash
-    sudo apt update && sudo apt install mpv yt-dlp
+    sudo pacman -S yt-dlp
     ```
-- Fedora:
+- **Debian and Ubuntu**:
     ```bash
-    sudo dnf install mpv yt-dlp
+    sudo apt update && sudo apt install yt-dlp
     ```
-- macOS with Homebrew:
+- **Fedora**:
     ```bash
-    brew install mpv yt-dlp
+    sudo dnf install yt-dlp
     ```
-- Windows: run inside WSL2 with Ubuntu:
+- **macOS with Homebrew**:
     ```bash
-    sudo apt update && sudo apt install mpv yt-dlp
+    brew install yt-dlp
     ```
 
 ### 1. Install `ytm-tui`
+
+#### Windows (Native Installer or Portable `.exe`)
+
+1. Open the [Releases](https://github.com/Pranab-kr/ytm-tui/releases) page.
+2. Either:
+   - Run **`ytm-tui-v0.3.2-x86_64-windows-setup.exe`** (per-user installer, no admin UAC prompt, adds Start Menu shortcut and optional `PATH` entry), **or**
+   - Download **`ytm-tui-v0.3.2-x86_64-windows.zip`**, extract `ytm-tui.exe`, and double-click it (opens in Windows Terminal / Console) or run `ytm-tui` from PowerShell / Windows Terminal.
 
 #### Arch Linux: pacman package
 
@@ -53,13 +63,13 @@ curl -fLO https://github.com/Pranab-kr/ytm-tui/releases/download/v0.3.2/ytm-tui-
 sudo pacman -U ytm-tui-bin-0.3.2-1-x86_64.pkg.tar.zst
 ```
 
-Adjust the version for the release you want, or download the `.pkg.tar.zst` from the [Releases](https://github.com/Pranab-kr/ytm-tui/releases) page and run `sudo pacman -U ytm-tui-bin-*.pkg.tar.zst`. `mpv` and `yt-dlp` are installed automatically as dependencies.
+Adjust the version for the release you want, or download the `.pkg.tar.zst` from the [Releases](https://github.com/Pranab-kr/ytm-tui/releases) page and run `sudo pacman -U ytm-tui-bin-*.pkg.tar.zst`. `yt-dlp` and `alsa-lib` are installed automatically as dependencies.
 
 The package is not on the AUR yet: `ytm-tui-bin` will be published there as soon as AUR account registration reopens. Until then, the command above is the same package.
 
-#### Download a pre-built binary
+#### Download a pre-built Linux binary
 
-For every other distribution, downloading a release is quicker than building from source.
+For every other Linux distribution, downloading a release is quicker than building from source.
 
 1. Open the [Releases](https://github.com/Pranab-kr/ytm-tui/releases) page.
 2. Download the archive for your platform, for example `ytm-tui-v0.3.2-x86_64-linux.tar.gz`.
@@ -73,14 +83,15 @@ For every other distribution, downloading a release is quicker than building fro
 
 #### Build from source
 
-With Rust installed, run:
+With Rust installed (on Linux, install `libasound2-dev` / `alsa-lib`; on Windows, MSVC build tools only):
 
 ```bash
 git clone https://github.com/Pranab-kr/ytm-tui.git
 cd ytm-tui
 cargo build --release
-cp target/release/ytm-tui ~/.local/bin/
 ```
+
+On Linux copy `target/release/ytm-tui` to `~/.local/bin/`; on Windows run `target\release\ytm-tui.exe` directly or package a zip/installer with `.\scripts\release-windows.ps1`.
 
 ### 2. Run
 
@@ -106,6 +117,7 @@ Export your YouTube Music session cookies once. They unlock your playlists, like
 4. Click the first request to `music.youtube.com`. Under Request Headers, copy the entire value of the `cookie:` header. It starts with something like `VISITOR_INFO1_LIVE=...; SAPISID=...`.
 5. Save that line to:
     - Linux: `~/.config/ytm-tui/cookies.txt`
+    - Windows: `%APPDATA%\ytm-tui\config\cookies.txt`
     - macOS: `~/Library/Application Support/ytm-tui/cookies.txt`
 6. Close the private window without logging out.
 7. Run `ytm-tui config` to generate a commented example `config.toml` and open it in your editor. Pass `--no-edit` to write the file without opening it. Set:
@@ -181,11 +193,12 @@ Press `?` inside the app to see the live list. Full table:
 
 ### Appearance and settings
 
-| Key | Action                      |
-| --- | --------------------------- |
-| `t` | Cycle color themes          |
-| `,` | Open the configuration file |
-| `?` | Show the help overlay       |
+| Key | Action                                            |
+| --- | ------------------------------------------------- |
+| `y` | Open or close the live synced lyrics overlay      |
+| `t` | Cycle color themes (including `adaptive`)         |
+| `,` | Open the configuration file (`$EDITOR` / Notepad) |
+| `?` | Show the help overlay                             |
 
 ## Offline music and downloads
 
