@@ -175,13 +175,6 @@ pub fn update(handle: &mut MediaHandle, s: &ytm_tui::app::AppState) {
 /// Returns `None` when the platform has no media-control bus — not an error. The
 /// handler runs on souvlaki's own thread, so it may only send: it has no access to
 /// `AppState`, which the event loop owns.
-#[cfg(test)]
-pub fn attach(tx: tokio::sync::mpsc::UnboundedSender<PlayerCommand>) -> Option<MediaHandle> {
-    attach_with_seek_step(tx, Arc::new(AtomicI64::new(5)))
-}
-
-/// Same as [`attach`], honoring a live-configurable seek step for OS media-key
-/// `Seek` events.
 pub fn attach_with_seek_step(
     tx: tokio::sync::mpsc::UnboundedSender<PlayerCommand>,
     seek_step_secs: Arc<AtomicI64>,
@@ -524,7 +517,7 @@ mod tests {
     #[test]
     fn windows_smtc_attaches_and_drops_cleanly() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let handle = attach(tx);
+        let handle = attach_with_seek_step(tx, Arc::new(AtomicI64::new(5)));
         // Should never panic; on interactive Windows desktops SMTC attaches cleanly.
         if let Some(mut h) = handle {
             let s = ytm_tui::app::AppState::default();
