@@ -33,14 +33,14 @@ if (-not $SkipChecks) {
     Write-Host "==> Quality gate (fmt, clippy, test)"
     cargo fmt --all -- --check
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    cargo clippy --all-targets --workspace -- -D warnings
+    cargo clippy --locked --all-targets --workspace -- -D warnings
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    cargo test --workspace
+    cargo test --locked --workspace
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 Write-Host "==> Building release binary (ytm-tui.exe)"
-cargo build --release
+cargo build --locked --release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> Packaging portable zip ($Name.zip)"
@@ -48,12 +48,12 @@ if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 Copy-Item "target\release\ytm-tui.exe" $StageDir
-Copy-Item "README.md", "config.example.toml", "LICENSE" $StageDir
+Copy-Item "README.md", "config.example.toml", "LICENSE", "THIRD_PARTY_NOTICES.txt" $StageDir
 
 @"
 ytm-tui v$Version — YouTube Music for the terminal (Native Windows)
 
-Zero mpv required: audio playback uses a built-in pure-Rust engine.
+Audio playback is built in. Press ? for shortcuts, y for lyrics and T for cover colors.
 
 Runtime requirement (not bundled):
   yt-dlp   stream extraction — install once with:
@@ -72,7 +72,10 @@ Config location on Windows:
 
 $ZipPath = Join-Path $DistDir "$Name.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-Compress-Archive -Path $StageDir -DestinationPath $ZipPath -CompressionLevel Optimal
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $StageDir, $ZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $true
+)
 Remove-Item -Recurse -Force $StageDir
 
 $ZipHash = (Get-FileHash -Algorithm SHA256 $ZipPath).Hash.ToLowerInvariant()

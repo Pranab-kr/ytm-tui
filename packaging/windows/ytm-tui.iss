@@ -2,7 +2,7 @@
 ; Built locally via scripts\release-windows.ps1 or automatically in GitHub Actions.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.2"
+  #define MyAppVersion "0.4.0"
 #endif
 
 #define MyAppName "ytm-tui"
@@ -47,6 +47,7 @@ Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignorev
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\config.example.toml"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"

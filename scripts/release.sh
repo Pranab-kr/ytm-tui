@@ -19,18 +19,18 @@ echo "==> gate"
 ./scripts/check.sh
 
 echo "==> building release"
-cargo build --release
+cargo build --release --locked
 
 echo "==> packaging ${NAME}"
 rm -rf "dist/${NAME}"
 mkdir -p "dist/${NAME}"
 cp target/release/ytm-tui "dist/${NAME}/"
-cp README.md config.example.toml LICENSE "dist/${NAME}/"
+cp README.md config.example.toml LICENSE THIRD_PARTY_NOTICES.txt "dist/${NAME}/"
 # Pure-Rust audio engine: only yt-dlp is required at runtime.
 cat > "dist/${NAME}/INSTALL.txt" <<'TXT'
 ytm-tui — YouTube Music in your terminal
 
-Zero mpv required: audio playback uses a built-in pure-Rust engine.
+Audio playback is built in. Press ? for shortcuts, y for lyrics and T for cover colors.
 
 Runtime requirement (not bundled):
   yt-dlp         stream resolution — keep it current, YouTube breaks it often
@@ -46,7 +46,7 @@ Install:
   ytm-tui playlists                 # check auth without the TUI
   ytm-tui                           # go
 
-Set up cookie auth first — see the "Authentication" section of README.md.
+Start as a guest or follow "Sign in" in README.md for your library.
 TXT
 
 tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"

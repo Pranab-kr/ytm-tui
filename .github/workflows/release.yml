@@ -5,9 +5,14 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Create a tag and release from main after both builds pass
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,36 +29,34 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev pkg-config
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Use the pinned Rust toolchain
+        run: rustup show active-toolchain
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Run checks & build release
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --all-targets --workspace -- -D warnings
-          cargo test --workspace
-          cargo build --release
+          ./scripts/check.sh
+          cargo build --locked --release
 
       - name: Package Linux tarball
         run: |
           VERSION=$(grep -m1 '^version' crates/ytm-app/Cargo.toml | cut -d'"' -f2)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "v$VERSION"; fi
+          test "$(target/release/ytm-tui --version)" = "ytm-tui $VERSION"
           NAME="ytm-tui-v${VERSION}-x86_64-linux"
           mkdir -p "dist/${NAME}"
-          cp target/release/ytm-tui README.md config.example.toml LICENSE "dist/${NAME}/"
+          cp target/release/ytm-tui README.md config.example.toml LICENSE THIRD_PARTY_NOTICES.txt "dist/${NAME}/"
           cat > "dist/${NAME}/INSTALL.txt" <<'TXT'
           ytm-tui — YouTube Music in your terminal
 
-          Zero mpv required: audio playback uses a built-in pure-Rust engine.
+          Audio playback is built in. Press ? for shortcuts, y for lyrics and T for cover colors.
 
           Runtime requirement (not bundled):
             yt-dlp   stream extraction — keep it current (pacman -S yt-dlp / pipx install yt-dlp)
 
           Install:
-            cp ytm-tui ~/.local/bin/
+            install -Dm755 ytm-tui ~/.local/bin/ytm-tui
             ytm-tui config
             ytm-tui
           TXT
@@ -61,10 +64,37 @@ jobs:
           rm -rf "dist/${NAME}"
           (cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
 
+      - name: Package the same binary for Arch Linux
+        run: |
+          docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/out" archlinux:base-devel bash -euc '
+            pacman -Syu --noconfirm --needed python
+            useradd -m -U builder
+            cp -r /source/{scripts,packaging,crates,dist} /home/builder/
+            cd /home/builder
+            chown -R builder:builder packaging/aur dist
+            runuser -u builder -- ./scripts/aur-sync.sh
+            cd packaging/aur
+            runuser -u builder -- env SRCDEST=/home/builder/dist PKGDEST=/home/builder/dist makepkg -d --noconfirm
+            cp /home/builder/dist/*.pkg.tar.zst /out/
+            cp PKGBUILD .SRCINFO /out/
+          '
+          (cd dist && sha256sum *.pkg.tar.zst > "$(basename *.pkg.tar.zst).sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-metadata
+          include-hidden-files: true
+          path: |
+            dist/PKGBUILD
+            dist/.SRCINFO
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
-          path: dist/*
+          path: |
+            dist/*.tar.gz
+            dist/*.pkg.tar.zst
+            dist/*.sha256
 
   build-windows:
     name: Build Windows (x86_64)
@@ -72,10 +102,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Use the pinned Rust toolchain
+        run: rustup show active-toolchain
 
       - uses: Swatinem/rust-cache@v2
 
@@ -84,7 +112,9 @@ jobs:
 
       - name: Build & package Windows release
         shell: pwsh
-        run: ./scripts/release-windows.ps1
+        run: |
+          ./scripts/release-windows.ps1
+          if (!(Test-Path 'dist/*-setup.exe')) { throw 'Missing Windows installer' }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -92,28 +122,41 @@ jobs:
           path: dist/*
 
   publish:
+    permissions:
+      contents: write
     name: Publish GitHub Release
     needs: [build-linux, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.publish)
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: release-*
           merge-multiple: true
 
       - name: Combine checksums
         run: |
           cd artifacts
-          cat *.sha256 > SHA256SUMS.txt
+          cat *.sha256 | tr -d '\r' > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            artifacts/*.tar.gz
-            artifacts/*.zip
-            artifacts/*-setup.exe
-            artifacts/*.sha256
-            artifacts/SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$(grep -m1 '^version' crates/ytm-app/Cargo.toml | cut -d'"' -f2)"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            target=(--verify-tag)
+          else
+            if git ls-remote --exit-code origin "refs/tags/$TAG"; then
+              echo "Tag $TAG already exists"
+              exit 1
+            fi
+            target=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$TAG" "${target[@]}" \
+            --title "ytm-tui $TAG" --notes-file RELEASE_NOTES.md \
+            artifacts/*.tar.gz artifacts/*.pkg.tar.zst artifacts/*.zip \
+            artifacts/*-setup.exe artifacts/*.sha256 artifacts/SHA256SUMS.txt
