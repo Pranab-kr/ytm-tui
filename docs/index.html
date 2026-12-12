@@ -594,16 +594,16 @@ setInterval(()=>{if(playing)updateTime()},200);
 paint();
 
 const setups={
- linux:[$('#guide').textContent,$('#cmd').textContent,$('#download-link span').textContent,$('#download-link').getAttribute('href')],
- windows:['Install yt-dlp with the command below. Run the Windows installer and open a new terminal to start ytm-tui.','winget install yt-dlp.yt-dlp','Download Windows installer','/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-windows-setup.exe'],
- source:['Clone the repository and run this with Rust installed. On Debian or Ubuntu, install pkg-config and libasound2-dev first.','cargo build --release --locked -p ytm-app','View source on GitHub','']
+ linux:[$('#guide').textContent,$('#cmd').textContent,$('#download-link span').textContent,$('#download-link').href],
+ windows:['Install yt-dlp with the command below. Run the Windows installer and open a new terminal to start ytm-tui.','winget install yt-dlp.yt-dlp','Download Windows installer',repo+'/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-windows-setup.exe'],
+ source:['Clone the repository and run this with Rust installed. On Debian or Ubuntu, install pkg-config and libasound2-dev first.','cargo build --release --locked -p ytm-app','View source on GitHub',repo]
 };
 function platform(name){
   const [guide,cmd,label,target]=setups[name];
   $('#guide').textContent=guide;
   $('#cmd').textContent=cmd;
   $('#download-link span').textContent=label;
-  $('#download-link').href=repo+target;
+  $('#download-link').href=target;
   document.querySelectorAll('[data-os]').forEach(button=>button.setAttribute('aria-pressed',button.dataset.os===name));
   showCopyState(false);
 }
