@@ -8,7 +8,7 @@ A keyboard-first YouTube Music player for **Windows and Linux**. Search for a so
 
 - **Listen as a guest** or sign in to browse Home, playlists, liked songs, albums and followed artists. Search by title, artist or lyric.
 - **Follow the lyrics** in the side panel or a compact overlay. Press `y` to show or hide lyrics and `Y` to switch between the original script and an approximate pronunciation in Latin letters. Romanization runs locally and preserves timing.
-- **Match the cover** with the default Adaptive theme. Even monochrome artwork gets its own palette. Press `T` for cover colors or `t` to cycle presets.
+- **Choose your colors.** Neutral keeps a charcoal background and soft white highlights. Press `T` for colors drawn from the current cover or `t` to cycle presets.
 - **Control playback** with Vim keys, arrow keys, the mouse or system media controls through MPRIS on Linux and SMTC on Windows.
 - **Keep the music going** with a built-in Rust audio engine, gapless preloading, volume normalization toward −14 LUFS and optional radio autoplay. Streams fill a bounded cache as you listen. Press `d` to keep a permanent download.
 - **See album art** in Kitty, iTerm2 and Sixel-capable terminals, including supported versions of Windows Terminal. Other terminals use text blocks.
@@ -175,16 +175,16 @@ Run `ytm-tui config` or press `,` in the player to open the [documented configur
 - Linux uses `~/.config/ytm-tui/config.toml` by default.
 - Windows uses `%APPDATA%\ytm-tui\config\config.toml`.
 
-To enable the new defaults in an older config, edit the existing `[ui]` section.
+Builds from the current source start in Neutral. The v0.4.0 downloads start in Adaptive. If you already have a theme set, the app keeps it. To use Neutral after upgrading, edit the existing `[ui]` section.
 
 ```toml
 [ui]
-theme = "adaptive"
+theme = "neutral"
 lyrics = true
 romanize_lyrics = true
 ```
 
-Adaptive uses the playing track’s cover even when `album_art = false`. Without artwork it falls back to Tokyo Night on dark terminals or Dawn on light ones. Use `theme = "auto"` for that light/dark choice on every track, or choose a preset such as `tokyonight`, `nord`, `gruvbox`, `dracula`, `midnight` or `paper`. A custom `theme_file` takes priority. Set `romanize_lyrics = false` to start with the original script.
+Set `theme = "adaptive"` to follow the playing track’s cover even when `album_art = false`. Without artwork it falls back to Tokyo Night on dark terminals or Dawn on light ones. Use `theme = "auto"` for that light/dark choice on every track, or choose a preset such as `tokyonight`, `nord`, `gruvbox`, `dracula` or `paper`. A custom `theme_file` takes priority. Set `romanize_lyrics = false` to start with the original script.
 
 Coming from `v0.1.x`? That release read `~/.config/ytm-cli`. Move it once with `mv ~/.config/ytm-cli ~/.config/ytm-tui`, otherwise the app starts signed out.
 
@@ -202,7 +202,7 @@ cargo test --locked --workspace
 
 ### Landing page
 
-Open [docs/index.html](docs/index.html) directly in a browser. It is a single static page with original demo audio, generated artwork and sample lyrics. The demo runs locally. To host it later with [GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site), select the `main` branch and the `/docs` folder as the publishing source.
+Open [docs/index.html](docs/index.html) directly in a browser. The demo runs locally with original audio, generated artwork and sample lyrics. Keep [docs/icon.png](docs/icon.png) beside the page. This 96px copy of the app icon also ships inside the terminal player for graphics-capable sidebars. To host the page with [GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site), select the `main` branch and the `/docs` folder as the publishing source.
 
 ## Terms of service and privacy
 

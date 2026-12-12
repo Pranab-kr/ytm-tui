@@ -5,210 +5,354 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ytm-tui — YouTube Music in your terminal</title>
 <meta name="description" content="An open-source YouTube Music player for the terminal. Browse the queue, follow synced lyrics and control playback from your keyboard.">
-<meta name="theme-color" content="#faf9f5">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23e54820'/%3E%3Cpath d='M6 14v4m5-9v14m5-18v22m5-16v10m5-8v6' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
+<meta name="theme-color" content="#f8f7f2">
+<link rel="icon" type="image/png" href="icon.png">
+<script>
+// Set the page palette before first paint, independently of the demo player.
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+const themeKey = 'ytm-tui-site-theme';
+let savedTheme;
+try { savedTheme = localStorage.getItem(themeKey); } catch { /* Storage is optional. */ }
+function applySiteTheme() {
+  const mode = savedTheme || (systemDark.matches ? 'dark' : 'light');
+  document.documentElement.dataset.siteTheme = mode;
+  document.querySelector('meta[name="theme-color"]').content = mode === 'dark' ? '#111012' : '#f8f7f2';
+}
+applySiteTheme();
+</script>
 <style>
 *{box-sizing:border-box}
-:root{--paper:#faf9f5;--ink:#201f1c;--tone:#635f59;--rule:#dedcd4;--ember:#e6481b;--mono:'SFMono-Regular','Cascadia Mono',Consolas,'Liberation Mono',monospace}
+:root{
+  --paper:#f8f7f2;--ink:#191918;--tone:#565651;--line:#dad9d2;--red:#f04416;--rust:#b42e0c;
+  --subtle:#ebeae4;--raised:white;--outline:#c6c5be;--hover:#ffffff70;--key:#fffefa;
+  --mono:'SFMono-Regular','Cascadia Mono',Consolas,'Liberation Mono',monospace;
+  color-scheme:light;
+}
+:root[data-site-theme="dark"]{
+  color-scheme:dark;
+  --paper:#111012;--ink:#f6f3ef;--tone:#bcb7bc;--line:#343136;--red:#ff6036;--rust:#ff8962;
+  --subtle:#211f23;--raised:#38353a;--outline:#49464c;--hover:#ffffff0d;--key:#29272b;
+}
 html{scroll-behavior:smooth;scroll-padding-top:24px}
 body{margin:0;color:var(--ink);background:var(--paper);font:16px/1.55 'Helvetica Neue',Arial,sans-serif;-webkit-font-smoothing:antialiased}
-button,a,input{font:inherit;color:inherit;touch-action:manipulation}
-button{cursor:pointer;padding:0;border:0;background:none}
+button,a,input,select{font:inherit;color:inherit;touch-action:manipulation}
+button,select{cursor:pointer;padding:0;border:0;background:none}
 a{text-decoration:none}
-button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #ee7047;outline-offset:4px}
-::selection{background:#f8c4aa;color:#241714}
+:focus-visible{outline:3px solid #f67846;outline-offset:4px}
+::selection{background:#ffcfb8;color:#271817}
 svg{display:block;flex:none}
-.icon{width:1.15em;height:1.15em;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.icon{width:1.2em;height:1.2em;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .sprite{position:absolute;width:0;height:0;overflow:hidden}
-.wrap{width:min(1140px,90%);margin-inline:auto}
-.navbar,.brand,.links,.btn,.actions,.dots,.player-actions,.section-title,.install-tabs,.caption,footer{display:flex;align-items:center}
-.navbar{height:83px;justify-content:space-between;border-bottom:1px solid var(--rule);position:relative}
-.brand{gap:10px;font:700 22px/1 var(--mono);letter-spacing:-1.5px}
-.brand>svg{width:34px;height:34px;color:var(--ember)}
-.links{gap:38px;position:absolute;left:50%;transform:translateX(-50%);font-size:14px;color:#514e48;font-weight:500}
-.links a:hover,footer a:hover{color:var(--ember)}
-.btn{justify-content:center;gap:10px;font-size:15px;line-height:1.3;font-weight:600;border:1px solid #cfcdc6;border-radius:10px;padding:0 23px;min-height:52px;background:#ffffff70;box-shadow:0 2px 2px #392b1508;transition:background .18s,box-shadow .18s,transform .18s}
-.btn:hover{background:white;box-shadow:0 4px 12px #43250c14;transform:translateY(-2px)}
-.btn.primary{background:#d83f14;color:#fff;border-color:#cf3c14;box-shadow:0 2px 4px #ad310e24,inset 0 1px #ffffff42}
-.btn.primary:hover{background:#cf3b11;box-shadow:0 4px 14px #b437172e}
-.btn.github{font-size:14px;min-height:39px;border-radius:8px;padding:0 15px;gap:8px}
+h1,h2,h3,p,figure{margin:0}
+.wrap{width:min(1180px,88%);margin-inline:auto}
+.navbar,.brand,.links,.btn,.actions,.window-buttons,.player-actions,.platforms,.caption,footer,footer div{display:flex;align-items:center}
+.navbar{height:82px;border-bottom:1px solid var(--line);gap:14px;position:relative}
+.brand{gap:10px;font:700 24px/1 var(--mono);letter-spacing:-1.6px}
+.brand img{width:46px;height:46px;margin-left:-4px}
+.release{display:flex;align-items:center;gap:5px;background:var(--subtle);color:var(--tone);border-radius:5px;padding:5px 8px;font:12px/1.1 var(--mono)}
+.links{position:absolute;left:50%;transform:translateX(-50%);gap:36px;font-size:14px;font-weight:500;white-space:nowrap}
+.links a:hover,.release:hover,footer a:hover{color:var(--rust)}
+.btn{display:inline-flex;justify-content:center;gap:10px;font-size:15px;line-height:1.3;font-weight:600;border:1px solid var(--outline);border-radius:9px;padding:0 22px;min-height:52px;box-shadow:0 2px 2px #392b1508;transition:background .18s,box-shadow .18s,transform .18s}
+.btn:hover{background:var(--raised);box-shadow:0 4px 12px #43250c14;transform:translateY(-2px)}
+.btn:active{transform:translateY(1px)}
+.btn.primary{background:#d93b0d;color:white;border-color:#d3380f;box-shadow:0 2px 4px #ad310e24,inset 0 1px #ffffff42}
+.btn.primary:hover{background:#cc350c;box-shadow:0 4px 14px #b437172e}
+.nav-actions{margin-left:auto;display:flex;align-items:center;gap:10px}
+.github{min-height:39px;font-size:14px;gap:8px;padding:0 14px;border-radius:8px}
 .github .icon:first-child{width:18px;height:18px}
 .github .icon:last-child{width:14px;height:14px}
-.hero{text-align:center;position:relative;overflow:hidden;padding:clamp(38px,3.6vw,60px) 15px 0}
-.waves{position:absolute;top:4%;width:100%;height:92%;left:0;pointer-events:none;z-index:0}
-.intro{position:relative;max-width:930px;margin:auto}
-.release{display:inline-flex;align-items:center;gap:9px;color:#595650;background:#fff9;border:1px solid var(--rule);border-radius:50px;padding:5px 11px;font:12px/1.4 var(--mono)}
-.release span{border-left:1px solid #dfd9d0;padding-left:10px;font:500 12px/1.2 Arial,sans-serif}
-.release::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--ember);box-shadow:0 0 0 3px #fce6dc}
-.release:hover{border-color:#ea896f}
-h1,h2,h3,p,figure{margin:0}
-h1{font-size:clamp(64px,6.95vw,107px);line-height:.975;letter-spacing:-.063em;font-weight:600;margin:23px 0 21px}
-em{font-family:Georgia,'Times New Roman',serif;font-weight:400;letter-spacing:-.048em;color:var(--ember)}
-h1 em{font-size:1.075em;line-height:.82}
-.intro>p{max-width:566px;margin:auto;font-size:clamp(17px,1.37vw,20px);line-height:1.52;letter-spacing:-.016em;color:var(--tone);text-wrap:balance}
-.actions{justify-content:center;gap:12px;margin:28px 0 0}
+#site-theme{display:grid;place-items:center;min-height:39px;width:39px;padding:0;gap:0;border-radius:8px}
+#site-theme svg{grid-area:1 / 1;width:19px;height:19px}
+[data-site-theme="dark"] .moon,[data-site-theme="light"] .sun{opacity:0;transform:rotate(-80deg) scale(.4)}
+
+/* Record jacket and vinyl */
+.hero{overflow:hidden}
+.hero-inner{display:grid;grid-template-columns:53% 47%;align-items:center;padding:clamp(52px,5vw,76px) 0 clamp(56px,5.2vw,82px)}
+.intro{position:relative;z-index:1}
+h1{font-size:min(5.88vw,79px);font-weight:700;letter-spacing:-.061em;line-height:1.02;margin-left:-.05em}
+h1 span{color:var(--red)}
+h1 span::after{content:"";display:inline-block;width:.49em;height:.095em;background:currentColor;margin-left:.06em;vertical-align:-.065em}
+.intro p{max-width:26em;color:var(--tone);font-size:clamp(17px,1.4vw,19px);letter-spacing:-.014em;line-height:1.55;margin:23px 0 28px;text-wrap:pretty}
+.actions{gap:12px}
 .actions .icon{width:19px;height:19px;stroke-width:2}
-.actions .btn{min-width:157px}
-.demo-zone{max-width:1080px;width:88%;margin:clamp(40px,4vw,63px) auto 0;scroll-margin-top:20px}
-.player{--hot:#ff7850;--selection:#422820;--quiet:#a19c99;--hair:#383535;--panel:#1a1919;
- background:var(--panel);color:#eae7e4;overflow:hidden;border:1px solid #272422;border-radius:16px;box-shadow:inset 0 1px 0 #fff2,0 2px 6px #25150016,0 24px 52px -13px #2915064d,0 0 0 6px #4638240c;
- font:clamp(12px,1vw,14px)/1.35 var(--mono);text-align:left;isolation:isolate}
-.titlebar{height:44px;position:relative;display:grid;place-items:center;border-bottom:1px solid var(--hair);color:#c5c1bc;background:#242323;font-size:12px}
-.dots{position:absolute;left:20px;gap:7px}
-.dots i{width:10px;height:10px;border-radius:50%;background:#ef7059}
-.dots i:nth-child(2){background:#e2af59}
-.dots i:nth-child(3){background:#807d78}
-.titlebar>span{display:flex;gap:8px;align-items:center}
-.titlebar .icon{color:#aaa5a1}
-.console{display:grid;grid-template-columns:18% minmax(0,1fr) 24%;padding:20px 0 15px;min-height:342px}
-.rail{padding:0 14px;border-right:1px solid var(--hair)}
-.shell-brand{font-size:1.1em;display:flex;gap:9px;align-items:center;font-weight:700;color:#fff;padding:1px 8px 19px;letter-spacing:-.05em}
-.shell-brand svg{color:var(--hot);width:27px;height:23px}
-.rail-item,.eyebrow,.queue-title,.track,.lyric-title,.transport,.timer,.shortcuts>div,.command{display:flex;align-items:center}
-.rail-item{gap:12px;height:30px;color:#b6b2af;padding:0 10px}
-.rail-item .icon{width:15px;height:15px}
-.rail-item.current{color:var(--hot);font-weight:bold;background:var(--selection);border-radius:3px;box-shadow:inset 2px 0 var(--hot)}
-.rail h4,.table-head,.eyebrow{font-size:.79em;text-transform:uppercase;letter-spacing:.1em;color:var(--quiet);font-weight:500}
-.rail h4{margin:17px 0 6px 10px}
-.queue{padding:0 20px}
-.queue-title{gap:13px;margin:1px 0 15px}
-.queue-title strong{font-size:1.22em;color:#fff}
-.counter{font-size:.85em;padding:2px 7px;border-radius:3px;background:var(--selection);color:var(--hot)}
-.track,.table-head{display:grid;width:100%;grid-template-columns:25px minmax(0,1.55fr) minmax(0,1fr) 44px;align-items:center;text-align:left;padding:0 12px;column-gap:8px}
-.table-head{height:26px;border-bottom:1px solid var(--hair);margin-bottom:5px}
+.artwork{position:relative;width:100%;aspect-ratio:1.5;isolation:isolate}
+.artwork::before{
+  content:"";position:absolute;inset:-25% -38%;pointer-events:none;opacity:0;
+  background:radial-gradient(ellipse 48% 48% at 48% 50%,#fa491936,#b032121f 47%,transparent);
+}
+[data-site-theme="dark"] .artwork::before{opacity:1}
+[data-site-theme="dark"] .vinyl{border-color:#282629;box-shadow:inset 0 0 0 1px #ffffff42,inset 0 0 0 5px #131315,0 0 0 1px #ffffff26,0 20px 30px -8px #000b}
+[data-site-theme="dark"] .sleeve{box-shadow:1px 2px 2px #0009,0 7px 14px -4px #000b,0 24px 38px -13px #000c}
+[data-site-theme="dark"] .player{box-shadow:0 20px 54px -12px #0009}
+[data-site-theme="dark"] .command{background:#1e1c20;box-shadow:inset 0 0 0 1px var(--line)}
+.waves stop{stop-color:#fa5426}
+.waves{position:absolute;height:98%;width:149%;left:-10%;top:0;pointer-events:none}
+.record{position:absolute;inset:0;display:block;width:100%;height:100%;transform:rotate(-7deg);text-align:left;outline-offset:12px;border-radius:6px}
+.sleeve,.vinyl{position:absolute;display:block;aspect-ratio:1;top:5%}
+.sleeve{
+  left:5%;width:60%;isolation:isolate;overflow:hidden;border-radius:2px;
+  background:#f4491c;box-shadow:1px 2px 2px #210b0366,0 6px 10px -3px #230b0259,0 28px 30px -13px #37190b4d;
+  transition:transform .55s cubic-bezier(.2,.7,.2,1)
+}
+.sleeve canvas{display:block;width:100%;height:auto}
+.sleeve::after{
+  content:"";position:absolute;inset:0;box-shadow:inset 0 1px #fff6,inset 1px 0 #fff4,inset -1px 0 #0004,inset 0 -2px #0005;
+  background:linear-gradient(90deg,#36170c55,transparent .7%,#ffffff24 1.2%,#25090417 2%,transparent 2.5%,transparent 98%,#27090017)
+}
+.vinyl{
+  width:58%;top:7%;right:5%;border-radius:50%;border:3px solid #151515;
+  background:
+    repeating-radial-gradient(closest-side,#05050670 0 .7px,#ffffff0a 1px 1.4px,transparent 1.6px 2.7px),
+    repeating-radial-gradient(closest-side,transparent 0 13%,#03030380 13.4% 14%,#ffffff24 14.1% 14.6%,transparent 15% 16%),
+    conic-gradient(from 8deg,#121213,#3d3e3e 6%,#191a1a 12%,#0d0d0e 20%,#252525 29%,#636362 35%,#161516 43%,#080809 51%,#333 65%,#161516 78%,#3c3c3b 90%,#121213);
+  box-shadow:inset 0 0 0 1px #ffffff42,inset 0 0 0 5px #131315,0 3px 2px #0005,0 16px 26px -8px #27160052;
+  transition:transform .55s cubic-bezier(.2,.7,.2,1)
+}
+.vinyl::before{content:"";position:absolute;inset:31%;border-radius:50%;background:#171717;border:1px solid #ffffff1f;box-shadow:0 0 0 3px #0808087d}
+.label{position:absolute;inset:33%;width:34%;height:34%;color:var(--disc-color,#ff5020);border-radius:50%;box-shadow:0 0 0 1px #000}
+
+/* Interactive terminal */
+.demo-zone{scroll-margin-top:12px}
+.player{
+  --hot:#e1dfe2;--selection:#3d383f;--quiet:#aca6b0;--panel:#1a181b;--text:#dedce0;--bright:#fafafa;
+  --surface:color-mix(in srgb,var(--panel),var(--selection) 32%);
+  --hair:color-mix(in srgb,var(--panel),var(--quiet) 30%);
+  color:var(--text);background:var(--panel);overflow:hidden;isolation:isolate;
+  border-radius:14px;border:1px solid var(--hair);box-shadow:0 2px 5px #20180626,0 20px 45px -15px #29150645;
+  font:clamp(12px,1.02vw,14px)/1.35 var(--mono)
+}
+.titlebar{height:46px;position:relative;display:grid;place-items:center;border-bottom:1px solid var(--hair);background:var(--surface);font-size:13px}
+.window-buttons{position:absolute;left:20px;gap:8px}
+.window-buttons i{width:11px;height:11px;border-radius:50%;background:#ff6a60}
+.window-buttons i:nth-child(2){background:#f7bf49}
+.window-buttons i:nth-child(3){background:#5dc965}
+.titlebar>span,.theme-picker{display:flex;align-items:center;gap:9px}
+.titlebar>span svg{color:var(--quiet)}
+.theme-picker{position:absolute;right:14px;border:1px solid var(--hair);border-radius:6px;background:var(--panel);font-size:12px}
+.theme-picker select{appearance:none;padding:6px 28px 6px 30px;width:100%;line-height:1.25}
+.theme-picker option{background:var(--panel);color:var(--text)}
+.theme-picker svg{position:absolute;pointer-events:none;left:9px;color:var(--hot)}
+.theme-picker svg:last-child{left:auto;right:7px}
+.console{display:grid;grid-template-columns:17% minmax(0,1fr) 24%;min-height:342px}
+.rail{padding:20px 0 16px;border-right:1px solid var(--hair);background:var(--surface)}
+.shell-brand{display:flex;gap:9px;align-items:center;font-weight:700;color:var(--bright);padding:0 12% 10px;letter-spacing:-.04em;font-size:1.1em;white-space:nowrap}
+.shell-brand img{width:40px;height:40px;margin:-5px 0 -5px -4px}
+.rail-item,.queue-title,.lyric-title,.transport,.timer,.command,.section-title{display:flex;align-items:center}
+.rail-item{gap:12px;height:32px;padding:0 12%}
+.rail-item .icon{width:15px;height:15px;color:var(--quiet)}
+.rail-item::after{content:attr(data-key);margin-left:auto;color:var(--quiet);font-size:.92em}
+.rail-item.current{color:var(--bright);font-weight:bold;background:var(--selection);box-shadow:inset 3px 0 var(--hot)}
+.rail h4,.table-head{font-size:.83em;text-transform:uppercase;letter-spacing:.06em;color:var(--quiet);font-weight:500}
+.rail h4{margin:15px 0 6px 12%}
+.queue{padding:21px 24px 15px}
+.queue-title{gap:12px;margin:0 0 13px}
+.queue-title strong{font-size:1.22em;color:var(--bright)}
+.counter{font-size:.85em;padding:2px 7px;border-radius:2px;background:var(--selection);color:var(--hot)}
+#spectrum{width:110px;height:24px;margin-left:auto;fill:var(--hot)}
+.track,.table-head{display:grid;width:100%;grid-template-columns:25px minmax(0,1.55fr) minmax(0,1fr) 44px;align-items:center;text-align:left;padding:0 13px;column-gap:8px}
+.table-head{height:25px;background:var(--surface);margin-bottom:6px}
 .table-head>:last-child,.track>:last-child{text-align:right}
-.track{height:49px;color:#a9a4a0;font-size:.92em;border-radius:3px}
-.track:focus-visible{outline-offset:-2px}
-.track:hover{background:#ffffff0a}
-.track[aria-pressed=true]{color:var(--hot);background:var(--selection);box-shadow:inset 2px 0 var(--hot)}
-.track[aria-pressed=true] b,.track[aria-pressed=true] .num{color:var(--hot)}
-.track .num{color:#938e8b}
+.track{height:53px;color:var(--quiet);font-size:.95em}
+.track:focus-visible,#progress:focus-visible{outline-offset:-2px}
+.track:hover{background:var(--surface)}
+.track[aria-pressed=true]{color:var(--hot);background:var(--selection);box-shadow:inset 3px 0 var(--hot)}
+.track[aria-pressed=true] b{color:var(--bright)}
 .song{display:flex;align-items:center;gap:12px;min-width:0}
-.song img{width:34px;height:34px;border-radius:2px;flex:none}
+.song img{width:36px;height:36px;border-radius:2px;flex:none}
 .song span,.song b,.song small,.album,.playing span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;min-width:0}
-.song b{color:#eeecea;font-size:1.09em;font-weight:600}
-.song small{font-size:.98em;color:#a9a4a0;margin-top:2px}
-.visuals{border-left:1px solid var(--hair);padding:0 20px}
-#cover{display:block;aspect-ratio:1;width:100%;height:auto;border-radius:4px;background:#b63b18}
-.lyric-title{font-weight:bold;gap:8px;padding:14px 0 7px;border-bottom:1px solid var(--hair)}
-.lyric-title small{color:var(--hot);font-weight:400}
-#verse{font-size:.9em;color:var(--quiet);line-height:1.9;text-align:center;margin-top:9px}
+.song b{color:var(--text);font-size:1.04em;font-weight:600}
+.song small{font-size:.97em;margin-top:2px}
+.visuals{border-left:1px solid var(--hair);padding:21px 22px 12px}
+#cover{display:block;width:100%;aspect-ratio:1;height:auto;border-radius:2px}
+.lyric-title{width:100%;font-weight:bold;gap:8px;padding:14px 0 7px;border-bottom:1px solid var(--hair)}
+.lyric-title small{font-weight:400}
+.lyric-title span{color:var(--quiet);font-size:.85em;font-weight:400;margin-left:auto}
+.lyric-title:hover span{color:var(--hot);text-decoration:underline}
+#verse{font-size:.91em;color:var(--quiet);line-height:2;text-align:center;margin-top:9px}
 #verse span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#verse .now{color:var(--hot);font-weight:700}
-.deck{margin:0 20px;border-top:1px solid var(--hair);padding:12px 0 17px}
+#verse .now{color:var(--hot);font-weight:700;background:var(--selection)}
+.deck{border-top:1px solid var(--hair);padding:12px 23px 16px}
 .transport{gap:12px;justify-content:space-between}
 .playing{display:flex;min-width:0;align-items:center;gap:11px}
 .playing strong{color:var(--panel);background:var(--hot);padding:3px 8px;font-size:.85em;letter-spacing:.05em}
 .playing span{font-weight:600}
 .player-actions{gap:8px}
-.player-actions button{display:grid;place-items:center;width:32px;height:28px;border-radius:4px;font-size:16px}
+.player-actions button{display:grid;place-items:center;width:34px;height:32px;border-radius:4px;font-size:16px}
 .player-actions button:hover{background:var(--selection);color:var(--hot)}
 .player-actions #play{color:var(--hot)}
-.timer{color:var(--quiet);gap:12px;font-size:.9em;margin-top:9px}
-#progress{width:100%;height:16px;margin:0;appearance:none;cursor:pointer;background:linear-gradient(to right,var(--hot) var(--played,0%),#454141 0) center / 100% 4px no-repeat}
+.timer{color:var(--quiet);gap:12px;font-size:.9em;margin-top:7px}
+#progress{width:100%;height:18px;margin:0;appearance:none;cursor:pointer;accent-color:var(--hot);background:linear-gradient(to right,var(--hot) var(--played,0%),var(--hair) 0) center / 100% 4px no-repeat}
 #progress::-webkit-slider-thumb{appearance:none;width:10px;height:10px;background:var(--hot);border-radius:50%}
-#progress::-moz-range-thumb{width:10px;height:10px;background:var(--hot);border:0;border-radius:50%}
-.caption{justify-content:center;gap:8px;margin:23px auto 0;color:var(--tone);font-size:13px}
-kbd{display:inline-grid;place-items:center;min-width:28px;padding:0 6px;height:26px;border:1px solid #d7d3c9;box-shadow:0 2px 0 #dedad1;border-radius:5px;background:#fffefa;font:13px/1 var(--mono);color:var(--ink)}
-.caption kbd{height:21px;min-width:22px;font-size:12px}
-.details{max-width:1080px}
-.details section{padding:82px 0;border-bottom:1px solid var(--rule);scroll-margin-top:-14px}
-.eyebrow{font:600 12px/1.4 var(--mono);letter-spacing:.12em;color:#bb3915;gap:9px;margin-bottom:16px}
-.eyebrow:before{content:"";width:21px;height:2px;background:var(--ember)}
-h2{font-size:clamp(38px,4vw,57px);letter-spacing:-.055em;line-height:1.07;font-weight:600;text-wrap:balance}
-h2 em{font-size:1.1em}
-.feature-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:4%;margin-top:43px}
-.feature-grid .icon{color:var(--ember);width:29px;height:29px;margin-bottom:16px}
-h3{font-weight:600;font-size:21px;letter-spacing:-.035em;line-height:1.24;margin:0 0 10px}
-.details p{font-size:16px;color:var(--tone);max-width:49ch;text-wrap:pretty}
-.split{display:grid;grid-template-columns:40% 1fr;gap:7%}
-.split h2{margin-bottom:20px}
-.shortcuts{display:grid;grid-template-columns:1fr 1fr;align-content:center;gap:0 8%}
-.shortcuts>div{justify-content:space-between;border-bottom:1px dashed #d9d6ce;font-size:15px;padding:13px 0;gap:10px}
-.shortcuts kbd+kbd{margin-left:4px}
-.install-tabs{border-bottom:1px solid var(--rule);gap:26px;margin-bottom:18px}
-.install-tabs button{color:var(--tone);font-weight:600;padding:10px 2px;border-bottom:2px solid transparent;margin-bottom:-1px}
-.install-tabs [aria-pressed=true]{color:#c63c14;border-color:var(--ember)}
-.install-tabs button:hover,.text-link:hover{text-decoration:underline;text-underline-offset:4px}
-.command{background:#201f1e;color:#f8f5ef;border-radius:10px;padding:12px 15px 12px 20px;justify-content:space-between;gap:12px;margin:18px 0;font:14px/1.6 var(--mono)}
-.command code{font:inherit;overflow-wrap:anywhere;white-space:pre-wrap}
-.command code::before{content:"$ ";color:#ff8257;user-select:none}
-.command button{display:grid;place-items:center;padding:8px;color:#dedbd7;border:1px solid #ffffff40;border-radius:6px}
+#progress::-moz-range-thumb{width:10px;height:10px;border:0;background:var(--hot);border-radius:50%}
+.caption{gap:24px;font-size:13px;color:var(--tone);padding:22px 0 0;flex-wrap:wrap}
+.caption>span{margin-right:auto}
+.caption button{display:inline-flex;align-items:center;gap:6px}
+.caption button:hover{color:var(--rust)}
+kbd{display:inline-block;min-width:24px;text-align:center;padding:3px 6px;border-radius:5px;box-shadow:0 1px var(--outline);border:1px solid var(--line);background:var(--key);color:var(--ink);font:13px/1.15 var(--mono)}
+.caption button:active kbd{box-shadow:none;transform:translateY(1px)}
+
+/* Setup and reference */
+.details{margin-top:80px}
+.details section{padding:72px 0;border-top:1px solid var(--line)}
+#install{display:grid;grid-template-columns:31% minmax(0,1fr);gap:7%}
+h2{font-size:clamp(40px,4vw,56px);font-weight:600;line-height:1.06;letter-spacing:-.055em}
+h3{font-size:20px;letter-spacing:-.035em;line-height:1.3}
+.details p{color:var(--tone);line-height:1.65;font-size:16px;letter-spacing:-.008em}
+.details code{font: .91em var(--mono);color:var(--ink);overflow-wrap:anywhere}
+.details a:not(.btn){color:var(--rust);text-decoration:underline;text-underline-offset:3px}
+.details a:hover{text-decoration-thickness:2px}
+.summary>p{margin:20px 0}
+.summary .meta{margin:0 0 18px;display:flex;align-items:center;gap:10px;color:var(--rust);font:13px var(--mono)}
+.meta::before{content:"";width:24px;height:2px;background:currentColor}
+.summary .check{font-size:14px}
+.platforms{gap:6px;padding:5px;background:var(--subtle);border:1px solid var(--line);border-radius:10px}
+.platforms button{display:flex;align-items:center;justify-content:center;gap:9px;flex:auto;color:var(--tone);font-weight:600;padding:10px;border-radius:6px;font-size:15px}
+.platforms button:hover{color:var(--ink);background:var(--hover)}
+.platforms button[aria-pressed=true]{color:var(--ink);background:var(--raised);box-shadow:0 1px 4px #1b151521,0 0 0 1px #281a0c0a}
+.platforms [aria-pressed=true] svg{color:var(--red)}
+.instructions h3{margin-top:30px;font-size:22px}
+.guided .instructions h3{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;white-space:nowrap;margin:0}
+.instructions ol{list-style:none;padding:0;margin:0;counter-reset:step}
+.instructions li{position:relative;counter-increment:step;margin-top:30px;padding-left:44px}
+.instructions li::before{content:counter(step);position:absolute;left:0;top:0;width:26px;height:26px;border-radius:50%;background:var(--ink);color:var(--paper);font:600 13px/26px var(--mono);text-align:center}
+.instructions h4{margin:0 0 6px;font-size:18px;letter-spacing:-.025em;line-height:26px}
+.instructions .btn{font-size:14px;min-height:44px;border-radius:7px;padding:0 16px;margin:9px 0 10px}
+.instructions p+p,.start p+p{margin-top:8px}
+.command{background:#201e21;color:#f8f5ef;border-radius:9px;padding:13px 14px 13px 18px;justify-content:space-between;gap:12px;margin:12px 0;font:14px/1.7 var(--mono)}
+.command code{font:inherit;color:inherit;white-space:pre-wrap;min-width:0}
+.command button{flex:none;display:grid;place-items:center;padding:9px;border-radius:6px;color:#eeebef;background:#ffffff0d;border:1px solid #ffffff30;position:relative}
 .command button:hover{background:#ffffff1a}
-.text-link{display:inline-flex;align-items:center;gap:7px;color:#bc3915;font-weight:600;font-size:15px}
-footer{justify-content:space-between;flex-wrap:wrap;gap:15px;padding:32px 0 38px;color:var(--tone);font-size:13px}
-footer .brand{font-size:17px;color:var(--ink);gap:7px}
-footer .brand svg{height:25px;width:25px}
-footer>div{display:flex;gap:20px}
+.command button span:not(:empty){position:absolute;bottom:110%;right:0;background:#3d383f;padding:5px 10px;font:13px/1.5 Arial,sans-serif;white-space:nowrap;border-radius:6px}
+.dist{margin-left:6px;padding:4px;color:var(--ink);font-size:15px;border-bottom:1px solid var(--outline)}
+.dist option{background:var(--paper);color:var(--ink)}
+.start{padding-top:20px;margin-top:30px;border-top:1px dashed var(--line)}
+.start h3{margin-bottom:8px}
+.section-title{justify-content:space-between;flex-wrap:wrap;gap:20px;margin-bottom:40px}
+.shortcuts{display:grid;grid-template-columns:repeat(3,1fr);gap:5%}
+.shortcuts h3{display:flex;gap:11px;align-items:center;margin-bottom:10px}
+.shortcuts h3 svg{color:var(--red)}
+.shortcuts p{font-size:15px;margin-bottom:16px;min-height:3.3em}
+.shortcuts dl{margin:0}
+.shortcuts dl div{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid var(--line);font-size:15px}
+.shortcuts dd{margin:0;white-space:nowrap}
+footer{justify-content:space-between;gap:18px;border-top:1px solid var(--line);padding:32px 0 38px;color:var(--tone);font-size:13px}
+footer .brand{font-size:18px;color:var(--ink);gap:7px}
+footer .brand img{height:34px;width:34px}
+footer div{gap:20px}
 [hidden]{display:none!important}
-@media(max-width:980px){
- .console{grid-template-columns:17% 1fr 25%;padding-top:16px;min-height:0}
- .rail{padding:0 8px}.rail-item{gap:8px;height:27px;padding:0 6px}
- .queue,.visuals{padding:0 12px}.shell-brand{padding:0 0 15px 6px}
- .track,.table-head{padding:0 8px;grid-template-columns:18px minmax(0,1fr) 31% 36px}
- .track{height:45px}.song{gap:8px}.song img{width:30px;height:30px}
- .demo-zone{width:92%}.split{grid-template-columns:36% 1fr;gap:5%}
- .details section{padding:62px 0}.hero{padding-top:46px}.waves{width:113%;left:-6.5%}
+
+@media(max-width:1060px){
+  .wrap{width:91%}.links{gap:24px}.navbar{height:74px}
+  .hero-inner{padding:50px 0 58px}.intro p{max-width:95%}
+  .queue,.visuals{padding:17px 14px 12px}.shell-brand,.rail-item{padding-inline:9%}.rail h4{margin-left:9%}
+  .rail-item{gap:8px;height:28px}.rail-item::after{display:none}
+  .track,.table-head{padding:0 8px;grid-template-columns:18px minmax(0,1fr) 31% 36px}
+  .track{height:47px}.song{gap:8px}.song img{width:31px;height:31px}.deck{padding-inline:15px}
+  .caption{gap:15px}.details{margin-top:55px}.details section{padding:56px 0}
+  #install{gap:4%}.platforms button{padding-inline:6px;font-size:14px}
 }
-@media(max-width:780px){
- .navbar{height:68px}.links{gap:22px}.brand{font-size:19px;gap:7px}.brand>svg{width:29px;height:29px}
- .waves{width:132%;left:-16%;opacity:.66}h1{font-size:8vw}.hero{padding-top:40px}
- .intro>p{max-width:460px;font-size:16px}.btn{min-height:47px}
- .console{grid-template-columns:minmax(0,1fr) 29%}.rail{display:none}.titlebar{height:37px}
- .deck{margin:0 12px}.track{height:42px}
- .feature-grid{gap:4%}.details p{font-size:15px}.split{display:block}
- .split p{max-width:65ch}.shortcuts,.install-tabs{margin-top:22px}
- .details section{padding:49px 0}.feature-grid{margin-top:30px}
- h2{font-size:40px}.feature-grid h3{font-size:18px}footer{font-size:12px}
+@media(max-width:860px){
+  .links{position:static;transform:none;margin-left:auto}.nav-actions{margin-left:12px}.release{display:none}
+  .actions .btn{padding:0 16px;min-height:47px;font-size:14px}.intro p{font-size:16px;margin:18px 0 22px;max-width:91%}
+  .console{grid-template-columns:minmax(0,1fr) 29%;min-height:0}.rail{display:none}
+  .track{height:45px}.titlebar{height:43px}
+  .caption>span{width:100%;text-align:center}.caption{justify-content:center;gap:12px 20px}
+  #install{display:block}.summary{margin-bottom:26px}.summary>p{margin:12px 0}
+  .details section{padding:46px 0}.details p{font-size:15px}
+  .section-title{margin-bottom:30px}.shortcuts{gap:3%}.shortcuts dl div{font-size:14px}
+  .shortcuts p{min-height:5em}.shortcuts h3{font-size:18px}
 }
-@media(max-width:620px){
- .links{display:none}.btn.github{min-height:36px;padding:0 11px;font-size:13px}
- .hero{padding-top:39px}.release{font-size:11px}
- h1{font-size:clamp(34px,11vw,65px);line-height:1.04;margin:20px 0 16px}
- .intro>p{max-width:370px;font-size:16px;text-wrap:pretty}
- .waves{top:-31%;left:-4%;width:108%;height:74%;opacity:.38}
- .actions{margin-top:22px;gap:9px}.actions .btn{min-width:0;font-size:14px;padding:0 16px;gap:7px;border-radius:9px}
- .demo-zone{margin-top:35px;width:92%}.player{border-radius:11px}
- .console{display:flex;flex-direction:column-reverse;gap:14px;padding:12px 0}
- .visuals{display:grid;grid-template-columns:34% 1fr;border-left:none;gap:13px;align-items:center}
- .lyric-title{padding:0 0 6px}#verse{font-size:11px;text-align:left;line-height:1.9}
- .queue-title{margin-bottom:8px;font-size:11px}.table-head,.album{display:none}
- #songs{max-height:164px;overflow:auto;scrollbar-width:thin;scrollbar-color:#635650 transparent;position:relative}
- .track{grid-template-columns:17px minmax(0,1fr) 36px;height:41px}.playing strong{display:none}
- .titlebar{height:34px;font-size:11px}.dots{left:13px;gap:5px}.dots i{width:8px;height:8px}
- .caption{font-size:12px}.caption kbd{display:none}.caption .desk-only{display:none}
- .deck{padding:7px 0 12px}.timer{margin-top:5px}.player-actions{gap:2px}
- .details section{padding:42px 0}.feature-grid{grid-template-columns:1fr;gap:26px}
- .feature-grid article{padding-left:44px;position:relative}
- .feature-grid .icon{position:absolute;left:0;top:0;width:25px;height:25px}
- h2{font-size:36px}.eyebrow{font-size:11px;margin-bottom:11px}h3{margin-bottom:6px}
- .shortcuts{grid-template-columns:1fr;gap:0}.shortcuts>div{padding:10px 0}.shortcuts span{white-space:nowrap}
- footer p{width:100%;order:3}footer>div{gap:14px}
+@media(max-width:700px){
+  .navbar{height:64px;gap:12px}.links{gap:18px;font-size:13px}.brand{font-size:20px;gap:7px}.brand img{width:38px;height:38px}
+  .nav-actions{margin-left:0;gap:7px}#site-theme{width:36px;min-height:36px}
+  .github{min-height:36px;padding:0 11px;font-size:13px}.github .icon:last-child{display:none}
+  .hero-inner{display:flex;flex-direction:column;text-align:center;padding:42px 0 32px;gap:30px}
+  .intro p{margin:17px auto 22px;max-width:400px;text-wrap:balance}
+  .artwork{width:min(90%,410px)}.waves{width:210%;left:-55%}
+  h1{font-size:clamp(36px,10.9vw,64px);margin-left:0}.actions{justify-content:center;gap:10px}
+  .player{border-radius:11px}.titlebar{font-size:11px;height:41px}.titlebar>span svg{display:none}
+  .theme-picker{right:8px;font-size:11px}.theme-picker select{padding:5px 22px 5px 7px}.theme-picker svg:first-child{display:none}
+  .window-buttons{left:13px;gap:5px}.window-buttons i{width:8px;height:8px}
+  .console{display:flex;flex-direction:column-reverse}
+  .visuals{display:grid;grid-template-columns:33% minmax(0,1fr);border-left:none;gap:14px;align-items:center;padding:14px}
+  .lyric-title{padding:0 0 6px}#verse{font-size:11px;text-align:left;line-height:1.9}
+  .queue{padding:2px 12px 10px}.queue-title{margin-bottom:6px;font-size:11px}.table-head,.album{display:none}
+  #songs{max-height:176px;overflow:auto;scrollbar-width:thin;scrollbar-color:var(--hair) transparent;position:relative}
+  .track{grid-template-columns:17px minmax(0,1fr) 36px;height:44px}.playing strong{display:none}
+  .deck{padding:7px 12px 10px}.timer{margin-top:3px}.player-actions{gap:2px}
+  .caption{padding-top:16px;font-size:12px;gap:12px}.caption button{display:none}
+  .details{margin-top:35px}.details section{padding:38px 0}
+  .platforms{gap:2px}.platforms button{font-size:13px;flex-direction:column;gap:6px;padding:8px 3px}
+  .platforms .icon{width:18px;height:18px}.instructions li{padding:0;margin-top:24px}
+  .instructions h4{padding-left:36px;font-size:17px}.command{font-size:13px;padding:11px 10px 11px 13px;gap:8px}
+  .shortcuts{grid-template-columns:1fr;gap:30px}.shortcuts p{min-height:0;margin-bottom:6px}
+  .section-title{gap:12px}h2{font-size:36px}
+  footer{font-size:12px;flex-wrap:wrap}footer p{width:100%;order:3}footer div{gap:14px}
 }
-@media(max-width:370px){.actions .btn{padding:0 11px;font-size:13px}.intro>p{font-size:15px}}
+@media(max-width:570px){
+  .links a:not([href="#install"]){display:none}
+  .titlebar>span{font-size:0}.titlebar>span::before{content:"ytm-tui";font-size:12px}
+  .lyric-title span{font-size:0}.lyric-title span::after{content:attr(data-verb);font-size:11px}
+}
+@media(max-width:380px){
+  .navbar{gap:8px}.github{font-size:0;width:36px;gap:0}
+  .actions .btn{padding:0 11px;font-size:13px;gap:6px}.intro p{font-size:15px}
+  .visuals{gap:10px;padding:12px}.lyric-title small{display:none}.platforms button{font-size:12px}
+}
 @media(prefers-reduced-motion:no-preference){
- @keyframes arrive{from{opacity:.25;transform:translateY(13px)}}
- @keyframes swell{from{transform:scaleY(.87) translateY(-6px)}to{transform:scaleY(1.12) translateY(6px)}}
- @keyframes meter{0%,100%{transform:scaleY(.28)}45%{transform:scaleY(1)}}
- .intro>*{animation:arrive .56s ease-out backwards}
- .intro p{animation-delay:.08s}.actions{animation-delay:.14s}
- .demo-zone{animation:arrive .62s .16s ease-out backwards}
- #lines path{transform-origin:0 246px;animation:swell 4.8s ease-in-out infinite alternate}
- .is-playing #verse .now{animation:arrive .32s ease-out}
- .is-playing .track[aria-pressed=true] .num{display:flex;gap:2px;align-items:center;font-size:0;height:14px}
- .is-playing .num i,.is-playing .num i::before,.is-playing .num i::after{display:block;width:2px;height:12px;background:currentColor;transform-origin:bottom}
- .is-playing .num i{margin:0 4px;position:relative;animation:meter .61s ease-in-out infinite}
- .is-playing .num i::before,.is-playing .num i::after{content:"";position:absolute;left:-4px;animation:meter .83s -.34s ease-in-out infinite}
- .is-playing .num i::after{left:4px;animation-duration:.47s}
- .details section.entered{animation:arrive .55s ease-out}
+  @keyframes rise{from{opacity:0;translate:0 14px}}
+  @keyframes pull-out{from{translate:-49% 0;rotate:-34deg}}
+  @keyframes swell{0%,100%{transform:scaleY(1)}50%{transform:scaleY(.66)}}
+  @keyframes spin{to{transform:rotate(1turn)}}
+  @keyframes pulse{50%{opacity:.25}}
+  /* Transition live surfaces so playback stays in motion and a second click
+     reverses the fade from the current colors. */
+  :root{--fade:.32s cubic-bezier(.32,0,.28,1)}
+  body,.navbar,.release,h1 span,.intro p,.caption,kbd,.details section,.details p,
+  .details a:not(.btn),.details code,.platforms,.platforms button,.instructions li::before,
+  .command,.dist,.start,.shortcuts h3 svg,.shortcuts dl div,footer,footer .brand{
+    transition:color var(--fade),background-color var(--fade),border-color var(--fade),transform .2s
+  }
+  .btn{transition:background-color var(--fade),border-color var(--fade),box-shadow .18s,transform .18s}
+  .artwork::before{transition:opacity var(--fade)}
+  #site-theme svg{transition:opacity .2s,transform var(--fade)}
+  .intro>*{animation:rise .48s ease-out backwards}
+  .intro p{animation-delay:.07s}.actions{animation-delay:.14s}
+  .artwork{animation:rise .5s ease-out backwards}
+  .vinyl{animation:pull-out 1s .12s cubic-bezier(.2,.72,.2,1) backwards}
+  .record{transform:perspective(1000px) rotateX(var(--pitch,0deg)) rotateY(var(--yaw,0deg)) rotate(-7deg);transition:transform .25s ease-out}
+  .record:is(:hover,:focus-visible) .vinyl,.running .vinyl{transform:translateX(8%)}
+  .record:is(:hover,:focus-visible) .sleeve,.running .sleeve{transform:translateX(-3%)}
+  #lines{transform-origin:0 177px;transform:scaleY(var(--amplitude,1));transition:transform .16s ease-out}
+  #lines path{transform-origin:0 177px;animation:swell 3.6s ease-in-out var(--delay)}
+  .running #lines path{animation-iteration-count:infinite}
+  .label{animation:spin 5s linear infinite paused}
+  .running .label{animation-play-state:running}
+  .running h1 span::after{animation:pulse 1s ease-in-out infinite}
+  .track{transition:background-color .18s,color .18s}
+  .song img,.player-actions svg{transition:transform .2s}
+  .track:hover img{transform:scale(1.08)}
+  .player-actions button:hover svg{transform:scale(1.12)}
+  .caption button:hover kbd{transform:translateY(-2px)}
+  .running #verse span{animation:rise .25s ease-out}
+  .guided .instructions ol{animation:rise .24s ease-out}
 }
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
 </style>
+<noscript><style>
+  #site-theme,#listen,.links a[href="#demo"],#demo,.artwork{display:none}
+  .hero-inner{display:block;text-align:center}.intro p{margin-inline:auto}.actions{justify-content:center}
+  .details{margin-top:0}
+</style></noscript>
 </head>
-<body>
+<body id="top">
 <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
- <symbol id="logo" viewBox="0 0 34 34"><rect width="34" height="34" rx="9" fill="currentColor"/><path d="M7 15v5m5-10v14m5-18v22m5-16v10m5-8v5" stroke="white" stroke-width="2.8" stroke-linecap="round"/></symbol>
- <symbol id="wave" viewBox="0 0 26 22"><path d="M2 9v5m4-9v12m5-15v18m5-13v9m5-12v14m4-9v4" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></symbol>
+ <symbol id="logo" viewBox="0 0 36 30"><path fill="currentColor" d="M0 21h6V11h6V2h6v16h6V8h6v13h6v7H0z"/></symbol>
+ <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+ <symbol id="contrast" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18Z"/></symbol>
+ <symbol id="os-windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M2 2h9v9H2zm11 0h9v9h-9zM2 13h9v9H2zm11 0h9v9h-9z"/></symbol>
+ <symbol id="os-arch" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 1C11 3.9 10.3 5.5 9.3 7.5L12 10 8.8 8.6 1.5 22l7.3-3.9c-.1-6.6 6.5-6.6 6.4 0l7.3 3.9-3.6-6.5-3.1-2.3 2.4.9C15.8 9.7 13.5 5.6 12 1Z"/></symbol>
+ <symbol id="os-source" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
  <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.79-.25.79-.56V20.6c-3.24.7-3.92-1.37-3.92-1.37-.53-1.35-1.3-1.7-1.3-1.7-1.06-.72.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.05 1.79 2.74 1.27 3.41.97.1-.76.41-1.27.75-1.56-2.58-.3-5.3-1.3-5.3-5.76 0-1.27.46-2.31 1.2-3.12-.12-.29-.51-1.48.12-3.08 0 0 .98-.31 3.2 1.19a11.2 11.2 0 0 1 5.8 0c2.23-1.5 3.2-1.19 3.2-1.19.64 1.6.24 2.79.12 3.08.75.81 1.2 1.85 1.2 3.12 0 4.48-2.72 5.46-5.31 5.75.42.36.79 1.07.79 2.15v3.17c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></symbol>
  <symbol id="out" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
  <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
@@ -226,53 +370,97 @@ footer>div{display:flex;gap:20px}
  <symbol id="tick" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
  <symbol id="terminal" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7"/></symbol>
 </svg>
-<header class="navbar wrap" id="top">
- <a class="brand" href="#top"><svg aria-hidden="true"><use href="#logo"/></svg>ytm-tui</a>
- <nav class="links" aria-label="Main"><a href="#features">Features</a><a href="#shortcuts">Shortcuts</a><a href="#install">Install</a></nav>
- <a class="btn github" href="https://github.com/Pranab-kr/ytm-tui"><svg class="icon"><use href="#github"/></svg>GitHub<svg class="icon"><use href="#out"/></svg></a>
+<header class="navbar wrap">
+ <a class="brand" href="#top"><img src="icon.png" alt="">ytm-tui</a>
+ <a class="release" href="https://github.com/Pranab-kr/ytm-tui/releases/tag/v0.4.0" aria-label="Release notes for v0.4.0">v0.4.0</a>
+ <nav class="links" aria-label="Main">
+  <a href="#demo">Live demo</a><a href="#install">Install</a><a href="#shortcuts">Shortcuts</a>
+ </nav>
+ <div class="nav-actions">
+  <button class="btn" id="site-theme" aria-label="Dark mode" aria-pressed="false">
+   <svg class="icon moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 13.5A9 9 0 0 1 10.5 3.2 9 9 0 1 0 20.8 13.5Z"/></svg>
+   <svg class="icon sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+  </button>
+  <a class="btn github" href="https://github.com/Pranab-kr/ytm-tui"><svg class="icon"><use href="#github"/></svg>GitHub<svg class="icon"><use href="#out"/></svg></a>
+ </div>
 </header>
 <main>
 <section class="hero" aria-labelledby="headline">
- <svg class="waves" viewBox="0 0 1500 460" preserveAspectRatio="none" aria-hidden="true">
-  <defs><linearGradient id="fade" x2="78%"><stop stop-color="#ee5727" stop-opacity=".85"/><stop offset=".55" stop-color="#ed6530" stop-opacity=".58"/><stop offset="1" stop-color="#ed6530" stop-opacity="0"/></linearGradient></defs>
-  <g id="lines" fill="none" stroke="url(#fade)" stroke-width="1.2"></g>
-  <use href="#lines" transform="translate(1500 498) scale(-1 -1)"/>
- </svg>
- <div class="intro">
-  <a class="release" href="https://github.com/Pranab-kr/ytm-tui/releases/latest">v0.4.0<span>Release notes</span><svg class="icon"><use href="#out"/></svg></a>
-  <h1 id="headline">YouTube Music<br>in your <em>terminal.</em></h1>
-  <p>A keyboard-first music player with synced lyrics, offline listening, and colors that follow the album art.</p>
-  <div class="actions">
-   <a class="btn primary" href="#install"><svg class="icon"><use href="#download"/></svg>Get ytm-tui</a>
-   <button class="btn" id="listen" type="button"><svg class="icon"><use href="#start"/></svg><span>Play demo</span></button>
+ <div class="wrap hero-inner">
+  <div class="intro">
+   <h1 id="headline">YouTube Music<br>in your <span>terminal</span></h1>
+   <p>A keyboard-first player with synced lyrics, album art, and offline listening for Windows and Linux.</p>
+   <div class="actions">
+    <a class="btn primary" href="#install"><svg class="icon"><use href="#download"/></svg>Install ytm-tui</a>
+    <button class="btn" id="listen"><svg class="icon"><use href="#start"/></svg><span>Play demo</span></button>
+   </div>
+  </div>
+  <div class="artwork">
+   <svg class="waves" viewBox="0 0 900 350" preserveAspectRatio="none" aria-hidden="true">
+    <defs><linearGradient id="fade"><stop stop-color="#f04416" stop-opacity="0"/><stop offset=".2" stop-color="#f04416" stop-opacity=".59"/><stop offset=".77" stop-color="#f04416" stop-opacity=".68"/><stop offset="1" stop-color="#f04416" stop-opacity="0"/></linearGradient></defs>
+    <g id="lines" stroke="url(#fade)" fill="none" stroke-width="1"></g>
+   </svg>
+   <button class="record" aria-label="Play ytm-tui demo record">
+    <span class="vinyl" aria-hidden="true">
+     <svg class="label" viewBox="0 0 100 100">
+      <circle cx="50" cy="50" r="50" fill="currentColor"/>
+      <g fill="none" stroke="#201c1b" stroke-width=".7">
+       <circle cx="50" cy="50" r="46"/><circle cx="50" cy="50" r="44"/>
+       <circle cx="50" cy="50" r="14"/><path d="M14 46h18m-18 8h18m36-8h18m-18 8h18"/>
+      </g>
+      <circle cx="50" cy="50" r="4" fill="#f8f7f2" stroke="#201c1b"/>
+      <use href="#logo" x="39" y="14" width="22" height="18" color="#191918"/>
+      <text x="50" y="79" font-family="monospace" text-anchor="middle" font-weight="bold" font-size="9">ytm-tui</text>
+     </svg>
+    </span>
+    <span class="sleeve"><canvas id="jacket" width="800" height="800" aria-hidden="true"></canvas></span>
+   </button>
   </div>
  </div>
 </section>
-<figure class="demo-zone" id="demo" aria-label="Interactive preview with original instrumental loops">
+
+<figure class="demo-zone wrap" id="demo" aria-label="Interactive terminal with original instrumental loops">
  <div class="player">
-  <div class="titlebar"><div class="dots" aria-hidden="true"><i></i><i></i><i></i></div><span><svg class="icon"><use href="#terminal"/></svg>ytm-tui</span></div>
+  <div class="titlebar">
+   <div class="window-buttons" aria-hidden="true"><i></i><i></i><i></i></div>
+   <span><svg class="icon"><use href="#terminal"/></svg>ytm-tui — live demo</span>
+   <label class="theme-picker">
+    <svg class="icon"><use href="#contrast"/></svg>
+    <select id="theme" aria-label="Demo theme">
+     <option>Neutral</option><option>Tokyo Night</option><option>Gruvbox</option><option>Nord</option>
+     <option>Dracula</option><option>Adaptive</option><option>Dawn</option><option>Paper</option>
+    </select>
+    <svg class="icon"><use href="#chevron"/></svg>
+   </label>
+  </div>
   <div class="console">
    <div class="rail" aria-hidden="true">
-    <div class="shell-brand"><svg><use href="#wave"/></svg>ytm-tui</div>
-    <div class="rail-item"><svg class="icon"><use href="#home"/></svg>Home</div>
+    <div class="shell-brand"><img src="icon.png" alt="">ytm-tui</div>
+    <div class="rail-item" data-key="1"><svg class="icon"><use href="#home"/></svg>Home</div>
     <h4>Library</h4>
-    <div class="rail-item"><svg class="icon"><use href="#list"/></svg>Playlists</div>
-    <div class="rail-item"><svg class="icon"><use href="#heart"/></svg>Favorites</div>
-    <div class="rail-item"><svg class="icon"><use href="#disc"/></svg>Albums</div>
-    <div class="rail-item"><svg class="icon"><use href="#person"/></svg>Artists</div>
+    <div class="rail-item" data-key="2"><svg class="icon"><use href="#list"/></svg>Playlists</div>
+    <div class="rail-item" data-key="3"><svg class="icon"><use href="#heart"/></svg>Fav</div>
+    <div class="rail-item" data-key="4"><svg class="icon"><use href="#disc"/></svg>Albums</div>
+    <div class="rail-item" data-key="5"><svg class="icon"><use href="#person"/></svg>Artists</div>
     <h4>Player</h4>
-    <div class="rail-item"><svg class="icon"><use href="#search"/></svg>Search</div>
-    <div class="rail-item current"><svg class="icon"><use href="#queue"/></svg>Queue</div>
-    <div class="rail-item"><svg class="icon"><use href="#download"/></svg>Downloads</div>
+    <div class="rail-item" data-key="6"><svg class="icon"><use href="#search"/></svg>Search</div>
+    <div class="rail-item current" data-key="7"><svg class="icon"><use href="#queue"/></svg>Queue</div>
+    <div class="rail-item" data-key="8"><svg class="icon"><use href="#download"/></svg>Downloads</div>
    </div>
    <div class="queue">
-    <div class="queue-title"><strong>Queue</strong><span class="counter">6 tracks</span></div>
+    <div class="queue-title">
+     <strong>Queue</strong><span class="counter">6 tracks</span>
+     <svg id="spectrum" viewBox="0 0 110 24" aria-hidden="true"></svg>
+    </div>
     <div class="table-head" aria-hidden="true"><span>#</span><span>Track</span><span>Album</span><span>Time</span></div>
     <div id="songs" role="group" aria-label="Select a demo track"></div>
    </div>
    <div class="visuals">
     <canvas id="cover" width="480" height="480" aria-label="Illustrated cover art"></canvas>
-    <div><div class="lyric-title">Lyrics <small>· synced</small></div><div id="verse"></div></div>
+    <div>
+     <button class="lyric-title" aria-expanded="true" aria-controls="verse">Lyrics <small>· synced</small><span data-verb="Hide">[y] Hide</span></button>
+     <div id="verse"></div>
+    </div>
    </div>
   </div>
   <div class="deck">
@@ -287,70 +475,268 @@ footer>div{display:flex;gap:20px}
    <div class="timer"><span id="time">0:00</span><input type="range" id="progress" value="0" min="0" step=".1" aria-label="Seek demo track"><span id="duration"></span></div>
   </div>
  </div>
- <figcaption class="caption"><span>Interactive demo</span> · <span>Select a track</span><span class="desk-only">or press</span> <kbd>Space</kbd><span class="desk-only">to play</span></figcaption>
+ <figcaption class="caption">
+  <span id="demo-note">Select a track to hear an original demo loop.</span>
+  <button data-action="play"><kbd>Space</kbd> Play / pause</button>
+  <button data-action="prev"><kbd>p</kbd> Prev</button>
+  <button data-action="next"><kbd>n</kbd> Next</button>
+  <button data-action="theme"><kbd>t</kbd> Theme</button>
+  <button data-action="lyrics"><kbd>y</kbd> Lyrics</button>
+ </figcaption>
 </figure>
 <div class="wrap details">
- <section id="features">
-  <div class="eyebrow">Features</div>
-  <h2>Made for <em>listening.</em></h2>
-  <div class="feature-grid">
-   <article><svg class="icon"><use href="#disc"/></svg><h3>Colors from your covers</h3><p>Each track sets the palette. Press T to switch between cover colors and a fixed theme.</p></article>
-   <article><svg class="icon"><use href="#list"/></svg><h3>Lyrics in time</h3><p>Follow the current line as it plays. Press Y to read the pronunciation in Latin letters or return to the original script.</p></article>
-   <article><svg class="icon"><use href="#download"/></svg><h3>Music on the go</h3><p>Save a track with one keystroke. Open Downloads to play it even when you're offline.</p></article>
+ <section id="install" aria-labelledby="install-title">
+  <div class="summary">
+   <p class="meta">v0.4.0 &nbsp;/&nbsp; x86-64</p>
+   <h2 id="install-title">Installation</h2>
+   <p>Choose your platform to get started. Audio playback is built in. Keep <a href="https://github.com/yt-dlp/yt-dlp">yt-dlp</a> up to date for streams and downloads.</p>
+   <p class="check">Verify your download with <a href="https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/SHA256SUMS.txt">SHA256 checksums</a> or browse <a href="https://github.com/Pranab-kr/ytm-tui/releases/tag/v0.4.0">all release files</a>.</p>
   </div>
- </section>
- <section class="split" id="shortcuts">
-  <div><div class="eyebrow">Shortcuts</div><h2>Stay on the <em>keys.</em></h2><p>Search, queue a track, and jump back to the current song. Press <kbd>?</kbd> in the app to see every shortcut.</p></div>
-  <div class="shortcuts">
-   <div>Play or pause <kbd>Space</kbd></div><div>Search <kbd>S</kbd></div>
-   <div>Next / previous <span><kbd>n</kbd><kbd>p</kbd></span></div><div>Add to queue <kbd>a</kbd></div>
-   <div>Lyrics <kbd>y</kbd></div><div>Current track <kbd>c</kbd></div>
-   <div>Cover colors <kbd>T</kbd></div><div>Download <kbd>d</kbd></div>
-  </div>
- </section>
- <section class="split" id="install">
-  <div><div class="eyebrow">Install</div><h2>Get <em>ytm-tui.</em></h2><p>Search and play as a guest, or sign in for your library. Audio playback is built in. Install yt-dlp so the player can find streams.</p></div>
-  <div>
-   <div class="install-tabs" role="group" aria-label="Installation platform">
-    <button data-os="linux" aria-pressed="true">Linux</button>
-    <button data-os="windows" aria-pressed="false">Windows</button>
-    <button data-os="source" aria-pressed="false">Source</button>
+  <div class="setup">
+   <div class="platforms" role="group" aria-label="Installation platform" hidden>
+    <button aria-controls="windows"><svg class="icon"><use href="#os-windows"/></svg>Windows</button>
+    <button aria-controls="linux"><svg class="icon"><use href="#terminal"/></svg>Linux</button>
+    <button aria-controls="arch"><svg class="icon"><use href="#os-arch"/></svg>Arch Linux</button>
+    <button aria-controls="source"><svg class="icon"><use href="#os-source"/></svg>From source</button>
    </div>
-   <div id="instructions" aria-live="polite">
-    <p id="guide">On Ubuntu or Debian, run the command below. Extract the Linux archive and move ytm-tui to ~/.local/bin.</p>
-    <div class="command"><code id="cmd">sudo apt install yt-dlp</code><button id="copy-command" type="button" aria-label="Copy command"><svg class="icon"><use href="#copy"/></svg></button></div>
-    <a id="download-link" class="text-link" href="https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-linux.tar.gz"><span>Download Linux archive</span><svg class="icon"><use href="#out"/></svg></a>
+   <div class="instructions" id="windows">
+    <h3>Windows</h3>
+    <ol>
+     <li><h4>Install yt-dlp in PowerShell</h4>
+      <div class="command"><code>winget install yt-dlp.yt-dlp</code></div>
+     </li>
+     <li><h4>Download and run the installer</h4>
+      <a class="btn primary" href="https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-windows-setup.exe"><svg class="icon"><use href="#download"/></svg>Windows installer (.exe)</a>
+      <p>For a portable setup, extract the <a href="https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-windows.zip">Windows ZIP</a> and double-click <code>ytm-tui.exe</code>.</p>
+     </li>
+     <li><h4>Open a new terminal after installation</h4>
+      <div class="command"><code>ytm-tui</code></div>
+     </li>
+    </ol>
+   </div>
+   <div class="instructions" id="linux">
+    <h3>Linux</h3>
+    <ol>
+     <li><h4>Install yt-dlp</h4>
+      <p>Audio output uses ALSA. Install its runtime library if your system lacks it.</p>
+      <label hidden>Distribution <select class="dist"><option>Ubuntu / Debian</option><option>Fedora</option></select></label>
+      <noscript>On Fedora, use <code>sudo dnf install yt-dlp</code>. On Ubuntu or Debian, run the following command.</noscript>
+      <div class="command"><code id="dependency">sudo apt install yt-dlp</code></div>
+     </li>
+     <li><h4>Download and extract the player</h4>
+      <p>Use curl or download the <a href="https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-linux.tar.gz">Linux archive</a> directly and skip the first line.</p>
+      <div class="command"><code>curl -fLO https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-linux.tar.gz
+tar -xzf ytm-tui-v0.4.0-x86_64-linux.tar.gz
+install -Dm755 ytm-tui-v0.4.0-x86_64-linux/ytm-tui ~/.local/bin/ytm-tui</code></div>
+     </li>
+     <li><h4>Launch the player</h4>
+      <div class="command"><code>~/.local/bin/ytm-tui</code></div>
+      <p>Add <code>~/.local/bin</code> to your <code>PATH</code> to run <code>ytm-tui</code> from any folder.</p>
+     </li>
+    </ol>
+   </div>
+   <div class="instructions" id="arch">
+    <h3>Arch Linux</h3>
+    <ol>
+     <li><h4>Download the pacman package</h4>
+      <p>Save the <a href="https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-bin-0.4.0-1-x86_64.pkg.tar.zst">Arch package</a> directly or run this command.</p>
+      <div class="command"><code>curl -fLO https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-bin-0.4.0-1-x86_64.pkg.tar.zst</code></div>
+     </li>
+     <li><h4>Install with pacman</h4>
+      <p>Run this in the download folder. Pacman also installs <code>yt-dlp</code> and <code>alsa-lib</code>.</p>
+      <div class="command"><code>sudo pacman -U ytm-tui-bin-0.4.0-1-x86_64.pkg.tar.zst</code></div>
+     </li>
+     <li><h4>Launch the player</h4>
+      <div class="command"><code>ytm-tui</code></div>
+     </li>
+    </ol>
+   </div>
+   <div class="instructions" id="source">
+    <h3>From source</h3>
+    <ol>
+     <li><h4>Prepare the build tools</h4>
+      <p>Install Git and <a href="https://rustup.rs/">Rust via rustup</a>. On Windows use the MSVC toolchain, Visual Studio C++ build tools and <code>winget install yt-dlp.yt-dlp</code>.</p>
+      <p>Linux needs a C compiler, pkg-config and ALSA development files. Use this command on Ubuntu or Debian.</p>
+      <div class="command"><code>sudo apt install git build-essential pkg-config libasound2-dev yt-dlp</code></div>
+     </li>
+     <li><h4>Build the current source</h4>
+      <div class="command"><code>git clone https://github.com/Pranab-kr/ytm-tui.git
+cd ytm-tui
+cargo build --locked --release -p ytm-app</code></div>
+     </li>
+     <li><h4>Run the binary from the project folder</h4>
+      <p>On Linux</p><div class="command"><code>./target/release/ytm-tui</code></div>
+      <p>In Windows PowerShell</p><div class="command"><code>.\target\release\ytm-tui.exe</code></div>
+     </li>
+    </ol>
+   </div>
+   <div class="start">
+    <h3>Play your first song</h3>
+    <p>Guest mode opens in Search. Type a song name, use the arrow keys to select a result and press <kbd>Enter</kbd> to play. <a href="https://github.com/Pranab-kr/ytm-tui#2-sign-in">Sign in for your library</a>.</p>
+    <p>The demo shows Neutral, the default in the current source. The v0.4.0 downloads start with cover colors.</p>
+   </div>
+  </div>
+ </section>
+ <section id="shortcuts" aria-labelledby="shortcut-title">
+  <div class="section-title">
+   <h2 id="shortcut-title">Keyboard shortcuts</h2>
+   <p>Press <kbd>?</kbd> in the app for <a href="https://github.com/Pranab-kr/ytm-tui#keybindings">all shortcuts</a>.</p>
+  </div>
+  <div class="shortcuts" id="features">
+   <div>
+    <h3><svg class="icon"><use href="#disc"/></svg>Playback</h3>
+    <p>Start a track, skip ahead or jump back to the song that’s playing.</p>
+    <dl>
+     <div><dt>Play or pause</dt><dd><kbd>Space</kbd></dd></div>
+     <div><dt>Previous / next</dt><dd><kbd>p</kbd> <kbd>n</kbd></dd></div>
+     <div><dt>Volume down / up</dt><dd><kbd>−</kbd> <kbd>+</kbd></dd></div>
+     <div><dt>Current track</dt><dd><kbd>c</kbd></dd></div>
+    </dl>
+   </div>
+   <div>
+    <h3><svg class="icon"><use href="#queue"/></svg>Queue &amp; downloads</h3>
+    <p>Line up tracks or save them for your next trip offline.</p>
+    <dl>
+     <div><dt>Search</dt><dd><kbd>S</kbd></dd></div>
+     <div><dt>Add to queue</dt><dd><kbd>a</kbd></dd></div>
+     <div><dt>Download track</dt><dd><kbd>d</kbd></dd></div>
+     <div><dt>Queue / downloads</dt><dd><kbd>7</kbd> <kbd>8</kbd></dd></div>
+    </dl>
+   </div>
+   <div>
+    <h3><svg class="icon"><use href="#contrast"/></svg>Lyrics &amp; themes</h3>
+    <p>Read lyrics in time with the music or match the player to the album art.</p>
+    <dl>
+     <div><dt>Show or hide lyrics</dt><dd><kbd>y</kbd></dd></div>
+     <div><dt>Romanize lyrics</dt><dd><kbd>Y</kbd></dd></div>
+     <div><dt>Cycle themes</dt><dd><kbd>t</kbd></dd></div>
+     <div><dt>Cover colors</dt><dd><kbd>T</kbd></dd></div>
+    </dl>
    </div>
   </div>
  </section>
 </div>
 </main>
 <footer class="wrap">
- <a class="brand" href="#top"><svg><use href="#logo"/></svg>ytm-tui</a>
+ <a class="brand" href="#top"><img src="icon.png" alt="">ytm-tui</a>
  <p>Independent open-source project. Unaffiliated with YouTube.</p>
  <div><a href="https://github.com/Pranab-kr/ytm-tui/blob/main/LICENSE">MIT License</a><a href="https://github.com/Pranab-kr/ytm-tui/issues">Issues ↗</a></div>
 </footer>
 <script>
 "use strict";
 const $ = selector => document.querySelector(selector);
-const repo = 'https://github.com/Pranab-kr/ytm-tui';
-const waves = $('#lines');
-for (let i=0;i<39;i++) {
-  const p=i/38, y=191+116*p;
-  const line=document.createElementNS(waves.namespaceURI,'path');
-  line.setAttribute('d','M-15 '+y+' C 65 '+(19+270*p)+' 122 '+(99+303*p)+' 192 '+(224+24*p)+' S 311 '+(394-264*p)+' 464 '+(224+28*p));
-  line.style.animationDelay=(-p*3.4)+'s';
-  waves.append(line);
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const siteToggle = $('#site-theme');
+function syncSiteToggle() {
+  const dark = document.documentElement.dataset.siteTheme === 'dark';
+  siteToggle.setAttribute('aria-pressed', dark);
+  siteToggle.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
 }
+syncSiteToggle();
+systemDark.addEventListener('change', () => {
+  if (!savedTheme) {
+    applySiteTheme();
+    syncSiteToggle();
+  }
+});
+siteToggle.onclick = () => {
+  savedTheme = document.documentElement.dataset.siteTheme === 'dark' ? 'light' : 'dark';
+  applySiteTheme();
+  syncSiteToggle();
+  try { localStorage.setItem(themeKey, savedTheme); } catch { /* Use the current tab only. */ }
+};
 
-if ('IntersectionObserver' in window) {
-  const reveals=new IntersectionObserver(entries=>{
-    for(const entry of entries)if(entry.isIntersecting){
-      entry.target.classList.add('entered');
-      reveals.unobserve(entry.target);
+// Let the record lean toward the pointer without moving its hit target.
+const record = $('.record');
+const artworkStage = $('.artwork');
+artworkStage.onpointermove = event => {
+  if (event.pointerType !== 'mouse' || reducedMotion.matches) return;
+  const box = artworkStage.getBoundingClientRect();
+  record.style.setProperty('--pitch', (0.5-(event.clientY-box.top)/box.height)*10+'deg');
+  record.style.setProperty('--yaw', ((event.clientX-box.left)/box.width-0.5)*14+'deg');
+};
+artworkStage.onpointerleave = () => {
+  record.style.removeProperty('--pitch');
+  record.style.removeProperty('--yaw');
+};
+
+// Reveal each section once. Content stays visible without observer support.
+if (!reducedMotion.matches && 'IntersectionObserver' in window) {
+  const reveal = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      reveal.unobserve(entry.target);
+      if (!reducedMotion.matches) {
+        entry.target.animate([{opacity:.3, translate:'0 20px'}, {opacity:1, translate:'0 0'}],
+          {duration:450, easing:'ease-out'});
+      }
     }
   });
-  document.querySelectorAll('.details section').forEach(section=>reveals.observe(section));
+  for (const section of document.querySelectorAll('#demo, .details section')) reveal.observe(section);
+}
+
+// Keep every guide and download link available when scripts are disabled.
+const platforms = $('.platforms');
+const choices = platforms.querySelectorAll('button');
+function showGuide(platform) {
+  for (const button of choices) {
+    const id = button.getAttribute('aria-controls');
+    button.setAttribute('aria-pressed', id === platform);
+    document.getElementById(id).hidden = id !== platform;
+  }
+}
+for (const button of choices) {
+  button.onclick = () => showGuide(button.getAttribute('aria-controls'));
+}
+showGuide(/Linux/.test(navigator.platform) ? 'linux' : 'windows');
+platforms.hidden = false;
+$('.setup').classList.add('guided');
+const distro = $('.dist');
+distro.parentElement.hidden = false;
+distro.onchange = () => {
+  $('#dependency').textContent = distro.selectedIndex ? 'sudo dnf install yt-dlp' : 'sudo apt install yt-dlp';
+};
+distro.onchange();
+
+for (const code of document.querySelectorAll('.command code')) {
+  const button = document.createElement('button');
+  button.setAttribute('aria-label', 'Copy command');
+  button.innerHTML = '<svg class="icon"><use href="#copy"/></svg><span role="status"></span>';
+  let reset;
+  button.onclick = async () => {
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      copied = true;
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      copied = document.execCommand('copy');
+      if (copied) selection.removeAllRanges();
+    }
+    button.querySelector('use').setAttribute('href', copied ? '#tick' : '#copy');
+    button.querySelector('span').textContent = copied ? 'Copied' : 'Selected for manual copy';
+    clearTimeout(reset);
+    reset = setTimeout(() => {
+      button.querySelector('use').setAttribute('href', '#copy');
+      button.querySelector('span').textContent = '';
+    }, 1800);
+  };
+  code.after(button);
+}
+
+const waves = $('#lines');
+for (let i = 0; i < 32; i++) {
+  const t = i / 31;
+  const line = document.createElementNS(waves.namespaceURI, 'path');
+  line.style.setProperty('--delay', -t*1.6+'s');
+  line.setAttribute('d', `M0 177 Q80 ${59+226*t} 170 177 T405 177
+    C523 ${280-160*t} 548 ${322-286*t} 664 ${187-22*t}
+    S797 ${4+355*t} 900 177`);
+  waves.append(line);
 }
 
 const tracks = [
@@ -371,9 +757,10 @@ const clock = seconds => Math.floor(seconds / 60) + ':' + String(Math.floor(seco
 
 // Seeded artwork keeps the thumbnail and the large print identical on every visit.
 function artwork(index) {
-  const canvas=document.createElement('canvas'), n=480;
-  canvas.width=canvas.height=n;
+  const canvas=document.createElement('canvas'), n=480, scale=index===0?2:1;
+  canvas.width=canvas.height=n*scale;
   const ctx=canvas.getContext('2d',{willReadFrequently:true});
+  ctx.scale(scale,scale);
   let seed=1977+index*701;
   const random=()=>((seed=Math.imul(1664525,seed)+1013904223>>>0)/4294967296);
   function gradient(colors) {
@@ -405,9 +792,30 @@ function artwork(index) {
       }
     }
   }
-  if(index===0 || index===5) {
-    gradient(index===0?['#c72d17','#ff602c','#ffac60','#ffd590']:['#ec8653','#ffceb2','#fff1d8']);
-    circle(index?168:275,167,index?97:111,'#ffe5ae');
+  if(index===0) {
+    gradient(['#f0340c','#ff551b','#ff7932']);
+    circle(273,181,123,'#fff3cf');
+    // Broken wisps of cloud across the sun.
+    for(let i=0;i<100;i++){
+      ctx.fillStyle='rgba(255,119,53,'+random()*.18+')';
+      ctx.fillRect(130+random()*155,177+random()*75,random()*200,random()*2);
+    }
+    ridge([[0,222],[66,179],[124,216],[186,185],[252,226],[335,162],[407,188],[480,176]],'#ff6c31',26,0);
+    ridge([[0,155],[67,183],[126,243],[214,224],[278,264],[346,213],[480,254]],'#ea4519',33,1);
+    ridge([[0,273],[138,278],[240,286],[323,254],[420,195],[480,179]],'#b62f13',32,4);
+    ridge([[0,223],[60,235],[161,277],[224,293],[332,334],[480,246]],'#8f2615',26,6);
+    ridge([[0,312],[103,296],[212,326],[313,281],[400,264],[480,215]],'#551e15',17,9);
+    ridge([[0,232],[76,266],[147,298],[261,351],[360,362],[480,314]],'#331d19',19,12);
+    ridge([[0,335],[114,372],[243,366],[345,328],[417,308],[480,285]],'#201b19',16,19);
+    ridge([[0,272],[70,326],[235,383],[321,361],[480,323]],'#121416',11,38);
+    ctx.strokeStyle='#201a17';ctx.lineWidth=2.2;
+    for(const [x,y,r] of [[69,121,9],[95,97,6],[120,112,10],[147,80,5],[166,104,6],[195,91,4]]){
+      ctx.beginPath();ctx.moveTo(x-r,y-3);ctx.quadraticCurveTo(x-3,y-3,x,y+3);
+      ctx.quadraticCurveTo(x+3,y-2,x+r,y-5);ctx.stroke();
+    }
+  } else if(index===5) {
+    gradient(['#ec8653','#ffceb2','#fff1d8']);
+    circle(168,167,97,'#ffe5ae');
     for(let i=0;i<150;i++){
       ctx.fillStyle='rgba(255,211,163,'+random()*.16+')';
       ctx.fillRect(random()*540-80,110+random()*139,random()*164,random()*2+.4);
@@ -433,9 +841,11 @@ function artwork(index) {
     ridge([[0,143],[61,168],[190,290],[300,321],[480,371]],'#152b39',21,12);
   } else if (index===2 || index===3) {
     gradient(index===2?['#eab84e','#f8ded2']:['#ffad98','#b14b41']);
-    ctx.translate(240,240);ctx.rotate(index===2?-.5:.36);
-    for(let i=0;i<14;i++)circle(0,(i-7)*5,200-i*13,i%2?'#f6e4ce':index===2?'#392d20':'#79251e');
+    ctx.save();
+    ctx.translate(240,215);ctx.rotate(index===2?-.5:.36);
+    for(let i=0;i<14;i++)circle(0,(i-7)*5,168-i*11,i%2?'#f6e4ce':index===2?'#392d20':'#79251e');
     circle(0,25,34,index===2?'#e44215':'#f29876');
+    ctx.restore();
   } else {
     gradient(['#101727','#314f68','#f3a069']);
     circle(113,141,52,'#e6daca');
@@ -445,9 +855,25 @@ function artwork(index) {
       for(let j=y+8;j<480;j+=11) if(random()>.7){ctx.fillStyle='#edb369';ctx.fillRect(x+6,j,8,5)}
     }
   }
-  const frame=ctx.getImageData(0,0,n,n);
+  // Use the same catalog design on the jacket, player cover and queue thumbnail.
+  const [title, artist] = tracks[index];
+  ctx.fillStyle=[2,3,5].includes(index)?'#271c19':'#fff8e2';
+  ctx.font='bold 14px monospace';
+  ctx.fillText('YTM—00'+(index+1),26,36);
+  ctx.fillText('STEREO',398,36);
+  if(index!==2)ctx.fillStyle='#fff8e2';
+  ctx.font='bold 46px Arial';
+  ctx.letterSpacing='-2.4px';
+  ctx.fillText(title,23,422);
+  ctx.letterSpacing='2.4px';
+  ctx.font='bold 15px monospace';
+  ctx.fillText(artist.toUpperCase(),26,450);
+  for(let x=380;x<453;x+=2+Math.floor(random()*4)){
+    ctx.fillRect(x,414,1+random()*2,36);
+  }
+  const frame=ctx.getImageData(0,0,canvas.width,canvas.height);
   for(let k=0;k<frame.data.length;k+=4){
-    const noise=(random()+random()-1)*34;
+    const noise=(random()+random()-1)*(index===0?60:40);
     for(let channel=k;channel<k+3;channel++)frame.data[channel]+=noise;
   }
   ctx.putImageData(frame,0,0);
@@ -459,7 +885,10 @@ const rows=tracks.map(([title,artist,album,seconds],index)=>{
   const row=document.createElement('button');
   row.className='track';
   row.innerHTML='<span class="num"></span><span class="song"><img alt=""><span><b></b><small></small></span></span><span class="album"></span><span class="length"></span>';
-  row.querySelector('img').src=covers[index].toDataURL('image/jpeg',.84);
+  const thumb = document.createElement('canvas');
+  thumb.width = thumb.height = 80;
+  thumb.getContext('2d').drawImage(covers[index],0,0,80,80);
+  row.querySelector('img').src=thumb.toDataURL();
   row.querySelector('b').textContent=title;
   row.querySelector('small').textContent=artist;
   row.querySelector('.album').textContent=album;
@@ -470,7 +899,7 @@ const rows=tracks.map(([title,artist,album,seconds],index)=>{
 });
 
 // Original instrumental loops. The audio context opens only on a play gesture.
-let audio, source, current=0, playing=false, position=74, startedAt=0, verseIndex=-1;
+let audio, analyser, source, current=0, playing=false, position=74, startedAt=0, verseIndex=-1;
 const buffers=new Map();
 function makeLoop(index){
   const rate=24000, beat=60/(76+index*5), length=Math.round(rate*beat*16);
@@ -498,18 +927,51 @@ function makeLoop(index){
   });
   return buffer;
 }
+// Read the low and mid frequencies where the demo instruments sit.
+const spectrum = $('#spectrum');
+const bins = new Uint8Array(28);
+const bars = Array.from(bins, (_, i) => {
+  const rect = document.createElementNS(spectrum.namespaceURI, 'rect');
+  rect.setAttribute('x', i*4);
+  rect.setAttribute('width', 2);
+  spectrum.append(rect);
+  return rect;
+});
+function meter(){
+  const live = playing && !reducedMotion.matches;
+  if (live) {
+    analyser.getByteFrequencyData(bins);
+    // Let the bass open up the waveform behind the record.
+    const bass = (bins[1]+bins[2]+bins[3])/765;
+    waves.style.setProperty('--amplitude', .76+bass*.65);
+  } else {
+    waves.style.removeProperty('--amplitude');
+  }
+  bars.forEach((bar,i) => {
+    const height = live ? 2 + Math.round(21*bins[i]/255) : 2 + Math.round(12*Math.sin(i*7)**2*Math.sin(i*.42)**2);
+    bar.setAttribute('y', 12-height/2);
+    bar.setAttribute('height', height);
+  });
+}
+
 function play(){
   try{
-    audio??=new AudioContext();
+    if(!audio) {
+      audio=new AudioContext();
+      analyser=audio.createAnalyser();
+      analyser.fftSize=1024;
+      analyser.smoothingTimeConstant=.48;
+      analyser.connect(audio.destination);
+    }
     audio.resume();
     if(!buffers.has(current))buffers.set(current,makeLoop(current));
     source=audio.createBufferSource();source.buffer=buffers.get(current);source.loop=true;
-    source.connect(audio.destination);
+    source.connect(analyser);
     startedAt=audio.currentTime-position;
     source.start(0,position%source.buffer.duration);playing=true;
   }catch{
     playing=false;
-    $('.caption').textContent='Audio unavailable in this view. Open the page in a browser to play.';
+    $('#demo-note').textContent='Audio unavailable in this view. Open the page in a browser to play.';
   }
   paint();
 }
@@ -524,15 +986,43 @@ function select(index,resume=playing){
   current=(index+tracks.length)%tracks.length;
   position=0;verseIndex=-1;
   if(resume)play();else paint();
-  if(matchMedia('(prefers-reduced-motion: no-preference)').matches)
+  if(!reducedMotion.matches){
     $('#cover').animate([{opacity:.4,transform:'scale(.96)'},{opacity:1,transform:'scale(1)'}],{duration:320,easing:'ease-out'});
+    $('#jacket').animate([{opacity:.55,transform:'scale(1.06)'},{opacity:1,transform:'scale(1)'}],{duration:420,easing:'ease-out'});
+  }
 }
+
+// Approximate terminal backgrounds and adjust small web text for contrast.
+const palettes = {
+  'Tokyo Night': ['#7aa2f7','#2a2f41','#1a1b26','#c0caf5','#97a1cc','#ffffff'],
+  Gruvbox: ['#fabd2f','#3c3836','#282828','#ebdbb2','#bdae93','#fbf1c7'],
+  Nord: ['#88c0d0','#3b4252','#2e3440','#d8dee9','#adb9cf','#eceff4'],
+  Dracula: ['#cfaefa','#44475a','#282a36','#f8f8f2','#abb5d9','#ffffff'],
+  Dawn: ['#20607a','#dfdad9','#faf4ed','#575279','#655f73','#1f1d2e'],
+  Paper: ['#1c6b8c','#e8e5d8','#fffef7','#33322e','#686557','#111110']
+};
+const theme = $('#theme');
+let fixedTheme = 'Neutral';
+function setTheme(name){
+  theme.value=name;
+  if(name!=='Adaptive')fixedTheme=name;
+  const colors = name==='Adaptive' ? [tracks[current][4],tracks[current][5]] : palettes[name];
+  const style = $('.player').style;
+  ['--hot','--selection','--panel','--text','--quiet','--bright'].forEach((role,i)=>{
+    if(colors?.[i])style.setProperty(role,colors[i]);
+    else style.removeProperty(role);
+  });
+}
+theme.onchange = () => setTheme(theme.value);
+
 function paint(){
-  const [title,artist,,seconds,accent,selection]=tracks[current];
+  const [title,artist,,seconds,accent]=tracks[current];
   const verb=playing?'Pause':'Play';
-  $('.player').classList.toggle('is-playing',playing);
-  $('.player').style.setProperty('--hot',accent);
-  $('.player').style.setProperty('--selection',selection);
+  document.body.classList.toggle('running',playing);
+  record.setAttribute('aria-label',verb+' '+title+' by '+artist+' in the ytm-tui demo');
+  record.style.setProperty('--disc-color',current ? accent : '#ff5020');
+  setTheme(theme.value);
+  meter();
   $('#trackname').textContent=title+' — '+artist;
   $('#state').textContent=playing?'PLAYING':'PAUSED';
   $('#duration').textContent=clock(seconds);
@@ -540,12 +1030,13 @@ function paint(){
   $('#listen span').textContent=verb+' demo';
   $('#play').setAttribute('aria-label',verb+' demo');
   for(const id of ['#play','#listen'])$(id+' use').setAttribute('href',playing?'#pause':'#start');
-  $('#cover').getContext('2d').drawImage(covers[current],0,0);
+  for(const canvas of [$('#cover'),$('#jacket')]){
+    canvas.getContext('2d').drawImage(covers[current],0,0,canvas.width,canvas.height);
+  }
   rows.forEach((row,i)=>{
     row.setAttribute('aria-pressed',i===current);
     const num=row.querySelector('.num');
     num.textContent=i===current?'▶':String(i+1);
-    if(i===current&&playing)num.append(document.createElement('i'));
   });
   const list=$('#songs'), selected=rows[current];
   if(list.scrollHeight>list.clientHeight){
@@ -572,10 +1063,7 @@ function updateTime(){
   }
 }
 $('#play').onclick=toggle;
-$('#listen').onclick=()=>{
-  toggle();
-  if(playing)$('#demo').scrollIntoView({block:'center'});
-};
+$('#listen').onclick=record.onclick=toggle;
 $('#next-track').onclick=()=>select(current+1);
 $('#prev').onclick=()=>select(current-1);
 $('#progress').oninput=event=>{
@@ -583,48 +1071,47 @@ $('#progress').oninput=event=>{
   stop();position=next;
   if(resume)play();else updateTime();
 };
+
+function toggleLyrics(){
+  const verse=$('#verse');
+  verse.hidden=!verse.hidden;
+  const button=$('.lyric-title');
+  button.setAttribute('aria-expanded',!verse.hidden);
+  const label=button.querySelector('span');
+  label.dataset.verb=verse.hidden?'Show':'Hide';
+  label.textContent='[y] '+label.dataset.verb;
+}
+$('.lyric-title').onclick=toggleLyrics;
+
+const actions = {
+  play: toggle,
+  next: () => select(current+1),
+  prev: () => select(current-1),
+  theme: () => setTheme(theme.options[(theme.selectedIndex+1)%theme.length].value),
+  adaptive: () => setTheme(theme.value==='Adaptive' ? fixedTheme : 'Adaptive'),
+  lyrics: toggleLyrics
+};
+for (const button of document.querySelectorAll('.caption button')) {
+  button.onclick=actions[button.dataset.action];
+}
 document.addEventListener('keydown',event=>{
-  if(event.repeat||event.ctrlKey||event.altKey||event.metaKey||event.target.closest('button,input,a'))return;
+  if(event.repeat||event.ctrlKey||event.altKey||event.metaKey||event.target.closest('select,input:not([type="range"]),a'))return;
+  if(event.key===' '&&event.target.closest('button'))return;
   const box=$('#demo').getBoundingClientRect();
   if(box.bottom<0||box.top>innerHeight)return;
-  if(event.code==='Space'){event.preventDefault();toggle()}
-  if(event.key==='n'||event.key==='p')select(current+(event.key==='n'?1:-1));
-});
-setInterval(()=>{if(playing)updateTime()},200);
-paint();
-
-const setups={
- linux:[$('#guide').textContent,$('#cmd').textContent,$('#download-link span').textContent,$('#download-link').href],
- windows:['Install yt-dlp with the command below. Run the Windows installer and open a new terminal to start ytm-tui.','winget install yt-dlp.yt-dlp','Download Windows installer',repo+'/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-windows-setup.exe'],
- source:['Clone the repository and run this with Rust installed. On Debian or Ubuntu, install pkg-config and libasound2-dev first.','cargo build --release --locked -p ytm-app','View source on GitHub',repo]
-};
-function platform(name){
-  const [guide,cmd,label,target]=setups[name];
-  $('#guide').textContent=guide;
-  $('#cmd').textContent=cmd;
-  $('#download-link span').textContent=label;
-  $('#download-link').href=target;
-  document.querySelectorAll('[data-os]').forEach(button=>button.setAttribute('aria-pressed',button.dataset.os===name));
-  showCopyState(false);
-}
-let reset;
-function showCopyState(ok){
-  $('#copy-command use').setAttribute('href',ok?'#tick':'#copy');
-  $('#copy-command').setAttribute('aria-label',ok?'Command copied':'Copy command');
-}
-document.querySelectorAll('[data-os]').forEach(button=>button.onclick=()=>platform(button.dataset.os));
-$('#copy-command').onclick=async()=>{
-  let copied=false;
-  try{await navigator.clipboard.writeText($('#cmd').textContent);copied=true}
-  catch{
-    const range=document.createRange();range.selectNodeContents($('#cmd'));
-    const selection=getSelection();selection.removeAllRanges();selection.addRange(range);
-    copied=document.execCommand('copy');
-    if(copied)selection.removeAllRanges();
+  const name={' ':'play',n:'next',p:'prev',t:'theme',T:'adaptive',y:'lyrics'}[event.key];
+  if(name){
+    event.preventDefault();
+    actions[name]();
   }
-  showCopyState(copied);
-  clearTimeout(reset);reset=setTimeout(()=>showCopyState(false),1800);
-};
+});
+setInterval(()=>{
+  if(playing){
+    updateTime();
+    meter();
+  }
+},100);
+paint();
 </script>
 </body>
 </html>

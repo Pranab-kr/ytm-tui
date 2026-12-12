@@ -5,7 +5,7 @@ use crate::theme::Theme;
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
+    style::{Color, Style},
     text::{Line, Span},
 };
 #[cfg(windows)]
@@ -13,12 +13,13 @@ use ratatui_image::picker::cap_parser::QueryStdioOptions;
 #[cfg(any(windows, test))]
 use ratatui_image::{
     FontSize,
-    picker::{
-        ProtocolType,
-        cap_parser::{Parser, Response},
-    },
+    picker::cap_parser::{Parser, Response},
 };
-use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
+use ratatui_image::{
+    StatefulImage,
+    picker::{Picker, ProtocolType},
+    protocol::StatefulProtocol,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// True when running inside tmux, where probing stdio breaks key input.
@@ -313,6 +314,8 @@ pub struct ArtCache {
     /// `None` when the terminal cannot display images. Also the picker that
     /// builds protocol objects, so "enabled" and "can decode" cannot disagree.
     picker: Option<Picker>,
+    /// The bundled icon is independent of the cover caches and their eviction.
+    sidebar_icon: Option<StatefulProtocol>,
     /// Decoded protocol objects, keyed by URL. Bounded — see `MAX_IMAGES`.
     images: HashMap<String, StatefulProtocol>,
     /// One palette per cover, including color-only fetches without a picker.
@@ -417,6 +420,7 @@ impl ArtCache {
     fn with_picker(picker: Option<Picker>) -> Self {
         Self {
             picker,
+            sidebar_icon: None,
             images: HashMap::new(),
             palettes: HashMap::new(),
             order: VecDeque::new(),
@@ -431,6 +435,31 @@ impl ArtCache {
 
     pub fn is_enabled(&self) -> bool {
         self.picker.is_some()
+    }
+
+    /// Six columns of half-blocks lose the headphones and play symbol. Leave
+    /// the text logo in place unless the terminal can display actual pixels.
+    pub(super) fn sidebar_icon(&mut self, surface: Color) -> Option<&mut StatefulProtocol> {
+        let picker = self.picker.as_ref()?;
+        if picker.protocol_type() == ProtocolType::Halfblocks {
+            return None;
+        }
+        let background = match surface {
+            Color::Rgb(r, g, b) => Some(image::Rgba([r, g, b, 255])),
+            _ => None,
+        };
+        if self
+            .sidebar_icon
+            .as_ref()
+            .is_none_or(|icon| icon.background_color() != background)
+        {
+            // Composite the transparent corners against this theme for Sixel.
+            let mut picker = picker.clone();
+            picker.set_background_color(background);
+            let icon = image::load_from_memory(include_bytes!("../../../../docs/icon.png")).ok()?;
+            self.sidebar_icon = Some(picker.new_resize_protocol(icon));
+        }
+        self.sidebar_icon.as_mut()
     }
 
     /// Rows needed for a 1:1 square cover image inside `width_cols` terminal
@@ -619,6 +648,47 @@ mod tests {
     /// picker needs no terminal support, so this works headless.
     fn tiny(n: u8) -> image::DynamicImage {
         image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([n, n, n])))
+    }
+
+    #[test]
+    fn sidebar_icon_replaces_only_the_waveform_after_graphics_detection() {
+        use crate::{app::AppState, keymap::KeyMap, widgets::sidebar};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut terminal = Terminal::new(TestBackend::new(22, 30)).unwrap();
+        let mut render = |art: &mut ArtCache, theme: Theme| {
+            let frame = terminal
+                .draw(|f| {
+                    sidebar::draw(
+                        f,
+                        f.area(),
+                        &AppState::default(),
+                        &theme,
+                        &KeyMap::default(),
+                        art,
+                    )
+                })
+                .unwrap();
+            let row = |y, x: std::ops::Range<u16>| {
+                x.map(|x| frame.buffer[(x, y)].symbol()).collect::<String>()
+            };
+            assert_eq!(row(1, 10..17), "ytm-tui");
+            assert_eq!(row(4, 5..9), "Home");
+            row(0, 2..8) + &row(1, 2..8)
+        };
+        let neutral = Theme::default();
+        for mut art in [ArtCache::disabled(), ArtCache::for_test()] {
+            assert_eq!(render(&mut art, neutral).trim(), "▂▅█▃▆▂");
+            assert!(art.sidebar_icon.is_none());
+        }
+        let picker = picker_from_probe_responses(&[Response::Sixel], false);
+        let mut art = ArtCache::with_picker(Some(picker));
+        let dark = render(&mut art, neutral);
+        assert!(dark.starts_with('\x1b'));
+        assert_eq!(dark, render(&mut art, neutral));
+        assert_ne!(dark, render(&mut art, Theme::preset("paper").unwrap()));
+        assert!(art.is_empty());
+        assert_eq!(art.row_len(), 0);
     }
 
     #[test]

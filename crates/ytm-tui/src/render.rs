@@ -351,7 +351,7 @@ pub fn render(f: &mut Frame, s: &AppState, t: &Theme, km: &KeyMap, art: &mut art
     let (main_area, panel_area) = split_for_art(main_container, panel_enabled, true);
 
     if let Some(sa) = sidebar_area {
-        sidebar::draw(f, sa, s, t, km);
+        sidebar::draw(f, sa, s, t, km, art);
     }
     if let Some(ra) = rule_area {
         draw_rule(f, ra, t);
@@ -1082,7 +1082,7 @@ mod tests {
             ..Default::default()
         };
         let mut terminal = Terminal::new(TestBackend::new(209, 51)).unwrap();
-        let theme = Theme::preset("midnight").unwrap();
+        let theme = Theme::default();
         terminal
             .draw(|f| render(f, &s, &theme, &KeyMap::default(), &mut ArtCache::for_test()))
             .unwrap();

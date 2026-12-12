@@ -38,16 +38,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self {
-            accent: Color::Rgb(0x7a, 0xa2, 0xf7),
-            fg: Color::Rgb(0xc0, 0xca, 0xf5),
-            fg_dim: Color::Rgb(0x56, 0x5f, 0x89),
-            fg_bright: Color::Rgb(0xff, 0xff, 0xff),
-            bg: Color::Reset, // inherit the user's terminal background
-            bg_sel: Color::Rgb(0x2a, 0x2f, 0x41),
-            error: Color::Rgb(0xf7, 0x76, 0x8e),
-            success: Color::Rgb(0x9e, 0xce, 0x6a),
-        }
+        Self::preset(DEFAULT_PRESET).expect("default theme must be a built-in preset")
     }
 }
 
@@ -65,9 +56,30 @@ struct ThemeFile {
     success: Option<String>,
 }
 
-/// Midnight and the light presets paint the canvas. Adaptive starts from
-/// the automatic theme and tints the canvas once a cover arrives.
+pub const DEFAULT_PRESET: &str = "neutral";
+
+/// Keep existing configs and theme files usable without offering retired presets.
+pub fn configured_preset_name(name: &str) -> &str {
+    match name {
+        "midnight" => DEFAULT_PRESET,
+        _ => name,
+    }
+}
+
 const PRESETS: [(&str, ThemeSpec); 8] = [
+    (
+        DEFAULT_PRESET,
+        ThemeSpec {
+            accent: 0xe1dfe2,
+            fg: 0xdedce0,
+            fg_dim: 0xaca6b0,
+            fg_bright: 0xfafafa,
+            bg: Some(0x1a181b),
+            bg_sel: 0x3d383f,
+            error: 0xff9a9e,
+            success: 0xf2f1f2,
+        },
+    ),
     (
         "tokyonight",
         ThemeSpec {
@@ -131,19 +143,6 @@ const PRESETS: [(&str, ThemeSpec); 8] = [
             bg_sel: 0x2a2f41,
             error: 0xf7768e,
             success: 0x9ece6a,
-        },
-    ),
-    (
-        "midnight",
-        ThemeSpec {
-            accent: 0xb49aff,
-            fg: 0xd9dcef,
-            fg_dim: 0x949bbb,
-            fg_bright: 0xf6f5ff,
-            bg: Some(0x10111c),
-            bg_sel: 0x30294c,
-            error: 0xff879d,
-            success: 0x63e5d0,
         },
     ),
     (
@@ -282,7 +281,7 @@ impl Theme {
         }
     }
 
-    /// Every role except `bg`, which intentionally stays `Reset`.
+    /// Every role except `bg`, which some presets inherit from the terminal.
     pub fn roles(&self) -> [(&'static str, Color); 7] {
         [
             ("accent", self.accent),
@@ -300,7 +299,7 @@ impl Theme {
         // A preset is the starting point; the explicit keys below still win, so
         // "gruvbox but a different accent" is one line plus one override.
         let mut t = match &f.preset {
-            Some(name) => Self::preset(name).ok_or_else(|| {
+            Some(name) => Self::preset(configured_preset_name(name)).ok_or_else(|| {
                 ThemeError::UnknownPreset(name.clone(), Self::preset_names().join(", "))
             })?,
             None => Self::default(),
@@ -323,11 +322,7 @@ impl Theme {
     }
 
     pub fn adaptive_base(light: bool) -> Self {
-        if light {
-            Self::preset("dawn").unwrap_or_default()
-        } else {
-            Self::default()
-        }
+        Self::preset(if light { "dawn" } else { "tokyonight" }).unwrap_or_default()
     }
 
     /// Use the cover's dominant hues, or its brightness and tint for muted art.
@@ -485,6 +480,11 @@ mod tests {
     #[test]
     fn default_theme_defines_every_role() {
         let t = Theme::default();
+        assert_eq!(t.bg, rgb(0x1a181b));
+        assert_eq!(t.surface(), rgb(0x252227));
+        assert_eq!(t.divider(), rgb(0x464348));
+        assert_eq!(t.bg_sel, rgb(0x3d383f));
+        assert_eq!(t.roles(), Theme::preset("neutral").unwrap().roles());
         // A None anywhere means a widget would render an invisible element.
         for (name, c) in t.roles() {
             assert!(
@@ -492,6 +492,14 @@ mod tests {
                 "role {name} must be explicit, not Reset"
             );
         }
+    }
+
+    #[test]
+    fn retired_preset_is_only_supported_in_old_theme_files() {
+        assert!(Theme::preset("midnight").is_none());
+        let old = Theme::from_toml_str("preset = \"midnight\"\naccent = \"#abcdef\"").unwrap();
+        assert_eq!(old.bg, Theme::default().bg);
+        assert_eq!(old.accent, rgb(0xabcdef));
     }
 
     #[test]
@@ -598,14 +606,15 @@ accent = "#ff0000""##,
     fn cycling_with_custom_includes_custom_in_the_loop() {
         let mut cur = "custom";
         cur = Theme::next_preset_with_custom(cur, true);
+        assert_eq!(cur, "neutral");
+        cur = Theme::next_preset_with_custom(cur, true);
         assert_eq!(cur, "tokyonight");
         cur = Theme::next_preset_with_custom(cur, true);
         assert_eq!(cur, "gruvbox");
         cur = Theme::next_preset_with_custom("paper", true);
         assert_eq!(cur, "custom");
 
-        // Without custom, paper wraps back to tokyonight.
-        assert_eq!(Theme::next_preset_with_custom("paper", false), "tokyonight");
+        assert_eq!(Theme::next_preset_with_custom("paper", false), "neutral");
     }
 
     #[test]

@@ -10,6 +10,7 @@ config.local.toml
 dist/
 docs/*
 !docs/index.html
+!docs/icon.png
 PROGRESS.md
 CLAUDE.md
 AGENTS.md 

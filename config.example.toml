@@ -56,12 +56,12 @@ album_art = true   # art in graphics-capable terminals (kitty, iTerm2, sixel)
 lyrics = true      # show live synced lyrics panel below album art (`y` toggles)
 romanize_lyrics = true  # show pronunciation in Latin letters (`Y` toggles)
 
-# The default "adaptive" theme follows the current song's cover colors, even
-# with album_art = false. Press `T` to toggle cover colors or `t` to cycle themes.
-# Without artwork, "adaptive" falls back to "auto", which uses "tokyonight"
-# on dark terminals and "dawn" on light ones. Other presets include "midnight",
-# "gruvbox", "nord", "dracula" and "paper".
-theme = "adaptive"
+# "neutral" keeps a charcoal background and soft white highlights on every track.
+# Press `t` to cycle themes or `T` to toggle cover colors. To start with cover
+# colors, choose "adaptive" (works even with album_art = false). Without art it
+# falls back to "auto": "tokyonight" on dark terminals, "dawn" on light ones.
+# Other presets: "gruvbox", "nord", "dracula" and "paper".
+theme = "neutral"
 
 # Override just the accent, whichever theme is active.
 # accent = "#7aa2f7"

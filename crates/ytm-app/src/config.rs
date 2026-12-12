@@ -95,7 +95,7 @@ pub enum ThemeChoice {
 
 impl Default for ThemeChoice {
     fn default() -> Self {
-        Self::Named("adaptive".into())
+        Self::Named(ytm_tui::theme::DEFAULT_PRESET.into())
     }
 }
 
@@ -360,7 +360,7 @@ pub fn resolve_theme(cfg: &Config) -> Result<(ytm_tui::theme::Theme, String), Co
 
     let name = match &cfg.ui.theme {
         ThemeChoice::Auto => auto_theme_name(),
-        ThemeChoice::Named(n) => n.clone(),
+        ThemeChoice::Named(n) => ytm_tui::theme::configured_preset_name(n).to_owned(),
     };
     let mut theme = Theme::preset(&name).ok_or_else(|| ConfigError::UnknownTheme(name.clone()))?;
     // An explicit accent still overrides whichever theme was chosen.
@@ -608,8 +608,12 @@ mod tests {
     }
 
     #[test]
-    fn theme_defaults_to_adaptive_and_respects_explicit_choices() {
-        assert_eq!(resolve_theme(&Config::default()).unwrap().1, "adaptive");
+    fn theme_defaults_to_neutral_and_respects_explicit_choices() {
+        let (theme, name) = resolve_theme(&Config::default()).unwrap();
+        assert_eq!(name, "neutral");
+        assert_eq!(theme.bg, ytm_tui::theme::Theme::default().bg);
+        let adaptive = Config::from_toml_str("[ui]\ntheme = \"adaptive\"").unwrap();
+        assert_eq!(resolve_theme(&adaptive).unwrap().1, "adaptive");
         let auto = Config::from_toml_str("[ui]\ntheme = \"auto\"").unwrap();
         assert_eq!(resolve_theme(&auto).unwrap().1, auto_theme_name());
         let c = Config::from_toml_str(
@@ -621,12 +625,18 @@ theme = "gruvbox""#,
     }
 
     #[test]
+    fn retired_theme_in_an_existing_config_opens_with_neutral() {
+        let old = Config::from_toml_str("[ui]\ntheme = \"midnight\"").unwrap();
+        assert_eq!(resolve_theme(&old).unwrap().1, "neutral");
+    }
+
+    #[test]
     fn an_unconfigured_file_still_loads_with_every_new_section_defaulted() {
         // Existing users have a config.toml with none of these keys.
         let c = Config::from_toml_str("[playback]\nvolume = 40").unwrap();
         assert_eq!(c.playback.volume, 40);
         assert_eq!(c.behaviour.seek_step_secs, 5);
-        assert_eq!(c.ui.theme, ThemeChoice::Named("adaptive".into()));
+        assert_eq!(c.ui.theme, ThemeChoice::Named("neutral".into()));
         assert!(c.keys.is_empty());
     }
 

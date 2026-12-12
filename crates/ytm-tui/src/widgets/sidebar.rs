@@ -7,6 +7,7 @@ use crate::{
     keymap::KeyMap,
     theme::Theme,
     util::text::pad_to_width,
+    widgets::art::ArtCache,
 };
 use ratatui::{
     Frame,
@@ -98,7 +99,7 @@ pub fn source_label_color(
     }
 }
 
-pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap) {
+pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap, art: &mut ArtCache) {
     if area.is_empty() {
         return;
     }
@@ -114,11 +115,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap) {
     );
     let mut lines = vec![Line::default(); area.height as usize];
     if spacious {
-        lines[1] = Line::from(vec![
-            Span::styled("  ▂▅█", accent),
-            Span::styled("▃▆▂  ", Style::default().fg(t.success)),
-            Span::styled("ytm-tui", bright),
-        ]);
+        lines[1] = Line::styled("          ytm-tui", bright);
         lines[6] = Line::styled("  LIBRARY", dim);
         lines[16] = Line::styled("  PLAYER", dim);
         if area.height >= 32 {
@@ -179,6 +176,23 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap) {
         *line = source;
     }
     f.render_widget(Paragraph::new(lines), area);
+
+    // The three header rows are already reserved above Home. Keep the same
+    // title position as the text logo when the graphics probe completes.
+    if spacious && area.width >= 8 {
+        let slot = Rect::new(area.x + 2, area.y, 6, 3);
+        if let Some(icon) = art.sidebar_icon(t.surface()) {
+            f.render_stateful_widget(ratatui_image::StatefulImage::default(), slot, icon);
+            if !matches!(icon.last_encoding_result(), Some(Err(_))) {
+                return;
+            }
+        }
+        let mark = Line::from(vec![
+            Span::styled("▂▅█", accent),
+            Span::styled("▃▆▂", Style::default().fg(t.success)),
+        ]);
+        f.render_widget(mark, Rect::new(slot.x, slot.y + 1, slot.width, 1));
+    }
 }
 
 #[cfg(test)]
@@ -268,8 +282,9 @@ mod tests {
         let theme = Theme::preset("tokyonight").unwrap();
         let backend = ratatui::backend::TestBackend::new(20, 10);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut art = ArtCache::disabled();
         terminal
-            .draw(|f| draw(f, f.area(), &state, &theme, &KeyMap::default()))
+            .draw(|f| draw(f, f.area(), &state, &theme, &KeyMap::default(), &mut art))
             .unwrap();
 
         let buffer = terminal.backend().buffer();
