@@ -407,39 +407,26 @@ impl Cache {
     }
 
     fn select_tracks(&self, playlist_id: Option<&str>) -> Result<Vec<Track>, CacheError> {
-        const BY_PLAYLIST: &str = "SELECT video_id, set_video_id, title, artists, album, duration,
-                    thumbnail_url, is_explicit
-             FROM tracks WHERE playlist_id = ?1 ORDER BY sort";
-        const LIBRARY_SONGS: &str =
+        // SQLite IS matches a playlist id or, for library songs, NULL.
+        let mut stmt = self.conn.prepare_cached(
             "SELECT video_id, set_video_id, title, artists, album, duration,
                     thumbnail_url, is_explicit
-             FROM tracks WHERE playlist_id IS NULL ORDER BY sort";
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Track> {
-            let artists = r.get_ref(3)?.as_str().unwrap_or("");
+             FROM tracks WHERE playlist_id IS ?1 ORDER BY sort",
+        )?;
+        let rows = stmt.query_map(params![playlist_id], |r| {
+            let artists: String = r.get(3)?;
             Ok(Track {
                 video_id: VideoId::from(r.get::<_, String>(0)?),
                 set_video_id: r.get::<_, Option<String>>(1)?.map(SetVideoId::from),
                 title: r.get(2)?,
-                artists: split_artists(artists),
+                artists: split_artists(&artists),
                 album: r.get(4)?,
                 duration: TrackDuration::from_secs(r.get::<_, i64>(5)?.max(0) as u64),
                 thumbnail_url: r.get(6)?,
                 is_explicit: r.get::<_, i64>(7)? != 0,
             })
-        };
-        let rows = match playlist_id {
-            Some(id) => {
-                let mut stmt = self.conn.prepare_cached(BY_PLAYLIST)?;
-                let mapped = stmt.query_map(params![id], map_row)?;
-                mapped.collect::<Result<Vec<_>, _>>()?
-            }
-            None => {
-                let mut stmt = self.conn.prepare_cached(LIBRARY_SONGS)?;
-                let mapped = stmt.query_map([], map_row)?;
-                mapped.collect::<Result<Vec<_>, _>>()?
-            }
-        };
-        Ok(rows)
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 }
 

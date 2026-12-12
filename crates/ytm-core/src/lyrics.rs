@@ -118,36 +118,8 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
                 break;
             }
         }
-        if times.is_empty() {
-            continue;
-        }
-        let text_str = rest.trim();
-        let reading = if text_str.is_ascii() {
-            None
-        } else {
-            reading_cache
-                .entry(text_str)
-                .or_insert_with(|| romanize::reading(text_str))
-                .clone()
-        };
-        if times.len() == 1 {
-            out.push(LyricLine {
-                time_ms: Some(times[0]),
-                text: text_str.to_owned(),
-                reading,
-            });
-        } else {
-            let line = LyricLine {
-                time_ms: None,
-                text: text_str.to_owned(),
-                reading,
-            };
-            for &t in &times {
-                out.push(LyricLine {
-                    time_ms: Some(t),
-                    ..line.clone()
-                });
-            }
+        for &time in &times {
+            out.push(parsed_line(rest.trim(), Some(time), &mut reading_cache));
         }
     }
     if offset_ms != 0 {
@@ -159,6 +131,23 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     }
     out.sort_by_key(|l| l.time_ms.unwrap_or(u64::MAX));
     out
+}
+
+// Romanize repeated verses only once per song.
+fn parsed_line<'a>(
+    text: &'a str,
+    time_ms: Option<u64>,
+    readings: &mut HashMap<&'a str, Option<String>>,
+) -> LyricLine {
+    let reading = if text.is_ascii() {
+        None
+    } else {
+        readings
+            .entry(text)
+            .or_insert_with(|| romanize::reading(text))
+            .clone()
+    };
+    LyricLine::from_parts(time_ms, text.to_owned(), reading)
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
@@ -184,22 +173,7 @@ pub fn from_plain(plain: &str, source: impl Into<String>) -> Option<Lyrics> {
     let mut reading_cache: HashMap<&str, Option<String>> = HashMap::new();
     let lines: Vec<LyricLine> = plain
         .lines()
-        .map(|l| {
-            let text_str = l.trim_end();
-            let reading = if text_str.is_ascii() {
-                None
-            } else {
-                reading_cache
-                    .entry(text_str)
-                    .or_insert_with(|| romanize::reading(text_str))
-                    .clone()
-            };
-            LyricLine {
-                time_ms: None,
-                text: text_str.to_owned(),
-                reading,
-            }
-        })
+        .map(|line| parsed_line(line.trim_end(), None, &mut reading_cache))
         .collect();
     if lines.iter().all(|l| l.text.is_empty()) {
         return None;

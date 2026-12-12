@@ -499,23 +499,14 @@ pub fn mix_to_stereo(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
     }
 }
 
-/// 4-point Catmull-Rom cubic Hermite stereo resampler carrying fractional phase
-/// and boundary history across packet edges for clean, artifact-free rate conversion.
+/// Linear stereo resampler carrying fractional phase & previous frame across
+/// packet boundaries for click-free rate conversion.
 pub struct LinearResampler {
     in_rate: u32,
     out_rate: u32,
     phase: f64,
-    /// Last 3 input stereo frames from previous packets: `[x[n-3], x[n-2], x[n-1]]`.
-    hist: [[f32; 2]; 3],
-    hist_len: usize,
-}
-
-#[inline]
-fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
-    let a0 = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
-    let a1 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
-    let a2 = -0.5 * p0 + 0.5 * p2;
-    ((a0 * t + a1) * t + a2) * t + p1
+    prev: [f32; 2],
+    has_prev: bool,
 }
 
 impl LinearResampler {
@@ -524,8 +515,8 @@ impl LinearResampler {
             in_rate: in_rate.max(1),
             out_rate: out_rate.max(1),
             phase: 0.0,
-            hist: [[0.0, 0.0]; 3],
-            hist_len: 0,
+            prev: [0.0, 0.0],
+            has_prev: false,
         }
     }
 
@@ -539,49 +530,8 @@ impl LinearResampler {
 
     pub fn reset(&mut self) {
         self.phase = 0.0;
-        self.hist = [[0.0, 0.0]; 3];
-        self.hist_len = 0;
-    }
-
-    #[inline]
-    fn sample_at(&self, input: &[f32], in_frames: usize, idx: isize) -> [f32; 2] {
-        if idx >= 0 {
-            let i = (idx as usize).min(in_frames - 1) * 2;
-            [input[i], input[i + 1]]
-        } else {
-            // `idx == -1` -> `hist[2]`, `-2` -> `hist[1]`, `-3` -> `hist[0]`.
-            let back = (-idx) as usize;
-            if back <= self.hist_len {
-                self.hist[3 - back]
-            } else if in_frames >= 2 {
-                // Linear boundary extrapolation at stream start preserves linear ramps exactly.
-                let f = idx as f32;
-                let l0 = input[0];
-                let r0 = input[1];
-                let l1 = input[2];
-                let r1 = input[3];
-                [l0 + (l1 - l0) * f, r0 + (r1 - r0) * f]
-            } else {
-                [input[0], input[1]]
-            }
-        }
-    }
-
-    fn push_history(&mut self, input: &[f32], in_frames: usize) {
-        if in_frames >= 3 {
-            let base = (in_frames - 3) * 2;
-            self.hist[0] = [input[base], input[base + 1]];
-            self.hist[1] = [input[base + 2], input[base + 3]];
-            self.hist[2] = [input[base + 4], input[base + 5]];
-            self.hist_len = 3;
-        } else {
-            for k in 0..in_frames {
-                self.hist[0] = self.hist[1];
-                self.hist[1] = self.hist[2];
-                self.hist[2] = [input[k * 2], input[k * 2 + 1]];
-                self.hist_len = (self.hist_len + 1).min(3);
-            }
-        }
+        self.prev = [0.0, 0.0];
+        self.has_prev = false;
     }
 
     pub fn resample_stereo(&mut self, input: &[f32], out: &mut Vec<f32>) {
@@ -592,39 +542,48 @@ impl LinearResampler {
         }
         if self.in_rate == self.out_rate {
             out.extend_from_slice(input);
-            self.push_history(input, in_frames);
-            return;
-        }
-        if in_frames < 2 {
-            self.phase -= in_frames as f64;
-            self.push_history(input, in_frames);
+            let last = (in_frames - 1) * 2;
+            self.prev = [input[last], input[last + 1]];
+            self.has_prev = true;
             return;
         }
 
         let ratio = f64::from(self.in_rate) / f64::from(self.out_rate);
-        let est_frames = ((in_frames as f64) / ratio).ceil() as usize + 4;
+        let est_frames = ((in_frames as f64) / ratio).ceil() as usize + 2;
         out.reserve(est_frames * 2);
 
         let mut pos = self.phase;
-        // Stop once `idx + 2 >= in_frames` so every 4-point stencil stays exact
-        // across arbitrary packet boundaries.
-        let limit = (in_frames - 2) as f64;
+        // Stop before `in_frames - 1` so fractional positions spanning the packet
+        // boundary carry over into `self.phase < 0.0` and interpolate cleanly between
+        // `self.prev` (this packet's last frame) and the next packet's frame 0.
+        let limit = (in_frames - 1) as f64;
         while pos < limit {
             let idx = pos.floor() as isize;
             let frac = (pos - idx as f64) as f32;
 
-            let p0 = self.sample_at(input, in_frames, idx - 1);
-            let p1 = self.sample_at(input, in_frames, idx);
-            let p2 = self.sample_at(input, in_frames, idx + 1);
-            let p3 = self.sample_at(input, in_frames, idx + 2);
+            let s0 = if idx < 0 {
+                if self.has_prev {
+                    self.prev
+                } else {
+                    [input[0], input[1]]
+                }
+            } else {
+                let i = (idx as usize) * 2;
+                [input[i], input[i + 1]]
+            };
 
-            out.push(catmull_rom(p0[0], p1[0], p2[0], p3[0], frac));
-            out.push(catmull_rom(p0[1], p1[1], p2[1], p3[1], frac));
+            let next_idx = ((idx + 1).max(0) as usize).min(in_frames - 1) * 2;
+            let s1 = [input[next_idx], input[next_idx + 1]];
+
+            out.push(s0[0] + (s1[0] - s0[0]) * frac);
+            out.push(s0[1] + (s1[1] - s0[1]) * frac);
             pos += ratio;
         }
 
         self.phase = pos - in_frames as f64;
-        self.push_history(input, in_frames);
+        let last = (in_frames - 1) * 2;
+        self.prev = [input[last], input[last + 1]];
+        self.has_prev = true;
     }
 }
 
@@ -1629,24 +1588,7 @@ fn push_pcm(producer: &mut Producer<f32>, samples: &[f32]) -> usize {
     let avail = producer.slots().min(samples.len());
     // Push in stereo pairs so L/R channel alignment can never drift.
     let pairs = avail - (avail % 2);
-    if pairs == 0 {
-        return 0;
-    }
-    if let Ok(mut chunk) = producer.write_chunk_uninit(pairs) {
-        let (first, second) = chunk.as_mut_slices();
-        let n1 = first.len();
-        // SAFETY: `MaybeUninit<f32>` has identical layout to `f32`, and slices are non-overlapping.
-        unsafe {
-            std::ptr::copy_nonoverlapping(samples.as_ptr(), first.as_mut_ptr().cast::<f32>(), n1);
-            if !second.is_empty() {
-                std::ptr::copy_nonoverlapping(
-                    samples[n1..].as_ptr(),
-                    second.as_mut_ptr().cast::<f32>(),
-                    second.len(),
-                );
-            }
-            chunk.commit_all();
-        }
+    if producer.push_entire_slice(&samples[..pairs]).is_ok() {
         pairs
     } else {
         0
@@ -1694,6 +1636,19 @@ mod tests {
         mix_to_stereo(&[0.2, 0.4, 0.2, 0.0, 0.0, 0.0], 6, &mut out);
         assert_eq!(out.len(), 2);
         assert!(out[0] > 0.3 && out[1] > 0.5);
+    }
+
+    #[test]
+    fn pcm_wraps_without_writing_half_a_stereo_frame() {
+        let (mut producer, mut consumer) = RingBuffer::new(5);
+        assert_eq!(push_pcm(&mut producer, &[1., 2., 3., 4., 5., 6.]), 4);
+        assert_eq!(push_pcm(&mut producer, &[5., 6.]), 0);
+        assert_eq!(consumer.pop(), Ok(1.));
+        assert_eq!(consumer.pop(), Ok(2.));
+        assert_eq!(push_pcm(&mut producer, &[5., 6., 7.]), 2);
+        let mut out = [0.; 4];
+        consumer.pop_entire_slice(&mut out).unwrap();
+        assert_eq!(out, [3., 4., 5., 6.]);
     }
 
     #[test]
@@ -1886,20 +1841,22 @@ mod tests {
         let mut out_single = Vec::new();
         single.resample_stereo(&ramp, &mut out_single);
 
-        let mut chunked = LinearResampler::new(44_100, 48_000);
-        let mut out_chunked = Vec::new();
-        let mut tmp = Vec::new();
-        for chunk in ramp.chunks(40) {
-            chunked.resample_stereo(chunk, &mut tmp);
-            out_chunked.extend_from_slice(&tmp);
-        }
+        for packet_size in [2, 40] {
+            let mut chunked = LinearResampler::new(44_100, 48_000);
+            let mut out_chunked = Vec::new();
+            let mut tmp = Vec::new();
+            for chunk in ramp.chunks(packet_size) {
+                chunked.resample_stereo(chunk, &mut tmp);
+                out_chunked.extend_from_slice(&tmp);
+            }
 
-        assert_eq!(out_single.len(), out_chunked.len());
-        for (i, (a, b)) in out_single.iter().zip(out_chunked.iter()).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-5,
-                "sample {i} diverged across packet boundary: single={a} vs chunked={b}"
-            );
+            assert_eq!(out_single.len(), out_chunked.len());
+            for (i, (a, b)) in out_single.iter().zip(out_chunked.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "sample {i} diverged across packet boundary: single={a} vs chunked={b}"
+                );
+            }
         }
     }
 }

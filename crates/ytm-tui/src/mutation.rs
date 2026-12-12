@@ -68,6 +68,10 @@ impl MutationLog {
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
+
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
 }
 
 /// Entries the API still has to confirm; used for the removal SetVideoIds. Tracks

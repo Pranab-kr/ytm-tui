@@ -1146,8 +1146,8 @@ mod tests {
         let area = Rect::new(0, 0, 209, 51);
         let click = |x, y| click_target_with_panel(area, x, y, false, true, false, true, Some(20));
         assert_eq!(list_rows_for(area, false, true, false), 13);
-        assert_eq!(click(6, 13), ClickTarget::Source(6));
-        assert_eq!(click(6, 11), ClickTarget::Nothing);
+        assert_eq!(click(6, 17), ClickTarget::Source(6)); // Queue
+        assert_eq!(click(6, 18), ClickTarget::Nothing);
         assert_eq!(click(6, 16), ClickTarget::Nothing);
         assert_eq!(click(40, 4), ClickTarget::Nothing);
         assert_eq!(click(40, 6), ClickTarget::Row(0));

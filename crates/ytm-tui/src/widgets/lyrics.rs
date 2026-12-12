@@ -1,6 +1,6 @@
 //! Live synced lyrics overlay (`y`) and docked panel beneath album art.
 //! Highlights the active lyric line against `AppState::position_ms`, supports
-//! manual scrolling, caches wrapped lines per `(track, width, script)`, and
+//! manual scrolling, caches wrapped lines by content and width, and
 //! supports click-to-seek on any synced lyric line.
 
 use std::cell::{Cell, RefCell};
@@ -21,7 +21,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
-use ytm_core::{VideoId, lyrics::Lyrics};
+use ytm_core::lyrics::Lyrics;
 
 const MAX_WIDTH: u16 = 76;
 
@@ -32,13 +32,10 @@ struct VisualRow {
 
 #[derive(PartialEq, Eq)]
 struct LyricsCacheKey {
-    video_id: Option<VideoId>,
     synced: bool,
-    line_count: usize,
     content_hash: u64,
     width: usize,
-    romanized: bool,
-    with_gaps: bool,
+    panel: bool,
 }
 
 struct WrappedLyricsCache {
@@ -46,7 +43,6 @@ struct WrappedLyricsCache {
     visual: Vec<VisualRow>,
     /// Maps each logical lyric line index to its first row index in `visual`.
     line_to_visual: Vec<usize>,
-    has_romanization: bool,
 }
 
 thread_local! {
@@ -61,77 +57,55 @@ pub fn last_modal_max_scroll() -> Option<usize> {
     LAST_MODAL_MAX_SCROLL.with(Cell::get)
 }
 
-fn lyrics_content_hash(l: &Lyrics) -> u64 {
+// Only the displayed text affects wrapping. Timestamps are looked up from
+// the current lyrics via each visual row's source index.
+fn lyrics_content_hash(l: &Lyrics, romanized: bool) -> u64 {
     let mut h = DefaultHasher::new();
-    l.synced.hash(&mut h);
-    l.lines.len().hash(&mut h);
-    for line in l.lines.iter().take(2) {
-        line.time_ms.hash(&mut h);
-        line.text.hash(&mut h);
-    }
-    if l.lines.len() > 2 {
-        for line in l.lines.iter().rev().take(2) {
-            line.time_ms.hash(&mut h);
-            line.text.hash(&mut h);
-        }
+    for line in &l.lines {
+        line.display_text(romanized).hash(&mut h);
     }
     h.finish()
 }
 
-fn build_wrapped_cache(
-    key: LyricsCacheKey,
-    l: &Lyrics,
-    width: usize,
-    romanized: bool,
-    with_gaps: bool,
-) -> WrappedLyricsCache {
-    let mut visual: Vec<VisualRow> =
-        Vec::with_capacity(l.lines.len() * if with_gaps { 2 } else { 1 });
+fn notes_only(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_whitespace() || matches!(c, '🎵' | '🎶' | '♪' | '♫' | '♬' | '\u{fe0f}' | '\u{fe0e}')
+    })
+}
+
+fn build_wrapped_cache(key: LyricsCacheKey, l: &Lyrics, romanized: bool) -> WrappedLyricsCache {
+    let LyricsCacheKey { width, panel, .. } = key;
+    let mut visual: Vec<VisualRow> = Vec::with_capacity(l.lines.len() * if panel { 2 } else { 1 });
     let mut line_to_visual: Vec<usize> = vec![usize::MAX; l.lines.len()];
-    let mut has_romanization = false;
 
     for (idx, line) in l.lines.iter().enumerate() {
-        if line.reading().is_some() {
-            has_romanization = true;
-        }
         let raw = line.display_text(romanized);
         let trimmed = raw.trim();
-        let needs_gap =
-            with_gaps && !visual.is_empty() && visual.last().is_some_and(|v| !v.text.is_empty());
-
-        if trimmed.is_empty() {
-            if l.synced {
-                if needs_gap {
-                    visual.push(VisualRow {
-                        src_idx: None,
-                        text: String::new(),
-                    });
-                }
-                line_to_visual[idx] = visual.len();
-                visual.push(VisualRow {
-                    src_idx: Some(idx),
-                    text: "\u{266A}".to_owned(),
-                });
-            } else if needs_gap || !with_gaps {
-                visual.push(VisualRow {
-                    src_idx: None,
-                    text: String::new(),
-                });
-            }
+        let blank = trimmed.is_empty() && !l.synced;
+        if (panel && visual.last().is_some_and(|v| !v.text.is_empty())) || (!panel && blank) {
+            visual.push(VisualRow {
+                src_idx: None,
+                text: String::new(),
+            });
+        }
+        if blank {
+            continue;
+        }
+        // Color emoji ignore the terminal foreground. Use text glyphs for
+        // instrumental markers, leaving the original lyrics and timestamps intact.
+        let text = if trimmed.is_empty() {
+            "♪"
+        } else if notes_only(trimmed) {
+            "♪ ♪ ♪"
         } else {
-            if needs_gap {
-                visual.push(VisualRow {
-                    src_idx: None,
-                    text: String::new(),
-                });
-            }
-            line_to_visual[idx] = visual.len();
-            for seg in wrap_to_width(trimmed, width) {
-                visual.push(VisualRow {
-                    src_idx: Some(idx),
-                    text: seg,
-                });
-            }
+            trimmed
+        };
+        line_to_visual[idx] = visual.len();
+        for seg in wrap_to_width(text, width) {
+            visual.push(VisualRow {
+                src_idx: Some(idx),
+                text: seg,
+            });
         }
     }
 
@@ -139,77 +113,90 @@ fn build_wrapped_cache(
         key,
         visual,
         line_to_visual,
-        has_romanization,
     }
 }
 
 fn with_wrapped_cache<R>(
-    slot: &'static std::thread::LocalKey<RefCell<Option<WrappedLyricsCache>>>,
-    video_id: Option<&VideoId>,
     l: &Lyrics,
     width: usize,
     romanized: bool,
-    with_gaps: bool,
+    panel: bool,
     f: impl FnOnce(&WrappedLyricsCache) -> R,
 ) -> R {
     let key = LyricsCacheKey {
-        video_id: video_id.cloned(),
         synced: l.synced,
-        line_count: l.lines.len(),
-        content_hash: lyrics_content_hash(l),
+        content_hash: lyrics_content_hash(l, romanized),
         width,
-        romanized,
-        with_gaps,
+        panel,
+    };
+    let slot = if panel {
+        &PANEL_WRAP_CACHE
+    } else {
+        &MODAL_WRAP_CACHE
     };
     slot.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if borrow.as_ref().is_none_or(|c| c.key != key) {
-            *borrow = Some(build_wrapped_cache(key, l, width, romanized, with_gaps));
+            *borrow = Some(build_wrapped_cache(key, l, romanized));
         }
         f(borrow.as_ref().unwrap())
     })
 }
 
-fn panel_viewport_start(
-    s: &AppState,
-    l: &Lyrics,
-    cache: &WrappedLyricsCache,
-    body_h: usize,
-) -> usize {
-    let max_scroll = cache.visual.len().saturating_sub(body_h);
-    if l.synced && s.lyrics.follow_sync {
-        let active = l.active_line_index(s.effective_position_ms());
-        let anchor = (body_h * 2) / 5;
-        active
-            .and_then(|a| cache.line_to_visual.get(a).copied())
-            .filter(|&v| v != usize::MAX)
-            .map(|vis_idx| vis_idx.saturating_sub(anchor))
+impl WrappedLyricsCache {
+    fn viewport_start(
+        &self,
+        s: &AppState,
+        l: &Lyrics,
+        body_h: usize,
+        scroll: usize,
+        follow: bool,
+    ) -> usize {
+        let max_scroll = self.visual.len().saturating_sub(body_h);
+        if !l.synced || !follow {
+            return scroll.min(max_scroll);
+        }
+        let anchor = if self.key.panel {
+            body_h * 2 / 5
+        } else {
+            body_h / 2
+        };
+        l.active_line_index(s.effective_position_ms())
+            .map(|idx| self.line_to_visual[idx].saturating_sub(anchor))
             .unwrap_or(0)
             .min(max_scroll)
-    } else {
-        s.lyrics.scroll.min(max_scroll)
     }
-}
 
-fn modal_viewport_start(
-    s: &AppState,
-    l: &Lyrics,
-    scroll: usize,
-    follow_sync: bool,
-    cache: &WrappedLyricsCache,
-    body_h: usize,
-) -> usize {
-    let max_scroll = cache.visual.len().saturating_sub(body_h);
-    if l.synced && follow_sync {
-        let active = l.active_line_index(s.effective_position_ms());
-        active
-            .and_then(|a| cache.line_to_visual.get(a).copied())
-            .filter(|&v| v != usize::MAX)
-            .map(|vis_idx| vis_idx.saturating_sub(body_h / 2))
-            .unwrap_or(0)
-            .min(max_scroll)
-    } else {
-        scroll.min(max_scroll)
+    fn styled_rows(
+        &self,
+        range: std::ops::Range<usize>,
+        active: Option<usize>,
+        t: &Theme,
+        base: Style,
+    ) -> impl Iterator<Item = Line<'static>> {
+        self.visual[range].iter().map(move |v| {
+            let Some(idx) = v.src_idx else {
+                return Line::default();
+            };
+            let style = match active {
+                Some(a) if idx == a => {
+                    let style = base.fg(t.accent).add_modifier(Modifier::BOLD);
+                    if self.key.panel && !notes_only(&v.text) {
+                        style.bg(t.bg_sel)
+                    } else {
+                        style
+                    }
+                }
+                Some(a) if idx < a => base.fg(t.fg_dim),
+                _ => base.fg(t.fg),
+            };
+            let line = Line::from(Span::styled(v.text.clone(), style));
+            if self.key.panel {
+                line.centered()
+            } else {
+                line
+            }
+        })
     }
 }
 
@@ -243,15 +230,13 @@ pub fn panel_scroll_state(panel_area: Rect, s: &AppState) -> Option<(usize, usiz
         return None;
     }
     Some(with_wrapped_cache(
-        &PANEL_WRAP_CACHE,
-        s.lyrics.video_id.as_ref(),
         l,
         iw,
         s.lyrics.romanized,
         true,
         |cache| {
             let max_scroll = cache.visual.len().saturating_sub(body_h);
-            let start = panel_viewport_start(s, l, cache, body_h);
+            let start = cache.viewport_start(s, l, body_h, s.lyrics.scroll, s.lyrics.follow_sync);
             (start, max_scroll)
         },
     ))
@@ -277,19 +262,11 @@ pub fn timestamp_at_panel_row(panel_area: Rect, screen_row: u16, s: &AppState) -
     if rel >= body_h {
         return None;
     }
-    with_wrapped_cache(
-        &PANEL_WRAP_CACHE,
-        s.lyrics.video_id.as_ref(),
-        l,
-        iw,
-        s.lyrics.romanized,
-        true,
-        |cache| {
-            let start = panel_viewport_start(s, l, cache, body_h);
-            let src_idx = cache.visual.get(start + rel)?.src_idx?;
-            l.lines.get(src_idx)?.time_ms
-        },
-    )
+    with_wrapped_cache(l, iw, s.lyrics.romanized, true, |cache| {
+        let start = cache.viewport_start(s, l, body_h, s.lyrics.scroll, s.lyrics.follow_sync);
+        let src_idx = cache.visual.get(start + rel)?.src_idx?;
+        l.lines.get(src_idx)?.time_ms
+    })
 }
 
 /// Resolve a left-click at `(col, row)` inside `Modal::Lyrics` into the
@@ -297,7 +274,6 @@ pub fn timestamp_at_panel_row(panel_area: Rect, screen_row: u16, s: &AppState) -
 /// outside the modal body or when lyrics are plain/loading.
 pub fn timestamp_at_modal_row(area: Rect, col: u16, row: u16, s: &AppState) -> Option<u64> {
     let Some(Modal::Lyrics {
-        video_id,
         loading: false,
         lyrics: Some(l),
         error: None,
@@ -327,14 +303,12 @@ pub fn timestamp_at_modal_row(area: Rect, col: u16, row: u16, s: &AppState) -> O
         return None;
     }
     with_wrapped_cache(
-        &MODAL_WRAP_CACHE,
-        Some(video_id),
         l,
         inner.width as usize,
         s.lyrics.romanized,
         false,
         |cache| {
-            let start = modal_viewport_start(s, l, *scroll, *follow_sync, cache, body_h);
+            let start = cache.viewport_start(s, l, body_h, *scroll, *follow_sync);
             let src_idx = cache.visual.get(start + rel)?.src_idx?;
             l.lines.get(src_idx)?.time_ms
         },
@@ -343,7 +317,6 @@ pub fn timestamp_at_modal_row(area: Rect, col: u16, row: u16, s: &AppState) -> O
 
 pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap) {
     let Some(Modal::Lyrics {
-        video_id,
         title,
         artist,
         loading,
@@ -351,6 +324,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap) {
         error,
         scroll,
         follow_sync,
+        ..
     }) = &s.modal
     else {
         return;
@@ -368,22 +342,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap) {
         ""
     };
 
-    let inner_w = rect.width.saturating_sub(2) as usize;
-    let has_rom = lyrics.as_ref().is_some_and(|l| {
-        if inner_w > 0 && !l.lines.is_empty() {
-            with_wrapped_cache(
-                &MODAL_WRAP_CACHE,
-                Some(video_id),
-                l,
-                inner_w,
-                s.lyrics.romanized,
-                false,
-                |c| c.has_romanization,
-            )
-        } else {
-            l.has_romanization()
-        }
-    });
+    let has_rom = lyrics.as_ref().is_some_and(Lyrics::has_romanization);
     let script = script_label_flag(has_rom, s.lyrics.romanized);
     let heading = format!(" Lyrics{mode_tag}{script}");
     let mut block = Block::default()
@@ -448,43 +407,16 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap) {
     } else if let Some(l) = lyrics
         && !l.lines.is_empty()
     {
-        with_wrapped_cache(
-            &MODAL_WRAP_CACHE,
-            Some(video_id),
-            l,
-            iw,
-            s.lyrics.romanized,
-            false,
-            |cache| {
-                let total = cache.visual.len();
-                let max_scroll = total.saturating_sub(body_h);
-                LAST_MODAL_MAX_SCROLL.with(|c| c.set(Some(max_scroll)));
-                let start = modal_viewport_start(s, l, *scroll, *follow_sync, cache, body_h);
-                let end = (start + body_h).min(total);
+        with_wrapped_cache(l, iw, s.lyrics.romanized, false, |cache| {
+            let total = cache.visual.len();
+            let max_scroll = total.saturating_sub(body_h);
+            LAST_MODAL_MAX_SCROLL.with(|c| c.set(Some(max_scroll)));
+            let start = cache.viewport_start(s, l, body_h, *scroll, *follow_sync);
+            let end = (start + body_h).min(total);
 
-                if l.synced {
-                    let active = l.active_line_index(s.effective_position_ms());
-                    for v in &cache.visual[start..end] {
-                        let Some(src_idx) = v.src_idx else {
-                            lines.push(Line::from(Span::styled("", base_bg)));
-                            continue;
-                        };
-                        let style = match active {
-                            Some(a) if src_idx == a => {
-                                base_bg.fg(t.accent).add_modifier(Modifier::BOLD)
-                            }
-                            Some(a) if src_idx < a => base_bg.fg(t.fg_dim),
-                            _ => base_bg.fg(t.fg),
-                        };
-                        lines.push(Line::from(Span::styled(v.text.clone(), style)));
-                    }
-                } else {
-                    for v in &cache.visual[start..end] {
-                        lines.push(Line::from(Span::styled(v.text.clone(), base_bg.fg(t.fg))));
-                    }
-                }
-            },
-        );
+            let active = l.active_line_index(s.effective_position_ms());
+            lines.extend(cache.styled_rows(start..end, active, t, base_bg));
+        });
         while lines.len() < 2 + body_h {
             lines.push(Line::from(Span::styled("", base_bg)));
         }
@@ -584,21 +516,11 @@ pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMa
         return;
     }
 
-    let has_rom = s.lyrics.lyrics.as_ref().is_some_and(|l| {
-        if !l.lines.is_empty() {
-            with_wrapped_cache(
-                &PANEL_WRAP_CACHE,
-                s.lyrics.video_id.as_ref(),
-                l,
-                iw,
-                s.lyrics.romanized,
-                true,
-                |c| c.has_romanization,
-            )
-        } else {
-            false
-        }
-    });
+    let has_rom = s
+        .lyrics
+        .lyrics
+        .as_ref()
+        .is_some_and(Lyrics::has_romanization);
 
     let mut lines: Vec<Line> = Vec::with_capacity(area.height as usize);
 
@@ -680,46 +602,14 @@ pub fn draw_panel(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMa
     } else if let Some(l) = &s.lyrics.lyrics
         && !l.lines.is_empty()
     {
-        with_wrapped_cache(
-            &PANEL_WRAP_CACHE,
-            s.lyrics.video_id.as_ref(),
-            l,
-            iw,
-            s.lyrics.romanized,
-            true,
-            |cache| {
-                let total = cache.visual.len();
-                let start = panel_viewport_start(s, l, cache, body_h);
-                let end = (start + body_h).min(total);
+        with_wrapped_cache(l, iw, s.lyrics.romanized, true, |cache| {
+            let total = cache.visual.len();
+            let start = cache.viewport_start(s, l, body_h, s.lyrics.scroll, s.lyrics.follow_sync);
+            let end = (start + body_h).min(total);
 
-                if l.synced {
-                    let active = l.active_line_index(s.effective_position_ms());
-                    for v in &cache.visual[start..end] {
-                        let Some(src_idx) = v.src_idx else {
-                            lines.push(Line::from(Span::styled("", base_bg)));
-                            continue;
-                        };
-                        let style = match active {
-                            Some(a) if src_idx == a => base_bg
-                                .bg(t.bg_sel)
-                                .fg(t.accent)
-                                .add_modifier(Modifier::BOLD),
-                            Some(a) if src_idx < a => base_bg.fg(t.fg_dim),
-                            _ => base_bg.fg(t.fg),
-                        };
-                        lines.push(Line::styled(v.text.clone(), style).centered());
-                    }
-                } else {
-                    for v in &cache.visual[start..end] {
-                        if v.src_idx.is_none() {
-                            lines.push(Line::from(Span::styled("", base_bg)));
-                            continue;
-                        }
-                        lines.push(Line::styled(v.text.clone(), base_bg.fg(t.fg)).centered());
-                    }
-                }
-            },
-        );
+            let active = l.active_line_index(s.effective_position_ms());
+            lines.extend(cache.styled_rows(start..end, active, t, base_bg));
+        });
     } else {
         push_panel_note(
             &mut lines,
@@ -899,6 +789,50 @@ mod tests {
             ..Default::default()
         };
         let _ = render_lyrics(&s, 8, 4);
+    }
+
+    #[test]
+    fn refreshed_middle_verse_updates_even_if_intro_and_outro_match() {
+        let mut state = AppState {
+            now_playing: Some(ytm_core::Track::stub("v1", "Track")),
+            ..Default::default()
+        };
+        state.lyrics.visible = true;
+        let mut lyrics = Lyrics {
+            lines: (0..5).map(|_| LyricLine::new(None, "Verse")).collect(),
+            synced: false,
+            source: "LRCLIB".into(),
+        };
+        state.lyrics.lyrics = Some(lyrics.clone());
+        render_lyrics(&state, 140, 40);
+        lyrics.lines[2] = LyricLine::new(None, "Corrected");
+        state.lyrics.lyrics = Some(lyrics);
+        let buf = render_lyrics(&state, 140, 40);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Corrected"));
+    }
+
+    #[test]
+    fn active_instrumental_uses_theme_colored_notes_without_a_selection_box() {
+        let mut state = AppState {
+            now_playing: Some(ytm_core::Track::stub("v1", "Track")),
+            ..Default::default()
+        };
+        state.lyrics.visible = true;
+        state.lyrics.lyrics = Some(Lyrics {
+            lines: vec![LyricLine::new(Some(0), "🎵🎵🎵")],
+            synced: true,
+            source: "LRCLIB".into(),
+        });
+        let buffer = render_lyrics(&state, 140, 40);
+        let theme = Theme::default();
+        let notes = buffer.content().iter().filter(|c| c.symbol() == "♪");
+        assert_eq!(
+            notes
+                .filter(|c| c.fg == theme.accent && c.bg == theme.bg)
+                .count(),
+            3
+        );
     }
 
     #[test]

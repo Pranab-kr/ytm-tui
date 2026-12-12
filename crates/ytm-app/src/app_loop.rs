@@ -3,7 +3,7 @@
 use crate::art_disk::DiskArtCache;
 use crate::mpris;
 use ratatui::{Terminal, backend::CrosstermBackend};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Stdout;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1937,56 +1937,6 @@ impl SessionTheme {
     }
 }
 
-/// Bounded in-memory LRU cache for lyrics (replaces full `.clear()` flushes).
-struct LyricsMemoryCache {
-    entries: HashMap<ytm_core::VideoId, (u64, Option<ytm_core::lyrics::Lyrics>)>,
-    tick: u64,
-}
-
-impl LyricsMemoryCache {
-    const MAX_ENTRIES: usize = 64;
-
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            tick: 0,
-        }
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
-    }
-
-    fn get(&mut self, id: &ytm_core::VideoId) -> Option<Option<ytm_core::lyrics::Lyrics>> {
-        if self.entries.contains_key(id) {
-            let stamp = self.next_tick();
-            if let Some(entry) = self.entries.get_mut(id) {
-                entry.0 = stamp;
-                return Some(entry.1.clone());
-            }
-        }
-        None
-    }
-
-    fn insert(&mut self, id: ytm_core::VideoId, lyrics: Option<ytm_core::lyrics::Lyrics>) {
-        let stamp = self.next_tick();
-        self.entries.insert(id, (stamp, lyrics));
-        while self.entries.len() > Self::MAX_ENTRIES {
-            if let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (s, _))| *s)
-                .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-    }
-}
-
 fn desired_window_title(state: &AppState) -> String {
     use ytm_player::player::PlaybackState as P;
     match (&state.now_playing, state.playback) {
@@ -2043,7 +1993,7 @@ pub async fn run(
         DisableMouseCapture, EnableMouseCapture, Event as CtEvent, EventStream, KeyEventKind,
         MouseButton, MouseEventKind,
     };
-    use futures::{FutureExt, StreamExt};
+    use futures::StreamExt;
 
     let RunOptions {
         mut tick_ms,
@@ -2090,7 +2040,6 @@ pub async fn run(
     let mut last_click: Option<(usize, u64)> = None;
     let mut term_area: ratatui::layout::Rect = terminal.size()?.into();
     let mut last_spinner_step: u64 = 0;
-    let mut lyrics_cache = LyricsMemoryCache::new();
     let mut lyrics_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut lyrics_in_flight: Option<ytm_core::VideoId> = None;
     let mut theme = SessionTheme::new(theme_name, theme);
@@ -2101,9 +2050,9 @@ pub async fn run(
     let mut reconnect_in_flight = false;
     let mut media_keys_open = true;
 
-    // Frame #1 was already drawn by `main.rs` with `viewport_rows` computed.
-    // Only redraw immediately if `ArtCache::detect()` changed panel reservation.
-    let mut dirty = art.is_enabled() && !state.lyrics.visible;
+    // The first frame used a disabled cache. Art changes the space available
+    // for lyrics even when the right panel was already visible.
+    let mut dirty = art.is_enabled();
     let mut row_art_dirty = art.is_enabled();
     let mut row_art_pending_at: Option<u64> = None;
     let mut last_title = String::from("ytm-tui");
@@ -2410,7 +2359,6 @@ pub async fn run(
                                                 if state.lyrics.visible {
                                                     ensure_panel_lyrics_loaded(
                                                         &mut state,
-                                                        &mut lyrics_cache,
                                                         &mut lyrics_task,
                                                         &mut lyrics_in_flight,
                                                         cache_reader.as_ref(),
@@ -2524,7 +2472,6 @@ pub async fn run(
                                             if state.lyrics.visible {
                                                 ensure_panel_lyrics_loaded(
                                                     &mut state,
-                                                    &mut lyrics_cache,
                                                     &mut lyrics_task,
                                                     &mut lyrics_in_flight,
                                                     cache_reader.as_ref(),
@@ -2537,32 +2484,20 @@ pub async fn run(
                                             let artist = track.artist_display();
                                             let cached = lookup_lyrics_cached(
                                                 &track.video_id,
-                                                &mut lyrics_cache,
                                                 cache_reader.as_ref(),
                                             );
-                                            if let Some(hit) = cached {
-                                                state.modal = Some(Modal::Lyrics {
-                                                    video_id: track.video_id,
-                                                    title: track.title,
-                                                    artist,
-                                                    loading: false,
-                                                    lyrics: hit,
-                                                    error: None,
-                                                    scroll: 0,
-                                                    follow_sync: true,
-                                                });
-                                            } else {
-                                                let vid = track.video_id.clone();
-                                                state.modal = Some(Modal::Lyrics {
-                                                    video_id: vid,
-                                                    title: track.title.clone(),
-                                                    artist,
-                                                    loading: true,
-                                                    lyrics: None,
-                                                    error: None,
-                                                    scroll: 0,
-                                                    follow_sync: true,
-                                                });
+                                            let loading = cached.is_none();
+                                            state.modal = Some(Modal::Lyrics {
+                                                video_id: track.video_id.clone(),
+                                                title: track.title.clone(),
+                                                artist,
+                                                loading,
+                                                lyrics: cached.flatten(),
+                                                error: None,
+                                                scroll: 0,
+                                                follow_sync: true,
+                                            });
+                                            if loading {
                                                 start_lyrics_fetch(
                                                     &mut lyrics_task,
                                                     &mut lyrics_in_flight,
@@ -2671,7 +2606,6 @@ pub async fn run(
                                                 if state.lyrics.visible {
                                                     ensure_panel_lyrics_loaded(
                                                         &mut state,
-                                                        &mut lyrics_cache,
                                                         &mut lyrics_task,
                                                         &mut lyrics_in_flight,
                                                         cache_reader.as_ref(),
@@ -2785,7 +2719,6 @@ pub async fn run(
                             {
                                 ensure_panel_lyrics_loaded(
                                     &mut state,
-                                    &mut lyrics_cache,
                                     &mut lyrics_task,
                                     &mut lyrics_in_flight,
                                     cache_reader.as_ref(),
@@ -2803,9 +2736,11 @@ pub async fn run(
                     if stop_burst || state.should_quit || processed >= 16 {
                         break;
                     }
-                    ev_opt = match term_events.next().now_or_never() {
-                        Some(next) => next,
-                        None => break,
+                    // EventStream retains the first pending waker. Poll with this
+                    // task's waker so the next key can wake an otherwise idle UI.
+                    ev_opt = match futures::poll!(term_events.next()) {
+                        std::task::Poll::Ready(next) => next,
+                        std::task::Poll::Pending => break,
                     };
                 }
             }
@@ -2939,7 +2874,6 @@ pub async fn run(
                     {
                         if let Some(cached) = lookup_lyrics_cached(
                             &track.video_id,
-                            &mut lyrics_cache,
                             cache_reader.as_ref(),
                         ) {
                             if let Some(h) = lyrics_task.take() {
@@ -3110,7 +3044,6 @@ pub async fn run(
                             if lyrics_in_flight.as_ref() == Some(&video_id) {
                                 lyrics_in_flight = None;
                             }
-                            lyrics_cache.insert(video_id.clone(), lyrics.clone());
                             if let Some(tx) = cache_writer.as_ref() {
                                 let _ = tx.send(CacheWork::SaveLyrics {
                                     video_id: video_id.clone(),
@@ -3289,30 +3222,17 @@ pub async fn run(
     }
 }
 
-/// Look up lyrics first in the session LRU, then in the persistent SQLite cache.
-/// Returns `Some(lyrics_opt)` on either a positive or fresh negative cache hit.
+/// SQLite holds both cached lyrics and time-limited misses.
 fn lookup_lyrics_cached(
     video_id: &ytm_core::VideoId,
-    lyrics_cache: &mut LyricsMemoryCache,
     cache_reader: Option<&ytm_core::cache::Cache>,
 ) -> Option<Option<ytm_core::lyrics::Lyrics>> {
-    if let Some(hit) = lyrics_cache.get(video_id) {
-        return Some(hit);
-    }
-    if let Some(cache) = cache_reader
-        && let Ok(Some(hit)) = cache.load_lyrics(video_id)
-    {
-        lyrics_cache.insert(video_id.clone(), hit.clone());
-        return Some(hit);
-    }
-    None
+    cache_reader?.load_lyrics(video_id).ok().flatten()
 }
 
 /// Populate the docked lyrics panel for the current track from cache or fetch it.
-#[allow(clippy::too_many_arguments)]
 fn ensure_panel_lyrics_loaded(
     state: &mut AppState,
-    lyrics_cache: &mut LyricsMemoryCache,
     lyrics_task: &mut Option<tokio::task::JoinHandle<()>>,
     lyrics_in_flight: &mut Option<ytm_core::VideoId>,
     cache_reader: Option<&ytm_core::cache::Cache>,
@@ -3333,7 +3253,7 @@ fn ensure_panel_lyrics_loaded(
     state.lyrics.error = None;
     state.lyrics.scroll = 0;
     state.lyrics.follow_sync = true;
-    if let Some(cached) = lookup_lyrics_cached(&track.video_id, lyrics_cache, cache_reader) {
+    if let Some(cached) = lookup_lyrics_cached(&track.video_id, cache_reader) {
         state.lyrics.loading = false;
         state.lyrics.lyrics = cached;
     } else {

@@ -4,8 +4,7 @@
 use crate::{mapping, model::*, source::*};
 use futures::StreamExt;
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use std::time::Duration;
 use ytmapi_rs::YtMusic;
 use ytmapi_rs::auth::noauth::NoAuthToken;
 use ytmapi_rs::auth::{AuthToken, BrowserToken, LoggedIn};
@@ -16,7 +15,6 @@ use ytmapi_rs::query::playlist::PrivacyStatus;
 use ytmapi_rs::query::search::{FilteredSearch, SearchQuery, SongsFilter};
 use ytmapi_rs::query::{CreatePlaylistQuery, EditPlaylistQuery};
 
-const FEED_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_LIBRARY_PAGES: usize = 10;
 const ARTIST_PLAYLIST_PAGES: usize = 2;
 
@@ -25,7 +23,6 @@ const ARTIST_PLAYLIST_PAGES: usize = 2;
 /// nothing to keep.
 pub struct YtMusicSource<A: AuthToken> {
     api: YtMusic<A>,
-    feed_cache: RwLock<Option<(Instant, Vec<HomeShelf>)>>,
 }
 
 /// Build a shared `reqwest::Client` tuned for YouTube Music edge proxies
@@ -55,10 +52,7 @@ impl YtMusicSource<NoAuthToken> {
             .build()
             .await
             .map_err(classify)?;
-        Ok(Self {
-            api,
-            feed_cache: RwLock::new(None),
-        })
+        Ok(Self { api })
     }
 }
 
@@ -78,10 +72,7 @@ impl YtMusicSource<BrowserToken> {
             .build()
             .await
             .map_err(classify)?;
-        Ok(Self {
-            api,
-            feed_cache: RwLock::new(None),
-        })
+        Ok(Self { api })
     }
 }
 
@@ -321,8 +312,8 @@ async fn fetch_playlist_tracks<A: AuthToken>(
 
     let items: Vec<ytmapi_rs::parse::PlaylistItem> = parse_value(&query, val, classify)?;
     let page1_tracks: Vec<Track> = items
-        .into_iter()
-        .filter_map(mapping::into_track_from_playlist_item)
+        .iter()
+        .filter_map(mapping::track_from_playlist_item)
         .collect();
     let mut tracks = crate::playlist_raw::attach_entry_ids(page1_tracks, &rows);
 
@@ -619,8 +610,8 @@ async fn fetch_artist_tracks<A: AuthToken>(
     }
     let preview: Vec<Track> = songs
         .results
-        .into_iter()
-        .map(mapping::into_track_from_artist_song)
+        .iter()
+        .map(mapping::track_from_artist_song)
         .collect();
     Ok(better_artist_tracks(preview, full))
 }
@@ -634,7 +625,7 @@ async fn fetch_album_tracks<A: AuthToken>(
         .get_album(ytmapi_rs::common::AlbumID::from_raw(id.as_str()))
         .await
         .map_err(classify)?;
-    Ok(mapping::into_tracks_from_album(raw))
+    Ok(mapping::tracks_from_album(&raw))
 }
 
 async fn fetch_playlist_details<A: AuthToken>(
@@ -646,7 +637,7 @@ async fn fetch_playlist_details<A: AuthToken>(
         .get_playlist_details(ytmapi_rs::common::PlaylistID::from_raw(browse_id.as_ref()))
         .await
         .map_err(classify)?;
-    Ok(mapping::into_playlist_from_details(raw))
+    Ok(mapping::playlist_from_details(&raw))
 }
 
 async fn fetch_search_albums<A: AuthToken>(
@@ -654,10 +645,7 @@ async fn fetch_search_albums<A: AuthToken>(
     query: &str,
 ) -> Result<Vec<Album>, SourceError> {
     let raw = api.search_albums(query).await.map_err(classify)?;
-    Ok(raw
-        .into_iter()
-        .map(mapping::into_album_from_search)
-        .collect())
+    Ok(raw.iter().map(mapping::album_from_search).collect())
 }
 
 async fn fetch_search_artists<A: AuthToken>(
@@ -665,10 +653,7 @@ async fn fetch_search_artists<A: AuthToken>(
     query: &str,
 ) -> Result<Vec<Artist>, SourceError> {
     let raw = api.search_artists(query).await.map_err(classify)?;
-    Ok(raw
-        .into_iter()
-        .map(mapping::into_artist_from_search)
-        .collect())
+    Ok(raw.iter().map(mapping::artist_from_search).collect())
 }
 
 async fn fetch_search_playlists<A: AuthToken>(
@@ -677,14 +662,10 @@ async fn fetch_search_playlists<A: AuthToken>(
 ) -> Result<Vec<Playlist>, SourceError> {
     let raw = api.search_playlists(query).await.map_err(classify)?;
     Ok(raw
-        .into_iter()
+        .iter()
         .filter_map(|p| match p {
-            SearchResultPlaylist::Featured(f) => {
-                Some(mapping::into_playlist_from_search_featured(f))
-            }
-            SearchResultPlaylist::Community(c) => {
-                Some(mapping::into_playlist_from_search_community(c))
-            }
+            SearchResultPlaylist::Featured(f) => Some(mapping::playlist_from_search_featured(f)),
+            SearchResultPlaylist::Community(c) => Some(mapping::playlist_from_search_community(c)),
             _ => None,
         })
         .collect())
@@ -739,13 +720,7 @@ impl YtMusicSource<BrowserToken> {
     /// Walk the home feed, following continuations (FR-B6). A first-page
     /// error propagates — YouTube is unreachable. A later page failing
     /// just stops the walk rather than losing the shelves in hand.
-    async fn feed_shelves(&self, allow_cache: bool) -> Result<Vec<HomeShelf>, SourceError> {
-        if allow_cache
-            && let Some((at, cached)) = self.feed_cache.read().await.as_ref()
-            && at.elapsed() < FEED_CACHE_TTL
-        {
-            return Ok(cached.clone());
-        }
+    async fn feed_shelves(&self) -> Result<Vec<HomeShelf>, SourceError> {
         let first = self
             .api
             .raw_json_query::<GetHomeQuery>(&GetHomeQuery)
@@ -771,7 +746,6 @@ impl YtMusicSource<BrowserToken> {
             shelves.extend(more);
             token = next_tok;
         }
-        *self.feed_cache.write().await = Some((Instant::now(), shelves.clone()));
         Ok(shelves)
     }
 }
@@ -787,9 +761,7 @@ impl MusicSource for YtMusicSource<BrowserToken> {
                     break;
                 };
                 match next {
-                    Ok(batch) => {
-                        out.extend(batch.into_iter().map(mapping::into_playlist_from_library))
-                    }
+                    Ok(batch) => out.extend(batch.iter().map(mapping::playlist_from_library)),
                     Err(e) if page == 0 => return Err(classify(e)),
                     Err(e) => {
                         tracing::warn!(page, error = %e, "library playlists pagination stopped early");
@@ -811,9 +783,7 @@ impl MusicSource for YtMusicSource<BrowserToken> {
                     break;
                 };
                 match next {
-                    Ok(batch) => {
-                        out.extend(batch.into_iter().map(mapping::into_track_from_table_list))
-                    }
+                    Ok(batch) => out.extend(batch.iter().map(mapping::track_from_table_list)),
                     Err(e) if page == 0 => return Err(classify(e)),
                     Err(e) => {
                         tracing::warn!(page, error = %e, "library songs pagination stopped early");
@@ -842,10 +812,7 @@ impl MusicSource for YtMusicSource<BrowserToken> {
                 return Ok(Vec::new());
             }
             let raw: Vec<ytmapi_rs::parse::SearchResultAlbum> = parse_value(&query, val, classify)?;
-            Ok(raw
-                .into_iter()
-                .map(mapping::into_album_from_search)
-                .collect())
+            Ok(raw.iter().map(mapping::album_from_search).collect())
         })
     }
 
@@ -865,15 +832,12 @@ impl MusicSource for YtMusicSource<BrowserToken> {
                 return Ok(Vec::new());
             }
             let raw: Vec<ytmapi_rs::parse::LibraryArtist> = parse_value(&query, val, classify)?;
-            Ok(raw
-                .into_iter()
-                .map(mapping::into_artist_from_library)
-                .collect())
+            Ok(raw.iter().map(mapping::artist_from_library).collect())
         })
     }
 
     fn home_shelves(&self) -> BoxFut<'_, Vec<HomeShelf>> {
-        Box::pin(async move { self.feed_shelves(false).await })
+        Box::pin(self.feed_shelves())
     }
 
     fn recommended_albums(&self) -> BoxFut<'_, Vec<Album>> {
@@ -881,7 +845,7 @@ impl MusicSource for YtMusicSource<BrowserToken> {
             // Most accounts save no albums, so the library pane is a dead
             // end. The feed's album cards fill it instead.
             Ok(crate::home_feed::albums_from_shelves(
-                &self.feed_shelves(true).await?,
+                &self.feed_shelves().await?,
             ))
         })
     }

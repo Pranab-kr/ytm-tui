@@ -13,11 +13,7 @@ fn is_printable_ascii(s: &str) -> bool {
 /// Clamp `idx` to a valid UTF-8 character boundary at or before `idx`.
 #[inline]
 pub fn clamp_char_boundary(s: &str, idx: usize) -> usize {
-    let mut at = idx.min(s.len());
-    while at > 0 && !s.is_char_boundary(at) {
-        at -= 1;
-    }
-    at
+    s.floor_char_boundary(idx)
 }
 
 #[inline]
@@ -54,7 +50,7 @@ pub fn truncate_cow<'a>(s: &'a str, width: usize) -> Cow<'a, str> {
     }
 
     let budget = width - 1; // reserve one column for the ellipsis
-    let mut out = String::with_capacity(s.len().min(width * 4));
+    let mut out = String::new();
     let mut used = 0usize;
     for g in s.graphemes(true) {
         let w = g.width();
@@ -77,51 +73,10 @@ pub fn truncate_to_width(s: &str, width: usize) -> String {
 
 /// Right-pad with spaces to exactly `width` columns, truncating if too long.
 pub fn pad_to_width(s: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if is_printable_ascii(s) {
-        if s.len() <= width {
-            let mut out = String::with_capacity(width);
-            out.push_str(s);
-            out.extend(std::iter::repeat_n(' ', width - s.len()));
-            return out;
-        }
-        let mut out = String::with_capacity(width + 2);
-        if width == 1 {
-            out.push('…');
-        } else {
-            out.push_str(&s[..width - 1]);
-            out.push('…');
-        }
-        return out;
-    }
-    let w = s.width();
-    if w <= width {
-        let mut out = String::with_capacity(s.len() + (width - w));
-        out.push_str(s);
-        out.extend(std::iter::repeat_n(' ', width - w));
-        return out;
-    }
-    if width == 1 {
-        return "…".to_owned();
-    }
-    let budget = width - 1;
-    let mut out = String::with_capacity(width * 2);
-    let mut used = 0usize;
-    for g in s.graphemes(true) {
-        let gw = g.width();
-        if used + gw > budget {
-            break;
-        }
-        out.push_str(g);
-        used += gw;
-    }
-    out.push('…');
-    let final_w = used + 1;
-    if final_w < width {
-        out.extend(std::iter::repeat_n(' ', width - final_w));
-    }
+    let t = truncate_to_width(s, width);
+    let w = t.width();
+    let mut out = t;
+    out.extend(std::iter::repeat_n(' ', width.saturating_sub(w)));
     out
 }
 

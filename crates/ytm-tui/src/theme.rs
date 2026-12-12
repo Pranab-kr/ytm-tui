@@ -342,7 +342,7 @@ impl Theme {
             if s < 0.18 || !(0.12..=0.88).contains(&l) {
                 continue;
             }
-            let bin = ((h / 30.0).floor() as usize) % 12;
+            let bin = (((h / 30.0).floor() as usize) % 12).min(11);
             let weight = s * s * (1.0 - (l - 0.5).abs() * 1.4).max(0.15);
             buckets[bin].0 += r * weight;
             buckets[bin].1 += g * weight;
@@ -350,10 +350,13 @@ impl Theme {
             buckets[bin].3 += weight;
         }
 
-        let &(sr, sg, sb, w) = buckets
+        let best = buckets
             .iter()
-            .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
-            .expect("12 hue buckets are non-empty");
+            .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
+
+        let Some(&(sr, sg, sb, w)) = best else {
+            return base;
+        };
         if visible == 0.0 {
             return base;
         }

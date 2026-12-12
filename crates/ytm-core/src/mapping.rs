@@ -63,26 +63,13 @@ fn best_thumbnail(thumbs: &[Thumbnail]) -> Option<String> {
         .map(|t| t.url.clone())
 }
 
-/// Largest thumbnail, consuming the vec to avoid cloning the winning URL.
-fn best_thumbnail_owned(thumbs: Vec<Thumbnail>) -> Option<String> {
-    thumbs
-        .into_iter()
-        .max_by_key(|t| t.width * t.height)
-        .map(|t| t.url)
-}
-
 fn is_explicit(e: &Explicit) -> bool {
     matches!(e, Explicit::IsExplicit)
 }
 
 /// Leading number in strings like "42 songs".
 fn leading_count(s: &str) -> Option<u32> {
-    let token = s.split_whitespace().next()?;
-    if token.contains(',') {
-        token.replace(',', "").parse().ok()
-    } else {
-        token.parse().ok()
-    }
+    s.split_whitespace().next()?.replace(',', "").parse().ok()
 }
 
 /// The fields we need from any playlist entry, regardless of source type.
@@ -286,177 +273,6 @@ pub fn artist_from_library(a: &LibraryArtist) -> Artist {
         id: ArtistId(a.channel_id.get_raw().to_owned()),
         name: a.artist.clone(),
         // The library listing gives a byline ("16 songs"), not a subscriber count.
-        subscribers: None,
-        thumbnail_url: None,
-    }
-}
-
-/// Owned-consuming mappers avoid cloning every String/Vec when upstream results
-/// are dropped immediately after mapping.
-pub fn into_track_from_playlist_item(item: PlaylistItem) -> Option<Track> {
-    let parts = match item {
-        PlaylistItem::Song(s) => TrackParts {
-            video_id: s.video_id.get_raw().to_owned(),
-            set_video_id: None,
-            title: s.title,
-            artists: s.artists.into_iter().map(|a| a.name).collect(),
-            album: Some(s.album.name),
-            duration_secs: parse_duration(&s.duration),
-            thumbnail_url: best_thumbnail_owned(s.thumbnails),
-            is_explicit: is_explicit(&s.explicit),
-        },
-        PlaylistItem::Video(v) => TrackParts {
-            video_id: v.video_id.get_raw().to_owned(),
-            set_video_id: None,
-            title: v.title,
-            artists: vec![v.channel_name],
-            album: None,
-            duration_secs: parse_duration(&v.duration),
-            thumbnail_url: best_thumbnail_owned(v.thumbnails),
-            is_explicit: false,
-        },
-        PlaylistItem::UploadSong(u) => TrackParts {
-            video_id: u.video_id.get_raw().to_owned(),
-            set_video_id: None,
-            title: u.title,
-            artists: u.artists.into_iter().map(|a| a.name).collect(),
-            album: u.album.map(|a| a.name),
-            duration_secs: parse_duration(&u.duration),
-            thumbnail_url: best_thumbnail_owned(u.thumbnails),
-            is_explicit: false,
-        },
-        PlaylistItem::Episode(_) => return None,
-    };
-    Some(track_from_parts(parts))
-}
-
-pub fn into_track_from_artist_song(s: ytmapi_rs::parse::ArtistSong) -> Track {
-    track_from_parts(TrackParts {
-        video_id: s.video_id.get_raw().to_owned(),
-        set_video_id: None,
-        title: s.title,
-        artists: s.artists.into_iter().map(|a| a.name).collect(),
-        album: Some(s.album.name),
-        duration_secs: 0,
-        thumbnail_url: None,
-        is_explicit: is_explicit(&s.explicit),
-    })
-}
-
-pub fn into_tracks_from_album(a: GetAlbum) -> Vec<Track> {
-    let artists: Vec<String> = a.artists.into_iter().map(|x| x.name).collect();
-    let thumbnail_url = best_thumbnail_owned(a.thumbnails);
-    let album_title = a.title;
-    a.tracks
-        .into_iter()
-        .map(|s| {
-            track_from_parts(TrackParts {
-                video_id: s.video_id.get_raw().to_owned(),
-                set_video_id: None,
-                title: s.title,
-                artists: artists.clone(),
-                album: Some(album_title.clone()),
-                duration_secs: parse_duration(&s.duration),
-                thumbnail_url: thumbnail_url.clone(),
-                is_explicit: is_explicit(&s.explicit),
-            })
-        })
-        .collect()
-}
-
-pub fn into_playlist_from_library(p: LibraryPlaylist) -> Playlist {
-    let id = p.playlist_id.get_raw().to_owned();
-    Playlist {
-        is_system: is_system_playlist(&id),
-        id: PlaylistId(id),
-        title: p.title,
-        description: None,
-        track_count: leading_count(&p.tracks),
-        privacy: Privacy::Private,
-        thumbnail_url: best_thumbnail_owned(p.thumbnails),
-    }
-}
-
-pub fn into_playlist_from_details(d: GetPlaylistDetails) -> Playlist {
-    use ytmapi_rs::query::playlist::PrivacyStatus;
-    let id = d.id.get_raw().to_owned();
-    Playlist {
-        is_system: is_system_playlist(&id),
-        id: PlaylistId(id),
-        title: d.title,
-        description: d.description,
-        track_count: leading_count(&d.track_count_text),
-        privacy: match d.privacy {
-            Some(PrivacyStatus::Public) => Privacy::Public,
-            Some(PrivacyStatus::Unlisted) => Privacy::Unlisted,
-            _ => Privacy::Private,
-        },
-        thumbnail_url: best_thumbnail_owned(d.thumbnails),
-    }
-}
-
-pub fn into_track_from_table_list(s: TableListSong) -> Track {
-    track_from_parts(TrackParts {
-        video_id: s.video_id.get_raw().to_owned(),
-        set_video_id: None,
-        title: s.title,
-        artists: s.artists.into_iter().map(|a| a.name).collect(),
-        album: Some(s.album.name),
-        duration_secs: parse_duration(&s.duration),
-        thumbnail_url: best_thumbnail_owned(s.thumbnails),
-        is_explicit: is_explicit(&s.explicit),
-    })
-}
-
-pub fn into_playlist_from_search_featured(p: SearchResultFeaturedPlaylist) -> Playlist {
-    let id = p.playlist_id.get_raw().to_owned();
-    Playlist {
-        is_system: is_system_playlist(&id),
-        id: PlaylistId(id),
-        title: p.title,
-        description: None,
-        track_count: leading_count(&p.songs),
-        privacy: Privacy::Public,
-        thumbnail_url: best_thumbnail_owned(p.thumbnails),
-    }
-}
-
-pub fn into_playlist_from_search_community(p: SearchResultCommunityPlaylist) -> Playlist {
-    let id = p.playlist_id.get_raw().to_owned();
-    Playlist {
-        is_system: is_system_playlist(&id),
-        id: PlaylistId(id),
-        title: p.title,
-        description: None,
-        track_count: None,
-        privacy: Privacy::Public,
-        thumbnail_url: best_thumbnail_owned(p.thumbnails),
-    }
-}
-
-pub fn into_album_from_search(a: SearchResultAlbum) -> Album {
-    Album {
-        id: AlbumId(a.album_id.get_raw().to_owned()),
-        title: a.title,
-        artists: vec![a.artist],
-        year: Some(a.year),
-        thumbnail_url: best_thumbnail_owned(a.thumbnails),
-    }
-}
-
-pub fn into_artist_from_search(a: SearchResultArtist) -> Artist {
-    Artist {
-        id: ArtistId(a.browse_id.get_raw().to_owned()),
-        name: a.artist,
-        subscribers: a.subscribers,
-        thumbnail_url: best_thumbnail_owned(a.thumbnails),
-    }
-}
-
-pub fn into_artist_from_library(a: LibraryArtist) -> Artist {
-    Artist {
-        id: ArtistId(a.channel_id.get_raw().to_owned()),
-        name: a.artist,
         subscribers: None,
         thumbnail_url: None,
     }

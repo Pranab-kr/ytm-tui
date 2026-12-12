@@ -26,60 +26,30 @@ pub fn is_empty_library_value(v: &Value) -> bool {
         return false;
     };
 
-    let mut saw_message = false;
-    for section in sections {
-        match inspect_section(section) {
-            SectionShape::HasContent => return false,
-            SectionShape::Message => saw_message = true,
-            SectionShape::None => {}
-        }
+    let has_content = sections.iter().any(|s| {
+        contains_key_recursive(s, "gridRenderer") || contains_key_recursive(s, "musicShelfRenderer")
+    });
+    if has_content {
+        return false;
     }
-    saw_message
+
+    sections
+        .iter()
+        .any(|s| contains_key_recursive(s, "messageRenderer"))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SectionShape {
-    None,
-    Message,
-    HasContent,
-}
-
-fn inspect_section(v: &Value) -> SectionShape {
+fn contains_key_recursive(v: &Value, needle: &str) -> bool {
     match v {
         Value::Object(map) => {
-            if map.contains_key("gridRenderer") || map.contains_key("musicShelfRenderer") {
-                return SectionShape::HasContent;
-            }
-            let mut saw_message = map.contains_key("messageRenderer");
-            for child in map.values() {
-                match inspect_section(child) {
-                    SectionShape::HasContent => return SectionShape::HasContent,
-                    SectionShape::Message => saw_message = true,
-                    SectionShape::None => {}
-                }
-            }
-            if saw_message {
-                SectionShape::Message
-            } else {
-                SectionShape::None
-            }
+            map.contains_key(needle)
+                || map
+                    .values()
+                    .any(|child| contains_key_recursive(child, needle))
         }
-        Value::Array(arr) => {
-            let mut saw_message = false;
-            for child in arr {
-                match inspect_section(child) {
-                    SectionShape::HasContent => return SectionShape::HasContent,
-                    SectionShape::Message => saw_message = true,
-                    SectionShape::None => {}
-                }
-            }
-            if saw_message {
-                SectionShape::Message
-            } else {
-                SectionShape::None
-            }
-        }
-        _ => SectionShape::None,
+        Value::Array(arr) => arr
+            .iter()
+            .any(|child| contains_key_recursive(child, needle)),
+        _ => false,
     }
 }
 

@@ -6,7 +6,7 @@ use crate::{
     event::InputAction,
     keymap::KeyMap,
     theme::Theme,
-    util::text::pad_to_width,
+    util::text::{display_width, pad_to_width},
     widgets::art::ArtCache,
 };
 use ratatui::{
@@ -68,24 +68,25 @@ pub fn source_at_row(row: usize) -> Option<usize> {
     }
 }
 
-/// Minimum sidebar height that switches from compact rows to the grouped
-/// header + section-labelled layout. Standard 24-row terminals have a 19-row
-/// body and stay compact; 25+ row terminals get the spacious grouped view.
+/// Leave short terminals on the compact layout.
 const SPACIOUS_HEIGHT: u16 = 20;
 
-/// Grouped 1-row-per-tab layout in spacious mode:
-/// - row 1: typographic brand (`▂▅█▃▆▂  ytm-tui`)
-/// - row 2: subtle rule
-/// - row 3: Home
-/// - row 5: `Library` section label, rows 6–9: Playlists, Fav, Albums, Artists
-/// - row 11: `Player` section label, rows 12–14: Search, Queue, Downloads
-const NAV_ROWS: [u16; SOURCES.len()] = [3, 6, 7, 8, 9, 12, 13, 14];
+/// Keep the shortcut footer clear of the last tab. On tall screens add
+/// an extra line between Home, the library and the player controls.
+fn nav_rows(height: u16) -> [u16; SOURCES.len()] {
+    match height {
+        26.. => [3, 6, 8, 10, 12, 15, 17, 19],
+        24.. => [3, 5, 7, 9, 11, 13, 15, 17],
+        _ => [3, 5, 6, 7, 8, 10, 11, 12],
+    }
+}
+
 const ICONS_PADDED: [&str; SOURCES.len()] = ["⌂ ", "≡ ", "♡ ", "◎ ", "♫ ", "⌕ ", "≣ ", "↓ "];
 const NUMBERS: [&str; SOURCES.len()] = ["1 ", "2 ", "3 ", "4 ", "5 ", "6 ", "7 ", "8 "];
 
 pub fn source_at(row: u16, height: u16) -> Option<usize> {
     if height >= SPACIOUS_HEIGHT {
-        NAV_ROWS.iter().position(|&y| y == row)
+        nav_rows(height).iter().position(|&y| y == row)
     } else {
         source_at_row(row as usize)
     }
@@ -137,20 +138,9 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap, _ar
             Span::raw("  "),
             Span::styled("ytm-tui", bright),
         ]);
-        if rule_w > 0 {
-            lines[2] = Line::from(vec![
-                Span::raw("  "),
-                Span::styled("─".repeat(rule_w), muted),
-            ]);
-        }
-        lines[5] = Line::styled("  LIBRARY", dim);
-        lines[11] = Line::styled("  PLAYER", dim);
-
-        // Compact 1-row-per-shortcut footer separated by a subtle rule when there
-        // is comfortable breathing room beneath the navigation groups.
         if area.height >= 22 {
             let start = h - 5;
-            if start > 15 && rule_w > 0 {
+            if rule_w > 0 {
                 lines[start - 1] = Line::from(vec![
                     Span::raw("  "),
                     Span::styled("─".repeat(rule_w), muted),
@@ -168,32 +158,23 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap, _ar
                 if let Some(key) = km.shortcut(action) {
                     lines[start + n] = Line::from(vec![
                         Span::raw("  "),
-                        Span::styled(format!(" {key} "), accent.bg(t.bg_sel)),
-                        Span::raw(" "),
-                        Span::styled(label, dim),
+                        Span::styled(
+                            pad_to_width(label, rule_w.saturating_sub(display_width(&key))),
+                            dim,
+                        ),
+                        Span::styled(key, dim),
                     ]);
                 }
             }
         }
     }
 
-    let label_w = usize::from(area.width.saturating_sub(6));
-    let row_for_source = |i: usize| -> Option<usize> {
-        if spacious {
-            let y = usize::from(NAV_ROWS[i]);
-            (y < h).then_some(y)
-        } else {
-            LAYOUT
-                .iter()
-                .position(|slot| *slot == SidebarRow::Source(i))
-                .filter(|&y| y < h)
-        }
-    };
-
-    for (i, &(pane, label)) in SOURCES.iter().enumerate() {
-        let Some(y) = row_for_source(i) else {
+    let label_w = usize::from(area.width.saturating_sub(7));
+    for (y, line) in lines.iter_mut().enumerate() {
+        let Some(i) = source_at(y as u16, area.height) else {
             continue;
         };
+        let (pane, label) = SOURCES[i];
         let active = pane == s.pane;
         let cursor = s.focus == Focus::Sidebar && i == s.sidebar_selected;
         let mut label_style = Style::default().fg(source_label_color(pane, active, s, t));
@@ -201,7 +182,6 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap, _ar
             label_style = label_style.add_modifier(Modifier::BOLD);
         }
         let icon_style = if active || cursor { accent } else { dim };
-        let num_style = if active || cursor { accent } else { muted };
         let mut source = Line::from(vec![
             Span::styled(
                 if cursor {
@@ -215,12 +195,12 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap, _ar
             ),
             Span::styled(ICONS_PADDED[i], icon_style),
             Span::styled(pad_to_width(label, label_w), label_style),
-            Span::styled(NUMBERS[i], num_style),
+            Span::styled(NUMBERS[i], icon_style),
         ]);
         if active || cursor {
             source = source.style(Style::default().bg(t.bg_sel));
         }
-        lines[y] = source;
+        *line = source;
     }
 
     f.render_widget(Paragraph::new(lines), area);
@@ -325,16 +305,35 @@ mod tests {
     }
 
     #[test]
-    fn spacious_sidebar_maps_every_nav_row_and_keeps_headers_and_gaps_inert() {
-        for (i, &y) in NAV_ROWS.iter().enumerate() {
-            assert_eq!(source_at(y, 30), Some(i), "row {y} must map to source {i}");
-        }
-        for inert in [0u16, 1, 2, 4, 5, 10, 11, 15, 20] {
-            assert_eq!(
-                source_at(inert, 30),
-                None,
-                "header/divider/label row {inert} must be inert"
-            );
+    fn sidebar_clicks_match_visible_labels_and_leave_gaps_inert() {
+        for h in [19, 20, 22, 24, 30] {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(22, h)).unwrap();
+            let frame = term
+                .draw(|f| {
+                    draw(
+                        f,
+                        f.area(),
+                        &AppState::default(),
+                        &Theme::default(),
+                        &KeyMap::default(),
+                        &mut ArtCache::disabled(),
+                    )
+                })
+                .unwrap();
+            let mut seen = 0;
+            for y in 0..h {
+                let line: String = (0..22).map(|x| frame.buffer[(x, y)].symbol()).collect();
+                let source = SOURCES.iter().position(|(_, label)| line.contains(label));
+                assert_eq!(source_at(y, h), source, "row {y} of {h}: {line}");
+                if source.is_some() {
+                    seen += 1;
+                    if h >= 24 {
+                        assert_eq!(source_at(y + 1, h), None, "leave space after {line}");
+                    }
+                }
+            }
+            assert_eq!(seen, SOURCES.len());
         }
     }
 }
