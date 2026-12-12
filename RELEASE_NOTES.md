@@ -1,21 +1,16 @@
-## ytm-tui v0.4.0
+## ytm-tui v0.4.1
 
-Windows and Linux now share a built-in audio engine. This release adds synced lyrics, colors drawn from the playing track, and a redesigned terminal interface.
+Click a synced lyric to jump to that moment in the song. It works in both the side panel and the compact overlay. The player follows the song again after you click.
 
-### What’s new
+### What changed
 
-- **Native playback** uses Symphonia and CPAL. The player caches music as it streams, preloads the next track for gapless playback and normalizes volume toward −14 LUFS. Autoplay can continue with YouTube Music radio.
-- **Native Windows support** includes a per-user installer, portable ZIP, new application icon, media controls and terminal artwork.
-- **Adaptive themes** sample the current cover, including pale and grayscale artwork. Press `T` to toggle cover colors and `t` to cycle presets.
-- **Synced lyrics** follow playback in a side panel or compact overlay. Press `y` to show or hide them. Press `Y` to switch between the original script and an approximate pronunciation in Latin letters. Conversion runs locally.
-- **Guest artist search** is available from Artists. Press `5` outside a text field or `Shift+Tab` from Search.
-- **Keyboard help** groups shortcuts by task. Press `?` to open it and use the arrow keys to change pages. Status messages stay clear of the lyrics, and repeated updates replace older messages.
-- **Documentation** includes a collapsible shortcut reference and a standalone interactive demo in `docs/index.html`.
+- **Lyrics** use theme-colored notes for instrumental passages and save lyrics locally for repeat listens.
+- **Navigation** gives sidebar items more room on tall screens and keeps the compact layout on short screens.
+- **Downloads** let you save a playlist or album with `d` and reuse audio already in the playback cache.
+- **Responsiveness** improves with less background work while idle and a fix for missed keyboard input after an idle period.
 
 ### Install or upgrade
 
-Choose the **Windows installer** or **portable ZIP**, the **Linux tarball** or the **Arch pacman package**. All builds target x86-64. Use `SHA256SUMS.txt` to check a download.
+Choose the Windows installer, Windows portable ZIP, Linux archive or Arch package. All four builds target x86-64. Use `SHA256SUMS.txt` to verify your download. Keep `yt-dlp` installed for streaming and downloads.
 
-Keep `yt-dlp` installed for stream extraction and downloads. The player no longer requires `mpv`. Your existing settings take priority. To use the new defaults, set `theme = "adaptive"`, `lyrics = true` and `romanize_lyrics = true` in the existing `[ui]` section. Run `ytm-tui config` to edit it.
-
-[Installation guide](https://github.com/Pranab-kr/ytm-tui/blob/v0.4.0/README.md#installation) · [Changes since v0.3.2](https://github.com/Pranab-kr/ytm-tui/compare/v0.3.2...v0.4.0)
+[Installation guide](https://github.com/Pranab-kr/ytm-tui/blob/v0.4.1/README.md#installation) ? [Changes since v0.4.0](https://github.com/Pranab-kr/ytm-tui/compare/v0.4.0...v0.4.1)

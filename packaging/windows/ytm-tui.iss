@@ -2,7 +2,7 @@
 ; Built locally via scripts\release-windows.ps1 or automatically in GitHub Actions.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.0"
+  #define MyAppVersion "0.4.1"
 #endif
 
 #define MyAppName "ytm-tui"

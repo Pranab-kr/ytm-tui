@@ -2,12 +2,12 @@
 
 A keyboard-first YouTube Music player for **Windows and Linux**. Search for a song, queue an album, follow synced lyrics, and save tracks for offline playback.
 
-[Download v0.4.0](https://github.com/Pranab-kr/ytm-tui/releases/tag/v0.4.0) · [Installation](#installation) · [Keybindings](#keybindings) · [Configuration](#configuration) · [Release notes](RELEASE_NOTES.md)
+[Download v0.4.1](https://github.com/Pranab-kr/ytm-tui/releases/tag/v0.4.1) · [Installation](#installation) · [Keybindings](#keybindings) · [Configuration](#configuration) · [Release notes](RELEASE_NOTES.md)
 
 ## Features
 
 - **Listen as a guest** or sign in to browse Home, playlists, liked songs, albums and followed artists. Search by title, artist or lyric.
-- **Follow the lyrics** in the side panel or a compact overlay. Press `y` to show or hide lyrics and `Y` to switch between the original script and an approximate pronunciation in Latin letters. Romanization runs locally and preserves timing.
+- **Follow the lyrics** in the side panel or a compact overlay. Click a synced line to jump to that part of the song. Press `y` to show or hide lyrics and `Y` to switch between the original script and an approximate pronunciation in Latin letters. Romanization runs locally and preserves timing.
 - **Match the cover** with the default Adaptive theme. Without artwork it falls back to Neutral on dark terminals or Dawn on light ones. Press `T` for cover colors or `t` to cycle presets.
 - **Control playback** with Vim keys, arrow keys, the mouse or system media controls through MPRIS on Linux and SMTC on Windows.
 - **Keep the music going** with a built-in Rust audio engine, gapless preloading, volume normalization toward −14 LUFS and optional radio autoplay. Streams fill a bounded cache as you listen. Press `d` to keep a permanent download.
@@ -15,7 +15,7 @@ A keyboard-first YouTube Music player for **Windows and Linux**. Search for a so
 
 ## Installation
 
-Install [yt-dlp](https://github.com/yt-dlp/yt-dlp) for stream extraction and downloads. Keep it up to date if playback starts failing. As of v0.4.0, audio playback is built in and you can run the player without `mpv`.
+Install [yt-dlp](https://github.com/yt-dlp/yt-dlp) for stream extraction and downloads. Keep it up to date if playback starts failing. Audio playback is built in. You can run the player without `mpv`.
 
 ### Windows
 
@@ -25,15 +25,15 @@ Install yt-dlp from PowerShell.
 winget install yt-dlp.yt-dlp
 ```
 
-Run the [per-user installer](https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-windows-setup.exe) and open a fresh terminal to run `ytm-tui`. For a portable setup, extract the [Windows ZIP](https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-windows.zip) and run `ytm-tui.exe` directly.
+Run the [per-user installer](https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.1/ytm-tui-v0.4.1-x86_64-windows-setup.exe) and open a fresh terminal to run `ytm-tui`. For a portable setup, extract the [Windows ZIP](https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.1/ytm-tui-v0.4.1-x86_64-windows.zip) and run `ytm-tui.exe` directly.
 
 ### Arch Linux
 
 Install the pacman package from GitHub Releases. It declares `yt-dlp` and `alsa-lib` as dependencies.
 
 ```bash
-curl -fLO https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-bin-0.4.0-1-x86_64.pkg.tar.zst
-sudo pacman -U ytm-tui-bin-0.4.0-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.1/ytm-tui-bin-0.4.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ytm-tui-bin-0.4.1-1-x86_64.pkg.tar.zst
 ```
 
 ### Other Linux distributions
@@ -41,12 +41,12 @@ sudo pacman -U ytm-tui-bin-0.4.0-1-x86_64.pkg.tar.zst
 Install yt-dlp with `sudo apt install yt-dlp` on Debian or Ubuntu, or `sudo dnf install yt-dlp` on Fedora. The player uses ALSA for audio output.
 
 ```bash
-curl -fLO https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.0/ytm-tui-v0.4.0-x86_64-linux.tar.gz
-tar -xzf ytm-tui-v0.4.0-x86_64-linux.tar.gz
-install -Dm755 ytm-tui-v0.4.0-x86_64-linux/ytm-tui ~/.local/bin/ytm-tui
+curl -fLO https://github.com/Pranab-kr/ytm-tui/releases/download/v0.4.1/ytm-tui-v0.4.1-x86_64-linux.tar.gz
+tar -xzf ytm-tui-v0.4.1-x86_64-linux.tar.gz
+install -Dm755 ytm-tui-v0.4.1-x86_64-linux/ytm-tui ~/.local/bin/ytm-tui
 ```
 
-Make sure `~/.local/bin` is on your `PATH`. All four release downloads are for x86-64. You can compare their SHA-256 hashes against `SHA256SUMS.txt` on the [release page](https://github.com/Pranab-kr/ytm-tui/releases/tag/v0.4.0).
+Make sure `~/.local/bin` is on your `PATH`. All four release downloads are for x86-64. You can compare their SHA-256 hashes against `SHA256SUMS.txt` on the [release page](https://github.com/Pranab-kr/ytm-tui/releases/tag/v0.4.1).
 
 ### Build from source
 
@@ -131,7 +131,7 @@ Press `?` in the app to see your current shortcuts. Use `←` and `→` to chang
 | `u` | Open the queue |
 | `a` | Add the selected tracks or playlist to the queue |
 | `e` | Play next |
-| `d` | Download selected tracks |
+| `d` | Download the selected tracks, playlist or album |
 | `v` | Mark or unmark a track |
 | `V` | Start a range selection, then expand it with `j` or `k` |
 | `Esc` | Cancel selection or clear the filter |
@@ -166,7 +166,7 @@ Press `?` in the app to see your current shortcuts. Use `←` and `→` to chang
 
 ## Offline music and downloads
 
-Press `d` on a track or selection to save it, then open Downloads with `8`. The player uses the saved audio even when you select the song from a remote playlist or a search. Running `ytm-tui cache clear` clears metadata and cover art while keeping downloaded songs and the audio cache.
+Press `d` on a track, selection, playlist or album to save it, then open Downloads with `8`. The player uses the saved audio even when you select the song from a remote playlist or a search. Running `ytm-tui cache clear` clears metadata and cover art while keeping downloaded songs and the audio cache.
 
 ## Configuration
 
@@ -202,7 +202,7 @@ cargo test --locked --workspace
 
 ### Landing page
 
-Open [docs/index.html](docs/index.html) directly in a browser. The demo runs locally with original audio, generated artwork and sample lyrics. Keep [docs/icon.png](docs/icon.png) beside the page. This 96px copy of the app icon also ships inside the terminal player for graphics-capable sidebars. To host the page with [GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site), select the `main` branch and the `/docs` folder as the publishing source.
+Open [docs/index.html](docs/index.html) directly in a browser. The demo runs locally with original audio, generated artwork and sample lyrics. Keep the icon and fonts alongside the page in their original locations. To host the page with [GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site), select the `main` branch and the `/docs` folder as the publishing source.
 
 ## Terms of service and privacy
 
