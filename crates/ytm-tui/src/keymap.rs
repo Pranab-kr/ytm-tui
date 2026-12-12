@@ -8,6 +8,8 @@ use std::collections::HashMap;
 pub struct KeyMap {
     /// Char bindings active in navigation focus.
     chars: HashMap<char, InputAction>,
+    /// Reverse lookup for O(1) on-screen shortcut hints.
+    actions: HashMap<InputAction, char>,
 }
 
 /// Multi-key chord state, kept outside the configured keymap.
@@ -84,7 +86,8 @@ impl KeyMap {
                 chars.remove(&c);
             }
         }
-        Self { chars }
+        let actions = chars.iter().map(|(&c, a)| (a.clone(), c)).collect();
+        Self { chars, actions }
     }
 }
 
@@ -166,10 +169,15 @@ impl KeyMap {
             return match key.code {
                 KeyCode::Char(c) => Some(InputAction::Char(c)),
                 KeyCode::Backspace => Some(InputAction::Backspace),
+                KeyCode::Delete => Some(InputAction::DeleteCharForward),
                 KeyCode::Esc => Some(InputAction::Cancel),
                 KeyCode::Enter => Some(InputAction::Confirm),
                 KeyCode::Down => Some(InputAction::Down),
                 KeyCode::Up => Some(InputAction::Up),
+                KeyCode::Left => Some(InputAction::CharLeft),
+                KeyCode::Right => Some(InputAction::CharRight),
+                KeyCode::Home => Some(InputAction::LineStart),
+                KeyCode::End => Some(InputAction::LineEnd),
                 _ => None,
             };
         }
@@ -180,6 +188,7 @@ impl KeyMap {
                 KeyCode::BackTab => Some(InputAction::PrevPane),
                 KeyCode::Char(c) => Some(InputAction::Char(c)),
                 KeyCode::Backspace => Some(InputAction::Backspace),
+                KeyCode::Delete => Some(InputAction::DeleteCharForward),
                 KeyCode::Esc => Some(InputAction::Cancel),
                 KeyCode::Enter => Some(InputAction::Confirm),
                 // Down/Up move through the results below; Left/Right move the
@@ -214,9 +223,14 @@ impl KeyMap {
         }
     }
 
+    /// O(1) check whether a bare character has an explicit binding.
+    pub fn is_bound(&self, c: char) -> bool {
+        self.chars.contains_key(&c)
+    }
+
     /// Look up a shortcut for an on-screen hint, respecting user overrides.
     pub(crate) fn shortcut(&self, action: InputAction) -> Option<String> {
-        let key = self.chars.iter().find(|(_, a)| **a == action)?.0;
+        let key = self.actions.get(&action)?;
         Some(if *key == ' ' {
             "space".into()
         } else {
@@ -250,8 +264,13 @@ impl KeyMap {
         for (action_name, ch) in table {
             let Some(c) = ch.chars().next() else { continue };
             if let Some(action) = action_from_name(&action_name) {
-                m.chars.retain(|_, a| *a != action); // a binding is exclusive
-                m.chars.insert(c, action);
+                if let Some(old_c) = m.actions.remove(&action) {
+                    m.chars.remove(&old_c);
+                }
+                if let Some(displaced) = m.chars.insert(c, action.clone()) {
+                    m.actions.remove(&displaced);
+                }
+                m.actions.insert(action, c);
             }
         }
         Ok(m)

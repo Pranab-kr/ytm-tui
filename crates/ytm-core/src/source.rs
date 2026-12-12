@@ -101,6 +101,12 @@ pub trait MusicSource: Send + Sync {
     /// "Up Next" radio tracks seeded from `video_id` (`RDAMVM{id}`), for autoplay
     /// when the queue runs out.
     fn radio_tracks(&self, video_id: VideoId) -> BoxFut<'_, Vec<Track>>;
+
+    /// Optional fallback plain lyrics straight from YouTube Music when LRCLIB
+    /// has no entry for a track. Defaults to `Ok(None)` for mocks/other sources.
+    fn track_lyrics(&self, _video_id: VideoId) -> BoxFut<'_, Option<crate::lyrics::Lyrics>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 #[cfg(test)]

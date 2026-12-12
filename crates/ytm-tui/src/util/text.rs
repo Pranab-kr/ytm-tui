@@ -1,29 +1,60 @@
 //! Column-accurate text helpers. Terminal layout is measured in display
 //! columns, never bytes or chars — `str::len()` breaks on CJK and emoji.
 
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-pub fn display_width(s: &str) -> usize {
-    s.width()
+#[inline]
+fn is_printable_ascii(s: &str) -> bool {
+    s.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
 
-/// Truncate to at most `width` columns, appending `…` when text was dropped.
-/// Operates on Unicode grapheme clusters so combining marks and ZWJ emoji are
-/// never split across a boundary.
-pub fn truncate_to_width(s: &str, width: usize) -> String {
+/// Clamp `idx` to a valid UTF-8 character boundary at or before `idx`.
+#[inline]
+pub fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut at = idx.min(s.len());
+    while at > 0 && !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+#[inline]
+pub fn display_width(s: &str) -> usize {
+    if is_printable_ascii(s) {
+        s.len()
+    } else {
+        s.width()
+    }
+}
+
+/// Truncate to at most `width` columns, borrowing when `s` already fits.
+pub fn truncate_cow<'a>(s: &'a str, width: usize) -> Cow<'a, str> {
     if width == 0 {
-        return String::new();
+        return Cow::Borrowed("");
+    }
+    if is_printable_ascii(s) {
+        if s.len() <= width {
+            return Cow::Borrowed(s);
+        }
+        if width == 1 {
+            return Cow::Borrowed("…");
+        }
+        let mut out = String::with_capacity(width + 2);
+        out.push_str(&s[..width - 1]);
+        out.push('…');
+        return Cow::Owned(out);
     }
     if s.width() <= width {
-        return s.to_owned();
+        return Cow::Borrowed(s);
     }
     if width == 1 {
-        return "…".to_owned();
+        return Cow::Borrowed("…");
     }
 
     let budget = width - 1; // reserve one column for the ellipsis
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len().min(width * 4));
     let mut used = 0usize;
     for g in s.graphemes(true) {
         let w = g.width();
@@ -34,16 +65,82 @@ pub fn truncate_to_width(s: &str, width: usize) -> String {
         used += w;
     }
     out.push('…');
-    out
+    Cow::Owned(out)
+}
+
+/// Truncate to at most `width` columns, appending `…` when text was dropped.
+/// Operates on Unicode grapheme clusters so combining marks and ZWJ emoji are
+/// never split across a boundary.
+pub fn truncate_to_width(s: &str, width: usize) -> String {
+    truncate_cow(s, width).into_owned()
 }
 
 /// Right-pad with spaces to exactly `width` columns, truncating if too long.
 pub fn pad_to_width(s: &str, width: usize) -> String {
-    let t = truncate_to_width(s, width);
-    let w = t.width();
-    let mut out = t;
-    out.extend(std::iter::repeat_n(' ', width.saturating_sub(w)));
+    if width == 0 {
+        return String::new();
+    }
+    if is_printable_ascii(s) {
+        if s.len() <= width {
+            let mut out = String::with_capacity(width);
+            out.push_str(s);
+            out.extend(std::iter::repeat_n(' ', width - s.len()));
+            return out;
+        }
+        let mut out = String::with_capacity(width + 2);
+        if width == 1 {
+            out.push('…');
+        } else {
+            out.push_str(&s[..width - 1]);
+            out.push('…');
+        }
+        return out;
+    }
+    let w = s.width();
+    if w <= width {
+        let mut out = String::with_capacity(s.len() + (width - w));
+        out.push_str(s);
+        out.extend(std::iter::repeat_n(' ', width - w));
+        return out;
+    }
+    if width == 1 {
+        return "…".to_owned();
+    }
+    let budget = width - 1;
+    let mut out = String::with_capacity(width * 2);
+    let mut used = 0usize;
+    for g in s.graphemes(true) {
+        let gw = g.width();
+        if used + gw > budget {
+            break;
+        }
+        out.push_str(g);
+        used += gw;
+    }
+    out.push('…');
+    let final_w = used + 1;
+    if final_w < width {
+        out.extend(std::iter::repeat_n(' ', width - final_w));
+    }
     out
+}
+
+fn push_long_word(
+    word: &str,
+    width: usize,
+    lines: &mut Vec<String>,
+    cur: &mut String,
+    cur_w: &mut usize,
+) {
+    for g in word.graphemes(true) {
+        let gw = g.width();
+        if *cur_w > 0 && *cur_w + gw > width {
+            lines.push(std::mem::take(cur));
+            *cur_w = 0;
+        }
+        cur.push_str(g);
+        *cur_w += gw;
+    }
 }
 
 /// Wrap `s` into lines each at most `width` display columns wide, breaking on
@@ -57,7 +154,7 @@ pub fn wrap_to_width(s: &str, width: usize) -> Vec<String> {
     if trimmed.is_empty() {
         return vec![String::new()];
     }
-    if trimmed.width() <= width {
+    if display_width(trimmed) <= width {
         return vec![trimmed.to_owned()];
     }
 
@@ -66,44 +163,22 @@ pub fn wrap_to_width(s: &str, width: usize) -> Vec<String> {
     let mut cur_w = 0usize;
 
     for word in trimmed.split_whitespace() {
-        let word_w = word.width();
-        if cur_w == 0 {
-            if word_w <= width {
-                cur.push_str(word);
-                cur_w = word_w;
-            } else {
-                // Single token exceeds `width`: break on grapheme boundaries.
-                for g in word.graphemes(true) {
-                    let gw = g.width();
-                    if cur_w > 0 && cur_w + gw > width {
-                        lines.push(std::mem::take(&mut cur));
-                        cur_w = 0;
-                    }
-                    cur.push_str(g);
-                    cur_w += gw;
-                }
-            }
-        } else if cur_w + 1 + word_w <= width {
+        let word_w = display_width(word);
+        if cur_w > 0 && cur_w + 1 + word_w <= width {
             cur.push(' ');
             cur.push_str(word);
             cur_w += 1 + word_w;
-        } else {
+            continue;
+        }
+        if cur_w > 0 {
             lines.push(std::mem::take(&mut cur));
             cur_w = 0;
-            if word_w <= width {
-                cur.push_str(word);
-                cur_w = word_w;
-            } else {
-                for g in word.graphemes(true) {
-                    let gw = g.width();
-                    if cur_w > 0 && cur_w + gw > width {
-                        lines.push(std::mem::take(&mut cur));
-                        cur_w = 0;
-                    }
-                    cur.push_str(g);
-                    cur_w += gw;
-                }
-            }
+        }
+        if word_w <= width {
+            cur.push_str(word);
+            cur_w = word_w;
+        } else {
+            push_long_word(word, width, &mut lines, &mut cur, &mut cur_w);
         }
     }
     if !cur.is_empty() {
@@ -115,12 +190,13 @@ pub fn wrap_to_width(s: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Keep the **end** of a string within `width` columns. `truncate_to_width`
-/// keeps the start, which would hide the characters just typed. Operates on
-/// grapheme clusters so combining accents never detach from their base char.
-pub fn tail_to_width(s: &str, width: usize) -> String {
+/// Borrow the trailing slice of `s` that fits within `width` columns.
+pub fn tail_slice(s: &str, width: usize) -> &str {
     if width == 0 {
-        return String::new();
+        return "";
+    }
+    if is_printable_ascii(s) {
+        return &s[s.len().saturating_sub(width)..];
     }
     let mut used = 0usize;
     let mut take_from = s.len();
@@ -132,7 +208,14 @@ pub fn tail_to_width(s: &str, width: usize) -> String {
         used += gw;
         take_from = i;
     }
-    s[take_from..].to_owned()
+    &s[take_from..]
+}
+
+/// Keep the **end** of a string within `width` columns. `truncate_to_width`
+/// keeps the start, which would hide the characters just typed. Operates on
+/// grapheme clusters so combining accents never detach from their base char.
+pub fn tail_to_width(s: &str, width: usize) -> String {
+    tail_slice(s, width).to_owned()
 }
 
 /// Byte index of the start of the word before `cursor`, for Ctrl+Left / Ctrl+W.

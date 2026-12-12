@@ -14,26 +14,40 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::A
         return;
     }
 
-    // The filtered view, not `s.queue`: the reducer counts and indexes this, so
-    // drawing the raw queue made `/` look broken here and put the cursor on a
-    // different row than `x` or Enter acted on.
-    let rows = s.visible_tracks();
-    row::draw_list(f, area, s, t, art, rows.len(), |idx| {
-        let Some(track) = rows.get(idx) else {
-            return row::Row::default();
-        };
-        // Unfiltered, the visible index *is* the queue index, and it is the
-        // only way to tell two copies of one song apart. Under a filter the
-        // indices differ, so match on id and accept both rows highlighting.
-        let is_current = if s.is_filtering() {
-            s.queue_current
+    let show_dl_badge = !s.downloaded_ids.is_empty();
+    if !s.is_filtering() {
+        row::draw_list(f, area, s, t, art, s.queue.len(), |idx| {
+            let Some(track) = s.queue.get(idx) else {
+                return row::Row::default();
+            };
+            let is_current = s.queue_current == Some(idx);
+            let is_dl = show_dl_badge && s.downloaded_ids.contains(&track.video_id);
+            row::Row::track_with_badges(
+                track,
+                is_current,
+                s.marked.contains(&track.video_id),
+                is_dl,
+            )
+        });
+    } else {
+        let rows = s.visible_tracks();
+        row::draw_list(f, area, s, t, art, rows.len(), |idx| {
+            let Some(track) = rows.get(idx).copied() else {
+                return row::Row::default();
+            };
+            let is_current = s
+                .queue_current
                 .and_then(|c| s.queue.get(c))
-                .is_some_and(|c| c.video_id == track.video_id)
-        } else {
-            s.queue_current == Some(idx)
-        };
-        row::Row::track(track, is_current, s.marked.contains(&track.video_id))
-    });
+                .is_some_and(|c| c.video_id == track.video_id);
+            let is_dl = show_dl_badge && s.downloaded_ids.contains(&track.video_id);
+            row::Row::track_with_badges(
+                track,
+                is_current,
+                s.marked.contains(&track.video_id),
+                is_dl,
+            )
+        });
+    }
 }
 
 #[cfg(test)]

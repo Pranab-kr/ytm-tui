@@ -28,22 +28,38 @@ pub fn visible_window(selected: usize, offset: usize, height: usize, len: usize)
     (start.min(end), end)
 }
 
+fn track_row<'a>(s: &AppState, show_dl_badge: bool, track: &'a ytm_core::Track) -> row::Row<'a> {
+    let is_now = s
+        .now_playing
+        .as_ref()
+        .is_some_and(|n| n.video_id == track.video_id);
+    let is_dl = show_dl_badge && s.downloaded_ids.contains(&track.video_id);
+    row::Row::track_with_badges(track, is_now, s.marked.contains(&track.video_id), is_dl)
+}
+
 pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::ArtCache) {
     if area.width == 0 || area.height == 0 {
         return;
     }
 
-    let rows = s.visible_tracks();
-    row::draw_list(f, area, s, t, art, rows.len(), |idx| {
-        let Some(track) = rows.get(idx) else {
-            return row::Row::default();
-        };
-        let is_now = s
-            .now_playing
-            .as_ref()
-            .is_some_and(|n| n.video_id == track.video_id);
-        row::Row::track(track, is_now, s.marked.contains(&track.video_id))
-    });
+    let show_dl_badge = s.pane != crate::app::Pane::Downloads && !s.downloaded_ids.is_empty();
+
+    if !s.is_filtering() {
+        let src = s.unfiltered_tracks();
+        row::draw_list(f, area, s, t, art, src.len(), |idx| {
+            src.get(idx)
+                .map(|tr| track_row(s, show_dl_badge, tr))
+                .unwrap_or_default()
+        });
+    } else {
+        let rows = s.visible_tracks();
+        row::draw_list(f, area, s, t, art, rows.len(), |idx| {
+            rows.get(idx)
+                .copied()
+                .map(|tr| track_row(s, show_dl_badge, tr))
+                .unwrap_or_default()
+        });
+    }
 }
 
 #[cfg(test)]

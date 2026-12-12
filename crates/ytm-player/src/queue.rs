@@ -34,6 +34,10 @@ impl Queue {
         self.repeat
     }
 
+    pub fn is_shuffled(&self) -> bool {
+        self.shuffle
+    }
+
     pub fn set_repeat(&mut self, m: RepeatMode) {
         self.repeat = m;
     }
@@ -50,8 +54,6 @@ impl Queue {
                 .get_or_insert_with(Vec::new)
                 .extend(new.iter().cloned());
             new.shuffle(&mut rand::rng());
-        } else if let Some(v) = self.unshuffled.as_mut() {
-            v.extend(new.iter().cloned());
         }
         self.items.append(&mut new);
         if self.current.is_none() {
@@ -101,25 +103,18 @@ impl Queue {
         self.current().expect("just inserted track")
     }
 
+    fn next_index(&self) -> Option<usize> {
+        let i = self.current?;
+        match self.repeat {
+            RepeatMode::One => Some(i),
+            RepeatMode::Off => (i + 1 < self.items.len()).then_some(i + 1),
+            RepeatMode::All => (!self.items.is_empty()).then(|| (i + 1) % self.items.len()),
+        }
+    }
+
     /// Peek at the next track that natural EOF would play without mutating `current`.
     pub fn peek_next(&self) -> Option<&Track> {
-        let i = self.current?;
-        let next = match self.repeat {
-            RepeatMode::One => i,
-            RepeatMode::Off => {
-                if i + 1 >= self.items.len() {
-                    return None;
-                }
-                i + 1
-            }
-            RepeatMode::All => {
-                if self.items.is_empty() {
-                    return None;
-                }
-                (i + 1) % self.items.len()
-            }
-        };
-        self.items.get(next)
+        self.items.get(self.next_index()?)
     }
 
     /// Upcoming track ids for lookahead prefetch, wrapping around under `RepeatMode::All`.
@@ -163,22 +158,7 @@ impl Queue {
 
     /// Next track per the repeat mode (for natural EOF). `None` means playback should stop.
     pub fn advance(&mut self) -> Option<&Track> {
-        let i = self.current?;
-        let next = match self.repeat {
-            RepeatMode::One => i,
-            RepeatMode::Off => {
-                if i + 1 >= self.items.len() {
-                    return None;
-                }
-                i + 1
-            }
-            RepeatMode::All => {
-                if self.items.is_empty() {
-                    return None;
-                }
-                (i + 1) % self.items.len()
-            }
-        };
+        let next = self.next_index()?;
         self.current = Some(next);
         self.items.get(next)
     }
@@ -258,7 +238,7 @@ impl Queue {
         }
     }
 
-    /// Remove multiple indices in one batch (deduplicated, highest-first).
+    /// Remove multiple indices in one batch (deduplicated, O(n) single pass).
     /// Returns true if the currently playing entry was removed.
     pub fn remove_many(&mut self, indices: &[usize]) -> bool {
         let mut sorted: Vec<usize> = indices
@@ -266,14 +246,52 @@ impl Queue {
             .copied()
             .filter(|&i| i < self.items.len())
             .collect();
+        if sorted.is_empty() {
+            return false;
+        }
         sorted.sort_unstable();
         sorted.dedup();
         let was_current = self
             .current
             .is_some_and(|c| sorted.binary_search(&c).is_ok());
-        for idx in sorted.into_iter().rev() {
-            self.remove(idx);
+
+        let mut removed_before_cur = 0usize;
+        if let Some(c) = self.current {
+            removed_before_cur = sorted.partition_point(|&i| i < c);
         }
+
+        let mut drop_iter = sorted.iter().copied().peekable();
+        let mut idx = 0usize;
+        let mut removed_ids = if self.unshuffled.is_some() {
+            Vec::with_capacity(sorted.len())
+        } else {
+            Vec::new()
+        };
+        self.items.retain(|t| {
+            let remove = drop_iter.peek() == Some(&idx);
+            if remove {
+                drop_iter.next();
+                if self.unshuffled.is_some() {
+                    removed_ids.push(t.video_id.clone());
+                }
+            }
+            idx += 1;
+            !remove
+        });
+
+        if let Some(v) = self.unshuffled.as_mut() {
+            for id in removed_ids {
+                if let Some(p) = v.iter().position(|t| t.video_id == id) {
+                    v.remove(p);
+                }
+            }
+        }
+
+        self.current = match self.current {
+            None => None,
+            Some(_) if self.items.is_empty() => None,
+            Some(c) => Some((c - removed_before_cur).min(self.items.len() - 1)),
+        };
         was_current
     }
 
@@ -302,7 +320,8 @@ impl Queue {
             rest.shuffle(&mut rand::rng());
             self.items = match keep {
                 Some(k) => {
-                    let mut v = vec![k];
+                    let mut v = Vec::with_capacity(rest.len() + 1);
+                    v.push(k);
                     v.extend(rest);
                     self.current = Some(0);
                     v

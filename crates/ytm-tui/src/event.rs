@@ -4,7 +4,7 @@ use ytm_core::{Album, AlbumId, Artist, Playlist, PlaylistId, Track};
 use ytm_player::player::PlayerEvent;
 
 /// A key press already resolved through the keymap into an intent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InputAction {
     Quit,
     /// Ctrl+C. Bypasses `behaviour.confirm_on_quit`: the keymap treats this
@@ -73,6 +73,8 @@ pub enum InputAction {
     Download,
     Char(char),
     Backspace,
+    /// Delete the character under/after the cursor (`Delete`).
+    DeleteCharForward,
     /// Delete the word before the cursor (Ctrl+W).
     DeleteWordBack,
     /// Move the cursor a word at a time (Ctrl+Left / Ctrl+Right).
@@ -132,11 +134,13 @@ pub enum AppEvent {
         tracks: Vec<Track>,
     },
 
-    /// Album art bytes arrived and decoded. Carries the URL so a late response
-    /// for a track that is no longer playing can be cached without being drawn.
+    /// Album art bytes arrived and decoded. Carries the URL and an optional
+    /// precomputed adaptive palette (extracted off the UI thread) so a late
+    /// response can be cached without stalling the frame.
     ArtLoaded {
         url: String,
         image: Box<image::DynamicImage>,
+        palette: Option<crate::theme::Theme>,
     },
     /// Art could not be fetched or decoded. Not shown to the user: FR-U5 makes
     /// art optional, and a toast per missing thumbnail would be noise.
@@ -183,9 +187,4 @@ pub enum AppEvent {
     /// Background downloads do not own a pane loading indicator.
     DownloadFailed(String),
     Error(String),
-    LoginNeeded {
-        user_code: String,
-        url: String,
-    },
-    LoginComplete,
 }

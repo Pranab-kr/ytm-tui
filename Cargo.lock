@@ -5946,7 +5946,6 @@ dependencies = [
 name = "ytm-app"
 version = "0.4.0"
 dependencies = [
- "bytes",
  "clap",
  "color-eyre",
  "crossterm",
@@ -5975,6 +5974,7 @@ name = "ytm-core"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "futures",
  "lipilekhika",
  "reqwest",
  "rusqlite",
@@ -5998,6 +5998,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "rtrb",
+ "serde",
  "serde_json",
  "symphonia",
  "symphonia-core",

@@ -4,8 +4,9 @@
 //! `ytm-tui config` promises never to overwrite it. This one is ours to rewrite.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct RuntimeState {
     /// Last volume, 0-100. `None` means fall back to `playback.volume`.
@@ -35,12 +36,42 @@ pub fn load(path: &Path) -> RuntimeState {
     s
 }
 
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+/// Write `state.toml` atomically via a sibling temp file + rename so a crash or
+/// concurrent exit cannot leave a truncated file on disk.
 pub fn save(path: &Path, s: &RuntimeState) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let text = toml::to_string(s).map_err(std::io::Error::other)?;
-    std::fs::write(path, text)
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("toml.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            #[cfg(windows)]
+            {
+                let _ = std::fs::remove_file(path);
+                match std::fs::rename(&tmp, path) {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        Err(e)
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

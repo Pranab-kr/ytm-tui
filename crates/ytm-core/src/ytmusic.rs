@@ -2,6 +2,10 @@
 //! calls it.
 
 use crate::{mapping, model::*, source::*};
+use futures::StreamExt;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
 use ytmapi_rs::YtMusic;
 use ytmapi_rs::auth::noauth::NoAuthToken;
 use ytmapi_rs::auth::{AuthToken, BrowserToken, LoggedIn};
@@ -12,52 +16,72 @@ use ytmapi_rs::query::playlist::PrivacyStatus;
 use ytmapi_rs::query::search::{FilteredSearch, SearchQuery, SongsFilter};
 use ytmapi_rs::query::{CreatePlaylistQuery, EditPlaylistQuery};
 
+const FEED_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_LIBRARY_PAGES: usize = 10;
+const ARTIST_PLAYLIST_PAGES: usize = 2;
+
 /// Generic over the token type, though cookie auth is the only one left: the
 /// generic is what keeps `MusicSource` free of any `ytmapi-rs` type, and it costs
 /// nothing to keep.
 pub struct YtMusicSource<A: AuthToken> {
     api: YtMusic<A>,
+    feed_cache: RwLock<Option<(Instant, Vec<HomeShelf>)>>,
 }
 
-/// Build an HTTP client for `ytmapi_rs` with raised HTTP/2 header limits.
-/// YouTube Music's edge proxies return very large response headers (>16 KB)
-/// containing extensive connection-allowlist and CSP policies on music.youtube.com.
-/// The `h2` crate defaults to a 16 KB `max_header_list_size`, which causes a
-/// `REQUEST_HEADER_FIELDS_TOO_LARGE` stream error (`PROTOCOL_ERROR` reset) if left at default.
-fn build_http_client() -> Result<ytmapi_rs::client::Client, SourceError> {
-    let reqwest_client = reqwest::Client::builder()
+/// Build a shared `reqwest::Client` tuned for YouTube Music edge proxies
+/// (raised HTTP/2 header limits, TCP keep-alive, and connection pooling).
+pub fn build_reqwest_client() -> Result<reqwest::Client, SourceError> {
+    reqwest::Client::builder()
         .use_rustls_tls()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .tcp_keepalive(Some(Duration::from_secs(60)))
+        .pool_max_idle_per_host(8)
         .http2_max_header_list_size(512 * 1024)
         .build()
-        .map_err(|e| SourceError::Network(e.to_string()))?;
-    Ok(ytmapi_rs::client::Client::new_from_reqwest_client(
-        reqwest_client,
-    ))
+        .map_err(|e| SourceError::Network(e.to_string()))
 }
 
 impl YtMusicSource<NoAuthToken> {
     pub async fn unauthenticated() -> Result<Self, SourceError> {
-        let client = build_http_client()?;
+        Self::unauthenticated_with_client(build_reqwest_client()?).await
+    }
+
+    pub async fn unauthenticated_with_client(
+        reqwest_client: reqwest::Client,
+    ) -> Result<Self, SourceError> {
+        let client = ytmapi_rs::client::Client::new_from_reqwest_client(reqwest_client);
         let api = YtMusicBuilder::new_with_client(client)
             .build()
             .await
             .map_err(classify)?;
-        Ok(Self { api })
+        Ok(Self {
+            api,
+            feed_cache: RwLock::new(None),
+        })
     }
 }
 
 impl YtMusicSource<BrowserToken> {
     /// Cookie fallback (FR-A5).
     pub async fn from_cookie_file(path: impl AsRef<std::path::Path>) -> Result<Self, SourceError> {
-        let client = build_http_client()?;
+        Self::from_cookie_file_with_client(path, build_reqwest_client()?).await
+    }
+
+    pub async fn from_cookie_file_with_client(
+        path: impl AsRef<std::path::Path>,
+        reqwest_client: reqwest::Client,
+    ) -> Result<Self, SourceError> {
+        let client = ytmapi_rs::client::Client::new_from_reqwest_client(reqwest_client);
         let api = YtMusicBuilder::new_with_client(client)
             .with_browser_token_cookie_file(path)
             .build()
             .await
             .map_err(classify)?;
-        Ok(Self { api })
+        Ok(Self {
+            api,
+            feed_cache: RwLock::new(None),
+        })
     }
 }
 
@@ -80,14 +104,19 @@ fn classify_add_tracks(e: ytmapi_rs::Error) -> SourceError {
         return SourceError::AlreadyInPlaylist;
     }
     let s = kind.to_string();
-    if s.to_lowercase().contains("status_failed") {
+    let lower = s.to_lowercase();
+    if lower.contains("status_failed") {
         return SourceError::AlreadyInPlaylist;
     }
-    classify_error_message(&s)
+    classify_error_message_lower(&s, &lower)
 }
 
 fn classify_error_message(s: &str) -> SourceError {
-    let l = s.to_lowercase();
+    let lower = s.to_lowercase();
+    classify_error_message_lower(s, &lower)
+}
+
+fn classify_error_message_lower(s: &str, l: &str) -> SourceError {
     if l.contains("401") || l.contains("unauthor") {
         SourceError::NotAuthenticated
     } else if l.contains("429")
@@ -119,12 +148,12 @@ where
     O: ytmapi_rs::parse::ParseFrom<Q>,
 {
     let val = parse_and_check_raw_value(&json)?;
-    parse_value(query, json, val, classify)
+    drop(json);
+    parse_value(query, val, classify)
 }
 
 fn parse_value<Q, O>(
     query: &Q,
-    source: String,
     val: serde_json::Value,
     map_err: fn(ytmapi_rs::Error) -> SourceError,
 ) -> Result<O, SourceError>
@@ -135,24 +164,38 @@ where
         serde_json::from_value(val).map_err(|e| SourceError::Parse(e.to_string()))?;
     ytmapi_rs::parse::ProcessedResult {
         query,
-        source,
+        source: String::new(),
         json,
     }
     .parse_into()
     .map_err(map_err)
 }
 
-fn parse_and_check_raw_value(json: &str) -> Result<serde_json::Value, SourceError> {
-    let trimmed = json.trim_start();
-    if trimmed.starts_with('<')
+fn looks_like_bot_check_page(trimmed: &str) -> bool {
+    trimmed.starts_with('<')
         || trimmed.contains("automated queries")
         || trimmed.contains("We're sorry")
         || trimmed.contains("we're sorry")
+}
+
+fn parse_and_check_raw_value(json: &str) -> Result<serde_json::Value, SourceError> {
+    let trimmed = json.trim_start();
+    // Fast-path valid JSON so legitimate song/playlist titles mentioning
+    // "We're sorry" never trigger false rate-limit errors, and avoid 3 full
+    // substring scans over ~300 KB JSON documents on every API response.
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) && looks_like_bot_check_page(trimmed)
     {
         return Err(SourceError::RateLimited);
     }
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| SourceError::Parse(e.to_string()))?;
+    let value: serde_json::Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(e) => {
+            if looks_like_bot_check_page(trimmed) {
+                return Err(SourceError::RateLimited);
+            }
+            return Err(SourceError::Parse(e.to_string()));
+        }
+    };
     if let Some(error) = classify_raw_api_error_value(&value) {
         return Err(error);
     }
@@ -173,20 +216,6 @@ fn classify_raw_api_error_value(value: &serde_json::Value) -> Option<SourceError
     })
 }
 
-#[cfg(test)]
-fn classify_raw_api_error(json: &str) -> Option<SourceError> {
-    let trimmed = json.trim_start();
-    if trimmed.starts_with('<')
-        || trimmed.contains("automated queries")
-        || trimmed.contains("We're sorry")
-        || trimmed.contains("we're sorry")
-    {
-        return Some(SourceError::RateLimited);
-    }
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    classify_raw_api_error_value(&value)
-}
-
 /// The one song-search path, shared by the authenticated and the guest source:
 /// `ytmapi-rs` 0.3.3's typed `search_songs` reads a UGC `artist • 43K views •
 /// 3:26` byline as an album and aborts the whole response (PROGRESS.md 2026-09-02).
@@ -194,9 +223,9 @@ async fn song_search_from_raw<A: AuthToken>(
     api: &YtMusic<A>,
     query: &str,
 ) -> Result<Vec<Track>, SourceError> {
-    let q: SearchQuery<'static, FilteredSearch<SongsFilter>> = SearchQuery::from(query.to_owned());
+    let q: SearchQuery<'_, FilteredSearch<SongsFilter>> = SearchQuery::from(query);
     let json = api
-        .raw_json_query::<SearchQuery<'static, FilteredSearch<SongsFilter>>>(&q)
+        .raw_json_query::<SearchQuery<'_, FilteredSearch<SongsFilter>>>(&q)
         .await
         .map_err(classify)?;
     let val = parse_and_check_raw_value(&json)?;
@@ -210,13 +239,24 @@ const MAX_PLAYLIST_PAGES: usize = 10;
 #[derive(Debug, Clone)]
 struct GetPlaylistContinuationQuery(String);
 
-impl ytmapi_rs::parse::ParseFrom<GetPlaylistContinuationQuery> for HomeRaw {
-    fn parse_from(
-        _: ytmapi_rs::parse::ProcessedResult<GetPlaylistContinuationQuery>,
-    ) -> ytmapi_rs::Result<Self> {
-        Ok(HomeRaw)
-    }
+macro_rules! impl_parse_home_raw {
+    ($($q:ty),+ $(,)?) => {
+        $(
+            impl ytmapi_rs::parse::ParseFrom<$q> for HomeRaw {
+                fn parse_from(_: ytmapi_rs::parse::ProcessedResult<$q>) -> ytmapi_rs::Result<Self> {
+                    Ok(HomeRaw)
+                }
+            }
+        )+
+    };
 }
+
+impl_parse_home_raw!(
+    GetPlaylistContinuationQuery,
+    GetWatchRadioQuery,
+    GetHomeQuery,
+    GetHomeContinuationQuery,
+);
 
 impl<A: AuthToken> ytmapi_rs::query::Query<A> for GetPlaylistContinuationQuery {
     type Output = HomeRaw;
@@ -238,43 +278,70 @@ impl ytmapi_rs::query::PostQuery for GetPlaylistContinuationQuery {
     }
 }
 
+/// Retry once on transient network failures for idempotent raw JSON continuation fetches.
+async fn raw_json_with_retry<A, Q>(api: &YtMusic<A>, query: &Q) -> Result<String, SourceError>
+where
+    A: AuthToken,
+    Q: ytmapi_rs::query::Query<A> + ytmapi_rs::query::PostQuery,
+{
+    match api.raw_json_query::<Q>(query).await {
+        Ok(json) => Ok(json),
+        Err(first_err) => {
+            let classified = classify(first_err);
+            if matches!(classified, SourceError::Network(_)) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                api.raw_json_query::<Q>(query).await.map_err(classify)
+            } else {
+                Err(classified)
+            }
+        }
+    }
+}
+
 /// Shared playlist loader for authenticated and guest sources: parses page 1
 /// once, attaches `setVideoId`s, and follows continuation pages so >100-track
 /// playlists load completely.
 async fn fetch_playlist_tracks<A: AuthToken>(
     api: &YtMusic<A>,
     id: PlaylistId,
+    max_pages: usize,
 ) -> Result<Vec<Track>, SourceError> {
-    let browse_id = id.browse_form();
+    let browse_id = id.browse_cow();
     let query = ytmapi_rs::query::GetPlaylistTracksQuery::new(
-        ytmapi_rs::common::PlaylistID::from_raw(&browse_id),
+        ytmapi_rs::common::PlaylistID::from_raw(browse_id.as_ref()),
     );
     let json = api
         .raw_json_query::<ytmapi_rs::query::GetPlaylistTracksQuery>(&query)
         .await
         .map_err(classify)?;
     let val = parse_and_check_raw_value(&json)?;
+    drop(json);
     let rows = crate::playlist_raw::entry_ids_from_value(&val);
     let mut token = crate::playlist_raw::continuation_token_from_value(&val);
 
-    let items: Vec<ytmapi_rs::parse::PlaylistItem> = parse_value(&query, json, val, classify)?;
+    let items: Vec<ytmapi_rs::parse::PlaylistItem> = parse_value(&query, val, classify)?;
     let page1_tracks: Vec<Track> = items
-        .iter()
-        .filter_map(mapping::track_from_playlist_item)
+        .into_iter()
+        .filter_map(mapping::into_track_from_playlist_item)
         .collect();
     let mut tracks = crate::playlist_raw::attach_entry_ids(page1_tracks, &rows);
 
-    for _ in 1..MAX_PLAYLIST_PAGES {
+    for page in 1..max_pages {
         let Some(tok) = token.take() else { break };
         let cq = GetPlaylistContinuationQuery(tok);
-        let Ok(page_json) = api
-            .raw_json_query::<GetPlaylistContinuationQuery>(&cq)
-            .await
-        else {
-            break;
+        let page_json = match raw_json_with_retry(api, &cq).await {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::warn!(page, error = %e, "playlist continuation fetch stopped early");
+                break;
+            }
         };
-        let Ok(page_val) = parse_and_check_raw_value(&page_json) else {
-            break;
+        let page_val = match parse_and_check_raw_value(&page_json) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(page, error = %e, "playlist continuation parse stopped early");
+                break;
+            }
         };
         let more = crate::playlist_raw::continuation_tracks_from_value(&page_val);
         if more.is_empty() {
@@ -293,14 +360,6 @@ async fn fetch_playlist_tracks<A: AuthToken>(
 struct GetWatchRadioQuery {
     video_id: String,
     playlist_id: String,
-}
-
-impl ytmapi_rs::parse::ParseFrom<GetWatchRadioQuery> for HomeRaw {
-    fn parse_from(
-        _: ytmapi_rs::parse::ProcessedResult<GetWatchRadioQuery>,
-    ) -> ytmapi_rs::Result<Self> {
-        Ok(HomeRaw)
-    }
 }
 
 impl<A: AuthToken> ytmapi_rs::query::Query<A> for GetWatchRadioQuery {
@@ -337,7 +396,7 @@ async fn fetch_radio_tracks<A: AuthToken>(
 ) -> Result<Vec<Track>, SourceError> {
     let q = GetWatchRadioQuery {
         playlist_id: format!("RDAMVM{}", seed.as_str()),
-        video_id: seed.as_str().to_owned(),
+        video_id: seed.0.clone(),
     };
     let json = api
         .raw_json_query::<GetWatchRadioQuery>(&q)
@@ -355,8 +414,8 @@ pub fn radio_tracks_from_value(v: &serde_json::Value, seed: &VideoId) -> Vec<Tra
         return Vec::new();
     };
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    seen.insert(seed.as_str().to_owned());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(items.len() + 1);
+    seen.insert(seed.as_str());
 
     for item in items {
         let Some(r) = item.get("playlistPanelVideoRenderer").or_else(|| {
@@ -369,7 +428,7 @@ pub fn radio_tracks_from_value(v: &serde_json::Value, seed: &VideoId) -> Vec<Tra
         let Some(vid) = r.get("videoId").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        if vid.is_empty() || !seen.insert(vid.to_owned()) {
+        if vid.is_empty() || !seen.insert(vid) {
             continue;
         }
         let title = r
@@ -418,11 +477,12 @@ pub fn radio_tracks_from_value(v: &serde_json::Value, seed: &VideoId) -> Vec<Tra
             }
         }
 
-        let duration = r
-            .pointer("/lengthText/runs/0/text")
-            .and_then(serde_json::Value::as_str)
-            .and_then(parse_mmss_duration)
-            .unwrap_or(TrackDuration::from_secs(0));
+        let duration = TrackDuration::from_secs(
+            r.pointer("/lengthText/runs/0/text")
+                .and_then(serde_json::Value::as_str)
+                .map(mapping::parse_duration)
+                .unwrap_or(0),
+        );
 
         let thumbnail_url = r
             .pointer("/thumbnail/thumbnails")
@@ -457,22 +517,6 @@ pub fn radio_tracks_from_value(v: &serde_json::Value, seed: &VideoId) -> Vec<Tra
     out
 }
 
-fn parse_mmss_duration(text: &str) -> Option<TrackDuration> {
-    let mut parts = text.trim().split(':');
-    let a: u64 = parts.next()?.parse().ok()?;
-    let b: u64 = parts.next()?.parse().ok()?;
-    let secs = match parts.next() {
-        Some(c) => {
-            let c: u64 = c.parse().ok()?;
-            a.checked_mul(3600)?
-                .checked_add(b.checked_mul(60)?)?
-                .checked_add(c)?
-        }
-        None => a.checked_mul(60)?.checked_add(b)?,
-    };
-    Some(TrackDuration::from_secs(secs))
-}
-
 /// YouTube answers a mutation with an outcome rather than an HTTP error, so a
 /// silent `Failure` would look like success to the UI.
 fn check_outcome(o: ApiOutcome) -> Result<(), SourceError> {
@@ -495,13 +539,6 @@ fn to_privacy_status(p: Privacy) -> PrivacyStatus {
 /// no fork (verified live 2026-08-31). Raw output; `home_feed` does the parsing.
 #[derive(Debug)]
 pub struct HomeRaw;
-
-impl ytmapi_rs::parse::ParseFrom<GetHomeQuery> for HomeRaw {
-    fn parse_from(_: ytmapi_rs::parse::ProcessedResult<GetHomeQuery>) -> ytmapi_rs::Result<Self> {
-        // Never called: we always go through `raw_json_query`.
-        Ok(HomeRaw)
-    }
-}
 
 /// The `FEmusic_home` browse query.
 #[derive(Debug, Clone)]
@@ -529,14 +566,6 @@ impl ytmapi_rs::query::PostQuery for GetHomeQuery {
 /// "Quick picks", "Covers and remixes", "Heard in Shorts" — what the web leads with.
 #[derive(Debug, Clone)]
 pub struct GetHomeContinuationQuery(pub String);
-
-impl ytmapi_rs::parse::ParseFrom<GetHomeContinuationQuery> for HomeRaw {
-    fn parse_from(
-        _: ytmapi_rs::parse::ProcessedResult<GetHomeContinuationQuery>,
-    ) -> ytmapi_rs::Result<Self> {
-        Ok(HomeRaw)
-    }
-}
 
 impl<A: LoggedIn> ytmapi_rs::query::Query<A> for GetHomeContinuationQuery {
     type Output = HomeRaw;
@@ -575,13 +604,117 @@ async fn fetch_artist_tracks<A: AuthToken>(
     let Some(songs) = raw.top_releases.songs else {
         return Ok(Vec::new());
     };
-    let preview = songs
+    let preview_len = songs.results.len();
+    let full = fetch_playlist_tracks(
+        api,
+        PlaylistId::from(songs.browse_id.get_raw()),
+        ARTIST_PLAYLIST_PAGES,
+    )
+    .await;
+    if let Ok(rows) = &full
+        && rows.len() >= preview_len
+        && !rows.is_empty()
+    {
+        return full;
+    }
+    let preview: Vec<Track> = songs
         .results
-        .iter()
-        .map(mapping::track_from_artist_song)
+        .into_iter()
+        .map(mapping::into_track_from_artist_song)
         .collect();
-    let full = fetch_playlist_tracks(api, PlaylistId::from(songs.browse_id.get_raw())).await;
     Ok(better_artist_tracks(preview, full))
+}
+
+/// Shared public query helpers across `BrowserToken` and `NoAuthToken`.
+async fn fetch_album_tracks<A: AuthToken>(
+    api: &YtMusic<A>,
+    id: AlbumId,
+) -> Result<Vec<Track>, SourceError> {
+    let raw = api
+        .get_album(ytmapi_rs::common::AlbumID::from_raw(id.as_str()))
+        .await
+        .map_err(classify)?;
+    Ok(mapping::into_tracks_from_album(raw))
+}
+
+async fn fetch_playlist_details<A: AuthToken>(
+    api: &YtMusic<A>,
+    id: PlaylistId,
+) -> Result<Playlist, SourceError> {
+    let browse_id = id.browse_cow();
+    let raw = api
+        .get_playlist_details(ytmapi_rs::common::PlaylistID::from_raw(browse_id.as_ref()))
+        .await
+        .map_err(classify)?;
+    Ok(mapping::into_playlist_from_details(raw))
+}
+
+async fn fetch_search_albums<A: AuthToken>(
+    api: &YtMusic<A>,
+    query: &str,
+) -> Result<Vec<Album>, SourceError> {
+    let raw = api.search_albums(query).await.map_err(classify)?;
+    Ok(raw
+        .into_iter()
+        .map(mapping::into_album_from_search)
+        .collect())
+}
+
+async fn fetch_search_artists<A: AuthToken>(
+    api: &YtMusic<A>,
+    query: &str,
+) -> Result<Vec<Artist>, SourceError> {
+    let raw = api.search_artists(query).await.map_err(classify)?;
+    Ok(raw
+        .into_iter()
+        .map(mapping::into_artist_from_search)
+        .collect())
+}
+
+async fn fetch_search_playlists<A: AuthToken>(
+    api: &YtMusic<A>,
+    query: &str,
+) -> Result<Vec<Playlist>, SourceError> {
+    let raw = api.search_playlists(query).await.map_err(classify)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|p| match p {
+            SearchResultPlaylist::Featured(f) => {
+                Some(mapping::into_playlist_from_search_featured(f))
+            }
+            SearchResultPlaylist::Community(c) => {
+                Some(mapping::into_playlist_from_search_community(c))
+            }
+            _ => None,
+        })
+        .collect())
+}
+
+async fn fetch_track_lyrics<A: AuthToken>(
+    api: &YtMusic<A>,
+    video_id: VideoId,
+) -> Result<Option<crate::lyrics::Lyrics>, SourceError> {
+    let lyrics_id = match api
+        .get_lyrics_id(ytmapi_rs::common::VideoID::from_raw(video_id.as_str()))
+        .await
+    {
+        Ok(id) => id,
+        Err(_) => return Ok(None),
+    };
+    let raw = match api.get_lyrics(lyrics_id).await {
+        Ok(l) => l,
+        Err(_) => return Ok(None),
+    };
+    let source = if raw.source.trim().is_empty() {
+        "YouTube Music".to_owned()
+    } else {
+        raw.source
+    };
+    let text = raw.lyrics;
+    let parsed = tokio::task::spawn_blocking(move || crate::lyrics::from_plain(&text, source))
+        .await
+        .unwrap_or(None);
+    Ok(parsed)
 }
 
 /// Which song list to show for an artist: the full playlist, or the page preview.
@@ -602,321 +735,307 @@ fn better_artist_tracks(preview: Vec<Track>, full: Result<Vec<Track>, SourceErro
     }
 }
 
-macro_rules! impl_feed {
-    ($token:ty) => {
-        impl YtMusicSource<$token> {
-            /// Walk the home feed, following continuations (FR-B6). A first-page
-            /// error propagates — YouTube is unreachable. A later page failing
-            /// just stops the walk rather than losing the shelves in hand.
-            async fn feed_shelves(&self) -> Result<Vec<HomeShelf>, SourceError> {
-                let first = self
-                    .api
-                    .raw_json_query::<GetHomeQuery>(&GetHomeQuery)
-                    .await
-                    .map_err(classify)?;
-                let first_val = parse_and_check_raw_value(&first)?;
-                let (mut shelves, mut token) = crate::home_feed::parse_page(&first_val);
+impl YtMusicSource<BrowserToken> {
+    /// Walk the home feed, following continuations (FR-B6). A first-page
+    /// error propagates — YouTube is unreachable. A later page failing
+    /// just stops the walk rather than losing the shelves in hand.
+    async fn feed_shelves(&self, allow_cache: bool) -> Result<Vec<HomeShelf>, SourceError> {
+        if allow_cache
+            && let Some((at, cached)) = self.feed_cache.read().await.as_ref()
+            && at.elapsed() < FEED_CACHE_TTL
+        {
+            return Ok(cached.clone());
+        }
+        let first = self
+            .api
+            .raw_json_query::<GetHomeQuery>(&GetHomeQuery)
+            .await
+            .map_err(classify)?;
+        let first_val = parse_and_check_raw_value(&first)?;
+        let (mut shelves, mut token) = crate::home_feed::parse_page(&first_val);
 
-                for _ in 1..HOME_PAGES {
-                    let Some(t) = token.take() else { break };
-                    let q = GetHomeContinuationQuery(t);
-                    let Ok(page) = self
-                        .api
-                        .raw_json_query::<GetHomeContinuationQuery>(&q)
-                        .await
-                    else {
-                        break;
-                    };
-                    let Ok(page_val) = parse_and_check_raw_value(&page) else {
-                        break;
-                    };
-                    let (more, next_tok) = crate::home_feed::parse_page(&page_val);
-                    shelves.extend(more);
-                    token = next_tok;
+        for page in 1..HOME_PAGES {
+            let Some(t) = token.take() else { break };
+            let q = GetHomeContinuationQuery(t);
+            let page_json = match raw_json_with_retry(&self.api, &q).await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(page, error = %e, "home feed continuation stopped early");
+                    break;
                 }
-                Ok(shelves)
-            }
+            };
+            let Ok(page_val) = parse_and_check_raw_value(&page_json) else {
+                break;
+            };
+            let (more, next_tok) = crate::home_feed::parse_page(&page_val);
+            shelves.extend(more);
+            token = next_tok;
         }
-    };
+        *self.feed_cache.write().await = Some((Instant::now(), shelves.clone()));
+        Ok(shelves)
+    }
 }
 
-impl_feed!(BrowserToken);
-
-/// One `MusicSource` impl per concrete token type, not one `impl<A: LoggedIn>`:
-/// `AuthToken::headers` returns an opaque `impl IntoIterator` with no `Send`
-/// bound, so the `BoxFut` cast needs auto-trait leakage from a concrete `A`.
-macro_rules! impl_music_source {
-    ($token:ty) => {
-        impl MusicSource for YtMusicSource<$token> {
-            fn library_playlists(&self) -> BoxFut<'_, Vec<Playlist>> {
-                Box::pin(async move {
-                    let raw = self.api.get_library_playlists().await.map_err(classify)?;
-                    Ok(raw.iter().map(mapping::playlist_from_library).collect())
-                })
-            }
-
-            fn library_songs(&self) -> BoxFut<'_, Vec<Track>> {
-                Box::pin(async move {
-                    let raw = self.api.get_library_songs().await.map_err(classify)?;
-                    Ok(raw.iter().map(mapping::track_from_table_list).collect())
-                })
-            }
-
-            fn library_albums(&self) -> BoxFut<'_, Vec<Album>> {
-                Box::pin(async move {
-                    // Raw JSON, not `get_library_albums`: with no saved albums
-                    // YouTube sends a `messageRenderer` where the parser demands
-                    // a `gridRenderer`, and that reached the user as a toast (FR-B3).
-                    let query = ytmapi_rs::query::GetLibraryAlbumsQuery::default();
-                    let json = self
-                        .api
-                        .raw_json_query::<ytmapi_rs::query::GetLibraryAlbumsQuery>(&query)
-                        .await
-                        .map_err(classify)?;
-                    let val = parse_and_check_raw_value(&json)?;
-                    if crate::library_raw::is_empty_library_value(&val) {
-                        return Ok(Vec::new());
+impl MusicSource for YtMusicSource<BrowserToken> {
+    fn library_playlists(&self) -> BoxFut<'_, Vec<Playlist>> {
+        Box::pin(async move {
+            let query = ytmapi_rs::query::GetLibraryPlaylistsQuery;
+            let mut stream = std::pin::pin!(self.api.stream(&query));
+            let mut out = Vec::new();
+            for page in 0..MAX_LIBRARY_PAGES {
+                let Some(next) = stream.next().await else {
+                    break;
+                };
+                match next {
+                    Ok(batch) => {
+                        out.extend(batch.into_iter().map(mapping::into_playlist_from_library))
                     }
-                    let raw: Vec<ytmapi_rs::parse::SearchResultAlbum> =
-                        parse_value(&query, json, val, classify)?;
-                    Ok(raw.iter().map(mapping::album_from_search).collect())
-                })
-            }
-
-            fn library_artists(&self) -> BoxFut<'_, Vec<Artist>> {
-                Box::pin(async move {
-                    // Same empty-library hazard as albums: an artist list that
-                    // empties would fail to parse rather than render empty.
-                    let query = ytmapi_rs::query::GetLibraryArtistsQuery::default();
-                    let json = self
-                        .api
-                        .raw_json_query::<ytmapi_rs::query::GetLibraryArtistsQuery>(&query)
-                        .await
-                        .map_err(classify)?;
-                    let val = parse_and_check_raw_value(&json)?;
-                    if crate::library_raw::is_empty_library_value(&val) {
-                        return Ok(Vec::new());
+                    Err(e) if page == 0 => return Err(classify(e)),
+                    Err(e) => {
+                        tracing::warn!(page, error = %e, "library playlists pagination stopped early");
+                        break;
                     }
-                    let raw: Vec<ytmapi_rs::parse::LibraryArtist> =
-                        parse_value(&query, json, val, classify)?;
-                    Ok(raw.iter().map(mapping::artist_from_library).collect())
-                })
+                }
             }
+            Ok(out)
+        })
+    }
 
-            fn home_shelves(&self) -> BoxFut<'_, Vec<HomeShelf>> {
-                Box::pin(async move { self.feed_shelves().await })
-            }
-
-            fn recommended_albums(&self) -> BoxFut<'_, Vec<Album>> {
-                Box::pin(async move {
-                    // Most accounts save no albums, so the library pane is a dead
-                    // end. The feed's album cards fill it instead.
-                    Ok(crate::home_feed::albums_from_shelves(
-                        &self.feed_shelves().await?,
-                    ))
-                })
-            }
-
-            fn artist_tracks(&self, id: ArtistId) -> BoxFut<'_, Vec<Track>> {
-                Box::pin(fetch_artist_tracks(&self.api, id))
-            }
-
-            fn album_tracks(&self, id: AlbumId) -> BoxFut<'_, Vec<Track>> {
-                Box::pin(async move {
-                    let raw = self
-                        .api
-                        .get_album(ytmapi_rs::common::AlbumID::from_raw(id.as_str()))
-                        .await
-                        .map_err(classify)?;
-                    Ok(mapping::tracks_from_album(&raw))
-                })
-            }
-
-            fn playlist_tracks(&self, id: PlaylistId) -> BoxFut<'_, Vec<Track>> {
-                Box::pin(async move { fetch_playlist_tracks(&self.api, id).await })
-            }
-
-            fn playlist_details(&self, id: PlaylistId) -> BoxFut<'_, Playlist> {
-                Box::pin(async move {
-                    // Browse endpoint: VL-prefixed form.
-                    let browse_id = id.browse_form();
-                    let raw = self
-                        .api
-                        .get_playlist_details(ytmapi_rs::common::PlaylistID::from_raw(&browse_id))
-                        .await
-                        .map_err(classify)?;
-                    Ok(mapping::playlist_from_details(&raw))
-                })
-            }
-
-            fn search_songs(&self, query: String) -> BoxFut<'_, Vec<Track>> {
-                Box::pin(async move { song_search_from_raw(&self.api, &query).await })
-            }
-
-            fn search_albums(&self, query: String) -> BoxFut<'_, Vec<Album>> {
-                Box::pin(async move {
-                    let raw = self
-                        .api
-                        .search_albums(query.as_str())
-                        .await
-                        .map_err(classify)?;
-                    Ok(raw.iter().map(mapping::album_from_search).collect())
-                })
-            }
-
-            fn search_artists(&self, query: String) -> BoxFut<'_, Vec<Artist>> {
-                Box::pin(async move {
-                    let raw = self
-                        .api
-                        .search_artists(query.as_str())
-                        .await
-                        .map_err(classify)?;
-                    Ok(raw.iter().map(mapping::artist_from_search).collect())
-                })
-            }
-
-            fn search_playlists(&self, query: String) -> BoxFut<'_, Vec<Playlist>> {
-                Box::pin(async move {
-                    let raw = self
-                        .api
-                        .search_playlists(query.as_str())
-                        .await
-                        .map_err(classify)?;
-                    // Podcast results are out of scope.
-                    Ok(raw
-                        .iter()
-                        .filter_map(|p| match p {
-                            SearchResultPlaylist::Featured(f) => {
-                                Some(mapping::playlist_from_search_featured(f))
-                            }
-                            SearchResultPlaylist::Community(c) => {
-                                Some(mapping::playlist_from_search_community(c))
-                            }
-                            _ => None,
-                        })
-                        .collect())
-                })
-            }
-
-            fn create_playlist(
-                &self,
-                title: String,
-                description: Option<String>,
-                privacy: Privacy,
-            ) -> BoxFut<'_, PlaylistId> {
-                Box::pin(async move {
-                    let query = CreatePlaylistQuery::new(
-                        title.as_str(),
-                        description.as_deref(),
-                        to_privacy_status(privacy),
-                    );
-                    let id = self.api.create_playlist(query).await.map_err(classify)?;
-                    Ok(PlaylistId(id.get_raw().to_owned()))
-                })
-            }
-
-            fn edit_playlist(
-                &self,
-                id: PlaylistId,
-                new_title: Option<String>,
-                new_description: Option<String>,
-                new_privacy: Option<Privacy>,
-            ) -> BoxFut<'_, ()> {
-                Box::pin(async move {
-                    if mapping::is_system_playlist(id.as_str()) {
-                        return Err(SourceError::NotEditable(id.to_string()));
+    fn library_songs(&self) -> BoxFut<'_, Vec<Track>> {
+        Box::pin(async move {
+            let query = ytmapi_rs::query::GetLibrarySongsQuery::default();
+            let mut stream = std::pin::pin!(self.api.stream(&query));
+            let mut out = Vec::new();
+            for page in 0..MAX_LIBRARY_PAGES {
+                let Some(next) = stream.next().await else {
+                    break;
+                };
+                match next {
+                    Ok(batch) => {
+                        out.extend(batch.into_iter().map(mapping::into_track_from_table_list))
                     }
-                    // Mutation endpoint: bare form. The VL form is answered with
-                    // 400 INVALID_ARGUMENT.
-                    let raw_id = id.mutation_form();
-                    let pid = ytmapi_rs::common::PlaylistID::from_raw(&raw_id);
-                    // EditPlaylistQuery is built per-change upstream; issue one call per
-                    // field the caller actually wants changed.
-                    if let Some(t) = new_title.as_deref() {
-                        let mut q = EditPlaylistQuery::new_title(pid.clone(), t);
-                        if let Some(d) = new_description.as_deref() {
-                            q = q.with_new_description(d);
-                        }
-                        check_outcome(self.api.edit_playlist(q).await.map_err(classify)?)?;
-                    } else if let Some(d) = new_description.as_deref() {
-                        let q = EditPlaylistQuery::new_description(pid.clone(), d);
-                        check_outcome(self.api.edit_playlist(q).await.map_err(classify)?)?;
+                    Err(e) if page == 0 => return Err(classify(e)),
+                    Err(e) => {
+                        tracing::warn!(page, error = %e, "library songs pagination stopped early");
+                        break;
                     }
-                    if let Some(p) = new_privacy {
-                        let q = EditPlaylistQuery::new_privacy_status(pid, to_privacy_status(p));
-                        check_outcome(self.api.edit_playlist(q).await.map_err(classify)?)?;
-                    }
-                    Ok(())
-                })
+                }
             }
+            Ok(out)
+        })
+    }
 
-            fn delete_playlist(&self, id: PlaylistId) -> BoxFut<'_, ()> {
-                Box::pin(async move {
-                    if mapping::is_system_playlist(id.as_str()) {
-                        return Err(SourceError::NotEditable(id.to_string()));
-                    }
-                    // Mutation endpoint: bare form.
-                    let raw_id = id.mutation_form();
-                    self.api
-                        .delete_playlist(ytmapi_rs::common::PlaylistID::from_raw(&raw_id))
-                        .await
-                        .map_err(classify)
-                })
+    fn library_albums(&self) -> BoxFut<'_, Vec<Album>> {
+        Box::pin(async move {
+            // Raw JSON, not `get_library_albums`: with no saved albums
+            // YouTube sends a `messageRenderer` where the parser demands
+            // a `gridRenderer`, and that reached the user as a toast (FR-B3).
+            let query = ytmapi_rs::query::GetLibraryAlbumsQuery::default();
+            let json = self
+                .api
+                .raw_json_query::<ytmapi_rs::query::GetLibraryAlbumsQuery>(&query)
+                .await
+                .map_err(classify)?;
+            let val = parse_and_check_raw_value(&json)?;
+            drop(json);
+            if crate::library_raw::is_empty_library_value(&val) {
+                return Ok(Vec::new());
             }
+            let raw: Vec<ytmapi_rs::parse::SearchResultAlbum> = parse_value(&query, val, classify)?;
+            Ok(raw
+                .into_iter()
+                .map(mapping::into_album_from_search)
+                .collect())
+        })
+    }
 
-            fn add_tracks(&self, id: PlaylistId, videos: Vec<VideoId>) -> BoxFut<'_, ()> {
-                Box::pin(async move {
-                    if mapping::is_system_playlist(id.as_str()) {
-                        return Err(SourceError::NotEditable(id.to_string()));
-                    }
-                    let ids: Vec<_> = videos
-                        .iter()
-                        .map(|v| ytmapi_rs::common::VideoID::from_raw(v.as_str()))
-                        .collect();
-                    // Mutation endpoint: bare form.
-                    let raw_id = id.mutation_form();
-                    self.api
-                        .add_video_items_to_playlist(
-                            ytmapi_rs::common::PlaylistID::from_raw(&raw_id),
-                            ids,
-                        )
-                        .await
-                        .map_err(classify_add_tracks)?;
-                    Ok(())
-                })
+    fn library_artists(&self) -> BoxFut<'_, Vec<Artist>> {
+        Box::pin(async move {
+            // Same empty-library hazard as albums: an artist list that
+            // empties would fail to parse rather than render empty.
+            let query = ytmapi_rs::query::GetLibraryArtistsQuery::default();
+            let json = self
+                .api
+                .raw_json_query::<ytmapi_rs::query::GetLibraryArtistsQuery>(&query)
+                .await
+                .map_err(classify)?;
+            let val = parse_and_check_raw_value(&json)?;
+            drop(json);
+            if crate::library_raw::is_empty_library_value(&val) {
+                return Ok(Vec::new());
             }
+            let raw: Vec<ytmapi_rs::parse::LibraryArtist> = parse_value(&query, val, classify)?;
+            Ok(raw
+                .into_iter()
+                .map(mapping::into_artist_from_library)
+                .collect())
+        })
+    }
 
-            /// Needs `SetVideoId`, not `VideoId` — see the doc comment on `SetVideoId`.
-            fn remove_tracks(&self, id: PlaylistId, entries: Vec<SetVideoId>) -> BoxFut<'_, ()> {
-                Box::pin(async move {
-                    // Refuse before the API call: a system playlist can never be edited.
-                    if mapping::is_system_playlist(id.as_str()) {
-                        return Err(SourceError::NotEditable(id.to_string()));
-                    }
-                    let ids: Vec<_> = entries
-                        .iter()
-                        .map(|s| ytmapi_rs::common::SetVideoID::from_raw(s.as_str()))
-                        .collect();
-                    // Mutation endpoint: bare form.
-                    let raw_id = id.mutation_form();
-                    self.api
-                        .remove_playlist_items(
-                            ytmapi_rs::common::PlaylistID::from_raw(&raw_id),
-                            ids,
-                        )
-                        .await
-                        .map_err(classify)
-                })
-            }
+    fn home_shelves(&self) -> BoxFut<'_, Vec<HomeShelf>> {
+        Box::pin(async move { self.feed_shelves(false).await })
+    }
 
-            fn radio_tracks(&self, video_id: VideoId) -> BoxFut<'_, Vec<Track>> {
-                Box::pin(async move { fetch_radio_tracks(&self.api, video_id).await })
+    fn recommended_albums(&self) -> BoxFut<'_, Vec<Album>> {
+        Box::pin(async move {
+            // Most accounts save no albums, so the library pane is a dead
+            // end. The feed's album cards fill it instead.
+            Ok(crate::home_feed::albums_from_shelves(
+                &self.feed_shelves(true).await?,
+            ))
+        })
+    }
+
+    fn artist_tracks(&self, id: ArtistId) -> BoxFut<'_, Vec<Track>> {
+        Box::pin(fetch_artist_tracks(&self.api, id))
+    }
+
+    fn album_tracks(&self, id: AlbumId) -> BoxFut<'_, Vec<Track>> {
+        Box::pin(fetch_album_tracks(&self.api, id))
+    }
+
+    fn playlist_tracks(&self, id: PlaylistId) -> BoxFut<'_, Vec<Track>> {
+        Box::pin(async move { fetch_playlist_tracks(&self.api, id, MAX_PLAYLIST_PAGES).await })
+    }
+
+    fn playlist_details(&self, id: PlaylistId) -> BoxFut<'_, Playlist> {
+        Box::pin(fetch_playlist_details(&self.api, id))
+    }
+
+    fn search_songs(&self, query: String) -> BoxFut<'_, Vec<Track>> {
+        Box::pin(async move { song_search_from_raw(&self.api, &query).await })
+    }
+
+    fn search_albums(&self, query: String) -> BoxFut<'_, Vec<Album>> {
+        Box::pin(async move { fetch_search_albums(&self.api, &query).await })
+    }
+
+    fn search_artists(&self, query: String) -> BoxFut<'_, Vec<Artist>> {
+        Box::pin(async move { fetch_search_artists(&self.api, &query).await })
+    }
+
+    fn search_playlists(&self, query: String) -> BoxFut<'_, Vec<Playlist>> {
+        Box::pin(async move { fetch_search_playlists(&self.api, &query).await })
+    }
+
+    fn create_playlist(
+        &self,
+        title: String,
+        description: Option<String>,
+        privacy: Privacy,
+    ) -> BoxFut<'_, PlaylistId> {
+        Box::pin(async move {
+            let query = CreatePlaylistQuery::new(
+                title.as_str(),
+                description.as_deref(),
+                to_privacy_status(privacy),
+            );
+            let id = self.api.create_playlist(query).await.map_err(classify)?;
+            Ok(PlaylistId(id.get_raw().to_owned()))
+        })
+    }
+
+    fn edit_playlist(
+        &self,
+        id: PlaylistId,
+        new_title: Option<String>,
+        new_description: Option<String>,
+        new_privacy: Option<Privacy>,
+    ) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            if mapping::is_system_playlist(id.as_str()) {
+                return Err(SourceError::NotEditable(id.0));
             }
-        }
-    };
+            // Mutation endpoint: bare form. Batch title, description, and privacy
+            // into a single `edit_playlist` request.
+            let pid = ytmapi_rs::common::PlaylistID::from_raw(id.mutation_str());
+            let query = if let Some(t) = new_title.as_deref() {
+                let mut q = EditPlaylistQuery::new_title(pid, t);
+                if let Some(d) = new_description.as_deref() {
+                    q = q.with_new_description(d);
+                }
+                if let Some(p) = new_privacy {
+                    q = q.with_new_privacy_status(to_privacy_status(p));
+                }
+                Some(q)
+            } else if let Some(d) = new_description.as_deref() {
+                let mut q = EditPlaylistQuery::new_description(pid, d);
+                if let Some(p) = new_privacy {
+                    q = q.with_new_privacy_status(to_privacy_status(p));
+                }
+                Some(q)
+            } else {
+                new_privacy
+                    .map(|p| EditPlaylistQuery::new_privacy_status(pid, to_privacy_status(p)))
+            };
+            if let Some(q) = query {
+                check_outcome(self.api.edit_playlist(q).await.map_err(classify)?)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_playlist(&self, id: PlaylistId) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            if mapping::is_system_playlist(id.as_str()) {
+                return Err(SourceError::NotEditable(id.0));
+            }
+            self.api
+                .delete_playlist(ytmapi_rs::common::PlaylistID::from_raw(id.mutation_str()))
+                .await
+                .map_err(classify)
+        })
+    }
+
+    fn add_tracks(&self, id: PlaylistId, videos: Vec<VideoId>) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            if mapping::is_system_playlist(id.as_str()) {
+                return Err(SourceError::NotEditable(id.0));
+            }
+            let ids: Vec<_> = videos
+                .iter()
+                .map(|v| ytmapi_rs::common::VideoID::from_raw(v.as_str()))
+                .collect();
+            self.api
+                .add_video_items_to_playlist(
+                    ytmapi_rs::common::PlaylistID::from_raw(id.mutation_str()),
+                    ids,
+                )
+                .await
+                .map_err(classify_add_tracks)?;
+            Ok(())
+        })
+    }
+
+    /// Needs `SetVideoId`, not `VideoId` — see the doc comment on `SetVideoId`.
+    fn remove_tracks(&self, id: PlaylistId, entries: Vec<SetVideoId>) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            // Refuse before the API call: a system playlist can never be edited.
+            if mapping::is_system_playlist(id.as_str()) {
+                return Err(SourceError::NotEditable(id.0));
+            }
+            let ids: Vec<_> = entries
+                .iter()
+                .map(|s| ytmapi_rs::common::SetVideoID::from_raw(s.as_str()))
+                .collect();
+            self.api
+                .remove_playlist_items(
+                    ytmapi_rs::common::PlaylistID::from_raw(id.mutation_str()),
+                    ids,
+                )
+                .await
+                .map_err(classify)
+        })
+    }
+
+    fn radio_tracks(&self, video_id: VideoId) -> BoxFut<'_, Vec<Track>> {
+        Box::pin(async move { fetch_radio_tracks(&self.api, video_id).await })
+    }
+
+    fn track_lyrics(&self, video_id: VideoId) -> BoxFut<'_, Option<crate::lyrics::Lyrics>> {
+        Box::pin(fetch_track_lyrics(&self.api, video_id))
+    }
 }
-
-impl_music_source!(BrowserToken);
 
 /// Public browsing works with the visitor token; account methods deliberately
 /// fail locally so callers get a clear error instead of probing private APIs.
@@ -949,76 +1068,28 @@ impl MusicSource for YtMusicSource<NoAuthToken> {
     }
 
     fn album_tracks(&self, id: AlbumId) -> BoxFut<'_, Vec<Track>> {
-        Box::pin(async move {
-            // Album pages are public browses, like playlists and artists.
-            let raw = self
-                .api
-                .get_album(ytmapi_rs::common::AlbumID::from_raw(id.as_str()))
-                .await
-                .map_err(classify)?;
-            Ok(mapping::tracks_from_album(&raw))
-        })
+        Box::pin(fetch_album_tracks(&self.api, id))
     }
 
     fn playlist_tracks(&self, id: PlaylistId) -> BoxFut<'_, Vec<Track>> {
-        Box::pin(async move { fetch_playlist_tracks(&self.api, id).await })
+        Box::pin(async move { fetch_playlist_tracks(&self.api, id, MAX_PLAYLIST_PAGES).await })
     }
 
     fn playlist_details(&self, id: PlaylistId) -> BoxFut<'_, Playlist> {
-        Box::pin(async move {
-            let browse_id = id.browse_form();
-            let raw = self
-                .api
-                .get_playlist_details(ytmapi_rs::common::PlaylistID::from_raw(&browse_id))
-                .await
-                .map_err(classify)?;
-            Ok(mapping::playlist_from_details(&raw))
-        })
+        Box::pin(fetch_playlist_details(&self.api, id))
     }
 
     fn search_songs(&self, query: String) -> BoxFut<'_, Vec<Track>> {
         Box::pin(async move { song_search_from_raw(&self.api, &query).await })
     }
     fn search_albums(&self, query: String) -> BoxFut<'_, Vec<Album>> {
-        Box::pin(async move {
-            let raw = self
-                .api
-                .search_albums(query.as_str())
-                .await
-                .map_err(classify)?;
-            Ok(raw.iter().map(mapping::album_from_search).collect())
-        })
+        Box::pin(async move { fetch_search_albums(&self.api, &query).await })
     }
     fn search_artists(&self, query: String) -> BoxFut<'_, Vec<Artist>> {
-        Box::pin(async move {
-            let raw = self
-                .api
-                .search_artists(query.as_str())
-                .await
-                .map_err(classify)?;
-            Ok(raw.iter().map(mapping::artist_from_search).collect())
-        })
+        Box::pin(async move { fetch_search_artists(&self.api, &query).await })
     }
     fn search_playlists(&self, query: String) -> BoxFut<'_, Vec<Playlist>> {
-        Box::pin(async move {
-            let raw = self
-                .api
-                .search_playlists(query.as_str())
-                .await
-                .map_err(classify)?;
-            Ok(raw
-                .iter()
-                .filter_map(|p| match p {
-                    SearchResultPlaylist::Featured(f) => {
-                        Some(mapping::playlist_from_search_featured(f))
-                    }
-                    SearchResultPlaylist::Community(c) => {
-                        Some(mapping::playlist_from_search_community(c))
-                    }
-                    _ => None,
-                })
-                .collect())
-        })
+        Box::pin(async move { fetch_search_playlists(&self.api, &query).await })
     }
 
     fn create_playlist(&self, _: String, _: Option<String>, _: Privacy) -> BoxFut<'_, PlaylistId> {
@@ -1046,6 +1117,10 @@ impl MusicSource for YtMusicSource<NoAuthToken> {
     fn radio_tracks(&self, video_id: VideoId) -> BoxFut<'_, Vec<Track>> {
         Box::pin(async move { fetch_radio_tracks(&self.api, video_id).await })
     }
+
+    fn track_lyrics(&self, video_id: VideoId) -> BoxFut<'_, Option<crate::lyrics::Lyrics>> {
+        Box::pin(fetch_track_lyrics(&self.api, video_id))
+    }
 }
 
 #[cfg(test)]
@@ -1054,7 +1129,7 @@ mod tests {
 
     #[test]
     fn custom_http_client_builds_successfully() {
-        assert!(build_http_client().is_ok());
+        assert!(build_reqwest_client().is_ok());
     }
 
     fn tracks(n: usize, art: bool) -> Vec<Track> {
@@ -1139,22 +1214,26 @@ mod tests {
     #[test]
     fn song_search_error_bodies_become_classified_source_errors() {
         let unauthorized =
-            classify_raw_api_error("{\"error\":{\"code\":401,\"message\":\"expired\"}}");
-        assert!(matches!(unauthorized, Some(SourceError::NotAuthenticated)));
+            parse_and_check_raw_value("{\"error\":{\"code\":401,\"message\":\"expired\"}}")
+                .unwrap_err();
+        assert!(matches!(unauthorized, SourceError::NotAuthenticated));
 
         let rate_limited =
-            classify_raw_api_error("{\"error\":{\"code\":429,\"message\":\"quota\"}}");
-        assert!(matches!(rate_limited, Some(SourceError::RateLimited)));
+            parse_and_check_raw_value("{\"error\":{\"code\":429,\"message\":\"quota\"}}")
+                .unwrap_err();
+        assert!(matches!(rate_limited, SourceError::RateLimited));
 
-        assert!(classify_raw_api_error("{\"contents\":{}}").is_none());
+        assert!(parse_and_check_raw_value("{\"contents\":{}}").is_ok());
+        // Legitimate titles containing "We're sorry" must NOT trigger false RateLimited errors.
+        assert!(parse_and_check_raw_value("{\"title\":\"We're sorry (Official Audio)\"}").is_ok());
     }
 
     #[test]
     fn html_bot_check_bodies_become_rate_limited() {
         let html = "<html><head><title>Sorry...</title></head><body><h1>We're sorry...</h1><p>... but your computer or network may be sending automated queries.</p></body></html>";
         assert!(matches!(
-            classify_raw_api_error(html),
-            Some(SourceError::RateLimited)
+            parse_and_check_raw_value(html),
+            Err(SourceError::RateLimited)
         ));
 
         let query = ytmapi_rs::query::GetLibraryAlbumsQuery::default();
@@ -1175,7 +1254,6 @@ mod tests {
         let val = parse_and_check_raw_value(json).unwrap();
         let err = parse_value::<_, Vec<ytmapi_rs::parse::AddPlaylistItem>>(
             &query,
-            json.to_string(),
             val,
             classify_add_tracks,
         )
@@ -1188,13 +1266,9 @@ mod tests {
 
         // Generic endpoints must NOT misclassify STATUS_FAILED as AlreadyInPlaylist.
         let val2 = parse_and_check_raw_value(json).unwrap();
-        let generic_err = parse_value::<_, Vec<ytmapi_rs::parse::AddPlaylistItem>>(
-            &query,
-            json.to_string(),
-            val2,
-            classify,
-        )
-        .unwrap_err();
+        let generic_err =
+            parse_value::<_, Vec<ytmapi_rs::parse::AddPlaylistItem>>(&query, val2, classify)
+                .unwrap_err();
         assert!(matches!(generic_err, SourceError::Other(_)));
     }
 

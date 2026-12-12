@@ -36,11 +36,16 @@ const SEARCH_SECTIONS: &str =
 
 /// One content-bearing byline field. Separator runs (" • ") are dropped before
 /// this; a field may or may not carry a `browseId`.
-struct BylineField {
-    text: String,
+struct BylineField<'a> {
+    text: &'a str,
     /// A `navigationEndpoint.browseEndpoint.browseId`, present only for fields
     /// that link somewhere (an artist or an album). A view count has none.
-    browse_id: Option<String>,
+    browse_id: Option<&'a str>,
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 /// Parse an already-parsed song-search JSON value into playable tracks.
@@ -102,19 +107,17 @@ fn track_from_row(item: &Value) -> Option<Track> {
 
     let fields = byline_fields(row);
     // Duration may live in the last byline field OR in `fixedColumns` (playlist rows).
-    let fixed_duration = row
-        .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
-        .and_then(Value::as_str)
-        .map(crate::mapping::parse_duration)
-        .unwrap_or(0);
     let last_byline_duration = fields
         .last()
-        .map(|f| crate::mapping::parse_duration(&f.text))
+        .map(|f| crate::mapping::parse_duration(f.text))
         .unwrap_or(0);
     let duration_secs = if last_byline_duration > 0 {
         last_byline_duration
     } else {
-        fixed_duration
+        row.pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
+            .and_then(Value::as_str)
+            .map(crate::mapping::parse_duration)
+            .unwrap_or(0)
     };
     if duration_secs == 0 {
         return None;
@@ -131,12 +134,9 @@ fn track_from_row(item: &Value) -> Option<Track> {
     let album = if content_end >= 2 {
         let candidate = &fields[content_end - 1];
         // Album browse IDs start with MPREb_ or FEmusic; if it's a non-artist browseId, treat as album.
-        let is_album = candidate
-            .browse_id
-            .as_deref()
-            .is_some_and(|id| !id.starts_with("UC"));
+        let is_album = candidate.browse_id.is_some_and(|id| !id.starts_with("UC"));
         if is_album {
-            Some(candidate.text.clone())
+            Some(candidate.text.to_owned())
         } else {
             None
         }
@@ -152,17 +152,21 @@ fn track_from_row(item: &Value) -> Option<Track> {
     let mut artists: Vec<String> = fields[..artist_end]
         .iter()
         .filter(|f| {
-            let lower = f.text.to_ascii_lowercase();
-            !lower.ends_with("views") && !lower.ends_with("plays") && f.text != "&" && f.text != ","
+            !ends_with_ignore_ascii_case(f.text, "views")
+                && !ends_with_ignore_ascii_case(f.text, "plays")
+                && f.text != "&"
+                && f.text != ","
         })
-        .map(|f| f.text.clone())
+        .map(|f| f.text.to_owned())
         .collect();
-    if artists.is_empty() {
-        artists.push(fields.first()?.text.clone());
+    if artists.is_empty()
+        && let Some(first) = fields.first()
+    {
+        artists.push(first.text.to_owned());
     }
 
     let is_explicit = row
-        .pointer("/badges")
+        .get("badges")
         .and_then(Value::as_array)
         .is_some_and(|badges| {
             badges.iter().any(|b| {
@@ -193,7 +197,7 @@ fn track_from_row(item: &Value) -> Option<Track> {
 }
 
 /// The byline's content fields, in order, with the " • " separators removed.
-fn byline_fields(row: &Value) -> Vec<BylineField> {
+fn byline_fields(row: &Value) -> Vec<BylineField<'_>> {
     let Some(runs) = row
         .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
         .and_then(Value::as_array)
@@ -213,12 +217,8 @@ fn byline_fields(row: &Value) -> Vec<BylineField> {
             }
             let browse_id = run
                 .pointer("/navigationEndpoint/browseEndpoint/browseId")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            Some(BylineField {
-                text: text.to_owned(),
-                browse_id,
-            })
+                .and_then(Value::as_str);
+            Some(BylineField { text, browse_id })
         })
         .collect()
 }

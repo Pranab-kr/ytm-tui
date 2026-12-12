@@ -28,8 +28,25 @@ impl SearchDebounce {
             self.pending = None;
             return;
         }
+        if self.last_fired.as_deref() == Some(query) {
+            self.pending = None;
+            return;
+        }
         self.pending = Some(query.to_owned());
         self.last_input_ms = now_ms;
+    }
+
+    /// Cancel any in-flight debounce timer without forgetting the last fired query.
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    /// Timestamp in `elapsed_ms` when a pending query will be eligible to fire,
+    /// or `None` when idle so the event loop can sleep without timer wakeups.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        self.pending
+            .as_ref()
+            .map(|_| self.last_input_ms.saturating_add(self.interval_ms))
     }
 
     /// Call on every tick. Returns the query to search, at most once each. Compares
@@ -38,15 +55,17 @@ impl SearchDebounce {
     pub fn should_fire(&mut self, now_ms: u64) -> Option<String> {
         let q = self.pending.as_ref()?;
         if q.trim().is_empty() {
+            self.pending = None;
             return None;
         }
         if now_ms.saturating_sub(self.last_input_ms) < self.interval_ms {
             return None;
         }
         if self.last_fired.as_deref() == Some(q.as_str()) {
+            self.pending = None;
             return None;
         }
-        let q = q.clone();
+        let q = self.pending.take()?;
         self.last_fired = Some(q.clone());
         Some(q)
     }

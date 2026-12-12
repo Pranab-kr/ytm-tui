@@ -68,13 +68,23 @@ pub fn source_at_row(row: usize) -> Option<usize> {
     }
 }
 
-// Leave a line between destinations when there is room for all eight.
-// The two labels occupy rows 6 and 16 in those gaps.
-const NAV_ROWS: [u16; SOURCES.len()] = [4, 8, 10, 12, 14, 18, 20, 22];
-const ICONS: [&str; SOURCES.len()] = ["⌂", "≡", "♡", "◎", "♫", "⌕", "≣", "↓"];
+/// Minimum sidebar height that switches from compact rows to the grouped
+/// header + section-labelled layout. Standard 24-row terminals have a 19-row
+/// body and stay compact; 25+ row terminals get the spacious grouped view.
+const SPACIOUS_HEIGHT: u16 = 20;
+
+/// Grouped 1-row-per-tab layout in spacious mode:
+/// - row 1: typographic brand (`▂▅█▃▆▂  ytm-tui`)
+/// - row 2: subtle rule
+/// - row 3: Home
+/// - row 5: `Library` section label, rows 6–9: Playlists, Fav, Albums, Artists
+/// - row 11: `Player` section label, rows 12–14: Search, Queue, Downloads
+const NAV_ROWS: [u16; SOURCES.len()] = [3, 6, 7, 8, 9, 12, 13, 14];
+const ICONS_PADDED: [&str; SOURCES.len()] = ["⌂ ", "≡ ", "♡ ", "◎ ", "♫ ", "⌕ ", "≣ ", "↓ "];
+const NUMBERS: [&str; SOURCES.len()] = ["1 ", "2 ", "3 ", "4 ", "5 ", "6 ", "7 ", "8 "];
 
 pub fn source_at(row: u16, height: u16) -> Option<usize> {
-    if height >= 24 {
+    if height >= SPACIOUS_HEIGHT {
         NAV_ROWS.iter().position(|&y| y == row)
     } else {
         source_at_row(row as usize)
@@ -99,12 +109,13 @@ pub fn source_label_color(
     }
 }
 
-pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap, art: &mut ArtCache) {
+pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap, _art: &mut ArtCache) {
     if area.is_empty() {
         return;
     }
-    let spacious = area.height >= 24;
+    let spacious = area.height >= SPACIOUS_HEIGHT;
     let dim = Style::default().fg(t.fg_dim);
+    let muted = Style::default().fg(t.divider());
     let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
     let bright = Style::default()
         .fg(t.fg_bright)
@@ -113,38 +124,76 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap, art
         Block::default().style(Style::default().bg(t.surface())),
         area,
     );
-    let mut lines = vec![Line::default(); area.height as usize];
+
+    let h = area.height as usize;
+    let mut lines = vec![Line::default(); h];
+    let rule_w = usize::from(area.width.saturating_sub(4));
+
     if spacious {
-        lines[1] = Line::styled("          ytm-tui", bright);
-        lines[6] = Line::styled("  LIBRARY", dim);
-        lines[16] = Line::styled("  PLAYER", dim);
-        if area.height >= 32 {
-            let start = area.height as usize - 7;
+        lines[1] = Line::from(vec![
+            Span::raw("  "),
+            Span::styled("▂▅█", accent),
+            Span::styled("▃▆▂", Style::default().fg(t.success)),
+            Span::raw("  "),
+            Span::styled("ytm-tui", bright),
+        ]);
+        if rule_w > 0 {
+            lines[2] = Line::from(vec![
+                Span::raw("  "),
+                Span::styled("─".repeat(rule_w), muted),
+            ]);
+        }
+        lines[5] = Line::styled("  LIBRARY", dim);
+        lines[11] = Line::styled("  PLAYER", dim);
+
+        // Compact 1-row-per-shortcut footer separated by a subtle rule when there
+        // is comfortable breathing room beneath the navigation groups.
+        if area.height >= 22 {
+            let start = h - 5;
+            if start > 15 && rule_w > 0 {
+                lines[start - 1] = Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("─".repeat(rule_w), muted),
+                ]);
+            }
             for (n, (action, label)) in [
                 (InputAction::OpenFilter, "Filter"),
                 (InputAction::CycleTheme, "Theme"),
-                (InputAction::ToggleAdaptive, "Cover colors"),
+                (InputAction::ToggleAdaptive, "Colors"),
                 (InputAction::OpenHelp, "Help"),
             ]
             .into_iter()
             .enumerate()
             {
                 if let Some(key) = km.shortcut(action) {
-                    lines[start + n * 2] = Line::from(vec![
+                    lines[start + n] = Line::from(vec![
                         Span::raw("  "),
                         Span::styled(format!(" {key} "), accent.bg(t.bg_sel)),
-                        Span::styled(format!("  {label}"), dim),
+                        Span::raw(" "),
+                        Span::styled(label, dim),
                     ]);
                 }
             }
         }
     }
 
-    for (y, line) in lines.iter_mut().enumerate() {
-        let Some(i) = source_at(y as u16, area.height) else {
+    let label_w = usize::from(area.width.saturating_sub(6));
+    let row_for_source = |i: usize| -> Option<usize> {
+        if spacious {
+            let y = usize::from(NAV_ROWS[i]);
+            (y < h).then_some(y)
+        } else {
+            LAYOUT
+                .iter()
+                .position(|slot| *slot == SidebarRow::Source(i))
+                .filter(|&y| y < h)
+        }
+    };
+
+    for (i, &(pane, label)) in SOURCES.iter().enumerate() {
+        let Some(y) = row_for_source(i) else {
             continue;
         };
-        let (pane, label) = SOURCES[i];
         let active = pane == s.pane;
         let cursor = s.focus == Focus::Sidebar && i == s.sidebar_selected;
         let mut label_style = Style::default().fg(source_label_color(pane, active, s, t));
@@ -152,6 +201,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap, art
             label_style = label_style.add_modifier(Modifier::BOLD);
         }
         let icon_style = if active || cursor { accent } else { dim };
+        let num_style = if active || cursor { accent } else { muted };
         let mut source = Line::from(vec![
             Span::styled(
                 if cursor {
@@ -163,36 +213,17 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, km: &KeyMap, art
                 },
                 accent,
             ),
-            Span::styled(format!("{}  ", ICONS[i]), icon_style),
-            Span::styled(
-                pad_to_width(label, usize::from(area.width.saturating_sub(8))),
-                label_style,
-            ),
-            Span::styled(format!("{}  ", i + 1), icon_style),
+            Span::styled(ICONS_PADDED[i], icon_style),
+            Span::styled(pad_to_width(label, label_w), label_style),
+            Span::styled(NUMBERS[i], num_style),
         ]);
         if active || cursor {
             source = source.style(Style::default().bg(t.bg_sel));
         }
-        *line = source;
+        lines[y] = source;
     }
-    f.render_widget(Paragraph::new(lines), area);
 
-    // The three header rows are already reserved above Home. Keep the same
-    // title position as the text logo when the graphics probe completes.
-    if spacious && area.width >= 8 {
-        let slot = Rect::new(area.x + 2, area.y, 6, 3);
-        if let Some(icon) = art.sidebar_icon(t.surface()) {
-            f.render_stateful_widget(ratatui_image::StatefulImage::default(), slot, icon);
-            if !matches!(icon.last_encoding_result(), Some(Err(_))) {
-                return;
-            }
-        }
-        let mark = Line::from(vec![
-            Span::styled("▂▅█", accent),
-            Span::styled("▃▆▂", Style::default().fg(t.success)),
-        ]);
-        f.render_widget(mark, Rect::new(slot.x, slot.y + 1, slot.width, 1));
-    }
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 #[cfg(test)]
@@ -291,5 +322,19 @@ mod tests {
         // Row 2 in LAYOUT is Playlists (row 0 is Home, row 1 is Spacer, row 2 is Playlists)
         let cell = buffer.cell((2, 2)).unwrap();
         assert_eq!(cell.bg, theme.bg_sel);
+    }
+
+    #[test]
+    fn spacious_sidebar_maps_every_nav_row_and_keeps_headers_and_gaps_inert() {
+        for (i, &y) in NAV_ROWS.iter().enumerate() {
+            assert_eq!(source_at(y, 30), Some(i), "row {y} must map to source {i}");
+        }
+        for inert in [0u16, 1, 2, 4, 5, 10, 11, 15, 20] {
+            assert_eq!(
+                source_at(inert, 30),
+                None,
+                "header/divider/label row {inert} must be inert"
+            );
+        }
     }
 }

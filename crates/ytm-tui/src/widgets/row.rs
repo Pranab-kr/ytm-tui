@@ -2,11 +2,13 @@
 //! The spacious layout gives the index, cover, album and duration their own
 //! columns, with a common set of widths for the labels and the rows.
 
+use std::borrow::Cow;
+
 use crate::{
     app::{AppState, Pane},
     render::spacious,
     theme::Theme,
-    util::text::{display_width, pad_to_width, truncate_to_width},
+    util::text::{display_width, pad_to_width, truncate_cow, truncate_to_width},
     widgets::{art, tracklist::visible_window},
 };
 use ratatui::{
@@ -29,9 +31,9 @@ pub const ART_GAP: u16 = 1;
 pub const MARK_WIDTH: usize = 2;
 /// Right-aligned detail column on the second line (duration, count, year…).
 pub const RIGHT_WIDTH: usize = 10;
-/// Largest cover requested from the CDN. Four columns is under 96px on any
-/// sane font, so a bigger image would only waste memory.
-pub const ROW_ART_PX: u32 = 96;
+/// Largest cover requested from the CDN. Four columns is ~40px wide, so 64px
+/// stays crisp on high-DPI displays while cutting row-cover memory by ~55%.
+pub const ROW_ART_PX: u32 = 64;
 
 /// Maximum number of items that fit in `lines` vertical rows.
 ///
@@ -46,64 +48,92 @@ pub fn capacity(lines: u16) -> usize {
 const TEXT_X: usize = ART_WIDTH as usize + ART_GAP as usize;
 /// Column where the title and subtitle start: text plus the mark gutter.
 const CONTENT_X: usize = TEXT_X + MARK_WIDTH;
+/// Precomputed spaces for compact row indentation (`CONTENT_X == 7`).
+const COMPACT_INDENT: &str = "       ";
+/// Precomputed compact cover placeholder (`"♪"` padded to `TEXT_X == 5`).
+const COMPACT_COVER_PLACEHOLDER: &str = "♪    ";
 
-/// One rendered row. Owned strings keep the caller free to build from borrowed
-/// tracks; a screenful is roughly twenty rows, so the allocation is cheap.
+/// One rendered row. Borrows directly from `AppState` where possible via `Cow`
+/// so rendering a screenful avoids unnecessary `String` clones.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Row {
-    pub title: String,
-    pub subtitle: String,
-    pub album: Option<String>,
-    pub right: String,
+pub struct Row<'a> {
+    pub title: Cow<'a, str>,
+    pub subtitle: Cow<'a, str>,
+    pub album: Option<Cow<'a, str>>,
+    pub right: Cow<'a, str>,
     /// Raw thumbnail URL. [`thumbnail_key`] sizes it for the cache; the field
     /// deliberately stays raw so fetch and draw both go through one helper.
-    pub thumbnail: Option<String>,
+    pub thumbnail: Option<&'a str>,
     /// Mark or play glyph, at most [`MARK_WIDTH`] columns.
-    pub marker: String,
+    pub marker: Cow<'a, str>,
     /// Highlight the playing track independently of the selection.
     pub accent: bool,
     /// Draw the selection background over both lines.
     pub marked: bool,
     /// A section heading: title on line one, blank line two, no cover gutter.
     pub heading: bool,
+    /// Subtle dim explicit (`E`) indicator.
+    pub explicit: bool,
+    /// Subtle dim offline-downloaded (`↓`) indicator.
+    pub downloaded: bool,
 }
 
-impl Row {
-    pub fn track(track: &ytm_core::Track, current: bool, marked: bool) -> Self {
+impl<'a> Row<'a> {
+    pub fn track(track: &'a ytm_core::Track, current: bool, marked: bool) -> Self {
+        Self::track_with_badges(track, current, marked, false)
+    }
+
+    pub fn track_with_badges(
+        track: &'a ytm_core::Track,
+        current: bool,
+        marked: bool,
+        downloaded: bool,
+    ) -> Self {
         Self {
-            title: track.title.clone(),
-            subtitle: track.artist_display(),
-            album: track.album.clone().filter(|a| !a.is_empty()),
-            right: track.duration.to_string(),
-            thumbnail: track.thumbnail_url.clone(),
-            marker: if marked {
+            title: Cow::Borrowed(track.title.as_str()),
+            subtitle: track.artist_display_cow(),
+            album: track
+                .album
+                .as_deref()
+                .filter(|a| !a.is_empty())
+                .map(Cow::Borrowed),
+            right: Cow::Owned(track.duration.to_string()),
+            thumbnail: track.thumbnail_url.as_deref(),
+            marker: Cow::Borrowed(if marked {
                 "• "
             } else if current {
                 "▶ "
             } else {
                 ""
-            }
-            .into(),
+            }),
             accent: current,
             marked,
             heading: false,
+            explicit: track.is_explicit,
+            downloaded,
         }
     }
 }
 
 // Collection views use a different heading and detail column from tracks.
-fn collection_labels(s: &AppState) -> Option<(&'static str, &'static str)> {
+fn collection_labels(
+    s: &AppState,
+) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
     match s.pane {
-        Pane::Home => Some(("Pick", "Type")),
-        Pane::Playlists if s.open_playlist.is_none() => Some(("Playlist", "Access")),
-        Pane::Artists if s.open_artist.is_none() => Some(("Artist", "Subscribers")),
-        Pane::Albums if s.open_album.is_none() => Some(("Album", "Year")),
+        Pane::Home => Some(("pick", "PICK", "Type", "TYPE")),
+        Pane::Playlists if s.open_playlist.is_none() => {
+            Some(("playlist", "PLAYLIST", "Access", "ACCESS"))
+        }
+        Pane::Artists if s.open_artist.is_none() => {
+            Some(("artist", "ARTIST", "Subscribers", "SUBSCRIBERS"))
+        }
+        Pane::Albums if s.open_album.is_none() => Some(("album", "ALBUM", "Year", "YEAR")),
         _ => None,
     }
 }
 
 pub fn count_label(s: &AppState, count: usize) -> String {
-    let name = collection_labels(s).map_or("track".into(), |(name, _)| name.to_lowercase());
+    let name = collection_labels(s).map_or("track", |(lower, _, _, _)| lower);
     format!("{count} {name}{}", if count == 1 { "" } else { "s" })
 }
 
@@ -139,13 +169,14 @@ impl Columns {
 
 pub fn draw_header(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     let cols = Columns::new(area.width.into(), s);
-    let (title, detail) = collection_labels(s).unwrap_or(("Track", "Time"));
+    let (_, title_upper, _, detail_upper) =
+        collection_labels(s).unwrap_or(("track", "TRACK", "Time", "TIME"));
     let line = Line::from(vec![
         Span::raw(pad_to_width("    #", WIDE_CONTENT_X)),
-        Span::raw(pad_to_width(&title.to_uppercase(), cols.title)),
+        Span::raw(pad_to_width(title_upper, cols.title)),
         Span::raw(pad_to_width("ALBUM", cols.album)),
         Span::raw(right_aligned(
-            &detail.to_uppercase(),
+            detail_upper,
             cols.detail.saturating_sub(DETAIL_PAD),
         )),
     ]);
@@ -156,22 +187,27 @@ pub fn draw_header(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
 }
 
 /// The cache key for a row cover. Fetch and draw must both call this, or a URL
-/// fetched at 120px is looked up at 96px and never appears.
+/// fetched at 120px is looked up at 64px and never appears.
 pub fn thumbnail_key(url: &str) -> String {
     ytm_core::mapping::thumbnail_at_size(url, ROW_ART_PX)
 }
 
-/// Right-align by display width. `format!("{:>width$}")` pads by bytes, which
-/// miscounts any non-ASCII detail (an artist count with a narrow space, say).
+/// Right-align by display width in a single allocation.
 fn right_aligned(s: &str, width: usize) -> String {
-    let text = truncate_to_width(s, width);
+    if width == 0 {
+        return String::new();
+    }
+    let text = truncate_cow(s, width);
     let pad = width.saturating_sub(display_width(&text));
-    format!("{}{}", " ".repeat(pad), text)
+    let mut out = String::with_capacity(pad + text.len());
+    out.extend(std::iter::repeat_n(' ', pad));
+    out.push_str(&text);
+    out
 }
 
 /// Draw a list of two-line rows plus their covers. `row_at` is called once per
 /// visible row and may return a heading, which occupies the same two lines.
-pub fn draw_list<F>(
+pub fn draw_list<'a, F>(
     f: &mut Frame,
     area: Rect,
     s: &AppState,
@@ -180,7 +216,7 @@ pub fn draw_list<F>(
     len: usize,
     mut row_at: F,
 ) where
-    F: FnMut(usize) -> Row,
+    F: FnMut(usize) -> Row<'a>,
 {
     if area.width == 0 || area.height == 0 {
         return;
@@ -208,6 +244,9 @@ pub fn draw_list<F>(
     let wide = spacious(f.area());
     let width = usize::from(area.width);
     let cols = Columns::new(width, s);
+    let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let playing = Style::default().fg(t.success).add_modifier(Modifier::BOLD);
+
     for idx in start..end {
         let row = row_at(idx);
         let y = area.y + (idx - start) as u16 * HEIGHT;
@@ -218,7 +257,6 @@ pub fn draw_list<F>(
             f.buffer_mut()
                 .set_style(rect, Style::default().bg(t.bg_sel));
         }
-        let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
         if row.heading {
             f.render_widget(
                 Span::styled(truncate_to_width(&row.title, width), accent),
@@ -228,8 +266,7 @@ pub fn draw_list<F>(
         }
 
         let dim = Style::default().fg(if highlighted { t.fg } else { t.fg_dim });
-        let playing = Style::default().fg(t.success).add_modifier(Modifier::BOLD);
-        let title = if row.accent {
+        let title_style = if row.accent {
             playing
         } else if selected {
             Style::default()
@@ -238,21 +275,33 @@ pub fn draw_list<F>(
         } else {
             Style::default().fg(t.fg)
         };
-        let marker = if row.accent && !row.marked {
+        let marker_style = if row.accent && !row.marked {
             playing
         } else {
             accent
         };
-        let subtitle = match &row.album {
-            Some(album) if !wide || cols.album == 0 => format!("{} • {album}", row.subtitle),
-            _ => row.subtitle,
+        let badge_prefix = match (row.explicit, row.downloaded) {
+            (true, true) => "E ↓ ",
+            (true, false) => "E ",
+            (false, true) => "↓ ",
+            (false, false) => "",
+        };
+        let subtitle: Cow<'_, str> = match (&row.album, badge_prefix.is_empty()) {
+            (Some(album), true) if !wide || cols.album == 0 => {
+                Cow::Owned(format!("{} • {album}", row.subtitle))
+            }
+            (Some(album), false) if !wide || cols.album == 0 => {
+                Cow::Owned(format!("{badge_prefix}{} • {album}", row.subtitle))
+            }
+            (_, false) => Cow::Owned(format!("{badge_prefix}{}", row.subtitle)),
+            (_, true) => row.subtitle,
         };
         let lines = if wide {
             let rail = Span::styled(if selected { "▌" } else { " " }, accent);
             let index = if row.marker.is_empty() {
-                Span::styled(right_aligned(&(idx + 1).to_string(), 4), dim)
+                Span::styled(format!("{:>4}", idx + 1), dim)
             } else {
-                Span::styled(right_aligned(row.marker.trim(), 4), marker)
+                Span::styled(right_aligned(row.marker.trim(), 4), marker_style)
             };
             let cover = if highlighted {
                 dim
@@ -267,7 +316,7 @@ pub fn draw_list<F>(
                 Span::raw("  "),
                 Span::styled(
                     pad_to_width(&row.title, cols.title.saturating_sub(2)),
-                    title,
+                    title_style,
                 ),
                 Span::raw("  "),
             ];
@@ -299,12 +348,12 @@ pub fn draw_list<F>(
             let right_w = RIGHT_WIDTH.min(title_w);
             vec![
                 Line::from(vec![
-                    Span::styled(pad_to_width("♪", TEXT_X), dim),
-                    Span::styled(pad_to_width(&row.marker, MARK_WIDTH), marker),
-                    Span::styled(truncate_to_width(&row.title, title_w), title),
+                    Span::styled(COMPACT_COVER_PLACEHOLDER, dim),
+                    Span::styled(pad_to_width(&row.marker, MARK_WIDTH), marker_style),
+                    Span::styled(truncate_to_width(&row.title, title_w), title_style),
                 ]),
                 Line::from(vec![
-                    Span::raw(" ".repeat(CONTENT_X)),
+                    Span::raw(COMPACT_INDENT),
                     Span::styled(pad_to_width(&subtitle, title_w - right_w), dim),
                     Span::styled(right_aligned(&row.right, right_w), dim),
                 ]),
@@ -313,7 +362,7 @@ pub fn draw_list<F>(
         f.render_widget(Paragraph::new(lines), rect);
 
         // The cover replaces its placeholder after the row background is drawn.
-        if let Some(url) = row.thumbnail.as_deref().filter(|u| !u.trim().is_empty()) {
+        if let Some(url) = row.thumbnail.filter(|u| !u.trim().is_empty()) {
             let inset = if wide { INDEX_WIDTH as u16 } else { 0 };
             let width = ART_WIDTH.min(area.width.saturating_sub(inset));
             let cover = Rect::new(area.x + inset, y, width, CONTENT_HEIGHT);
@@ -336,13 +385,13 @@ mod tests {
             .collect()
     }
 
-    fn render_rows(
+    fn render_rows<'a>(
         width: u16,
         height: u16,
         s: &AppState,
         art: &mut ArtCache,
         len: usize,
-        mut row_at: impl FnMut(usize) -> Row,
+        mut row_at: impl FnMut(usize) -> Row<'a>,
     ) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let theme = Theme::default();
@@ -355,11 +404,11 @@ mod tests {
         terminal.backend().buffer().clone()
     }
 
-    fn song(title: &str) -> Row {
+    fn song<'a>(title: &'a str) -> Row<'a> {
         Row {
-            title: title.to_owned(),
-            subtitle: "Boards of Canada • Geogaddi".to_owned(),
-            right: "2:29".to_owned(),
+            title: Cow::Borrowed(title),
+            subtitle: Cow::Borrowed("Boards of Canada • Geogaddi"),
+            right: Cow::Borrowed("2:29"),
             ..Row::default()
         }
     }
@@ -408,7 +457,7 @@ mod tests {
         let s = AppState::default();
         let mut art = ArtCache::disabled();
         let buf = render_rows(40, 2, &s, &mut art, 1, |_| Row {
-            marker: "\u{2022} ".to_owned(),
+            marker: Cow::Borrowed("\u{2022} "),
             ..song("Marked")
         });
         let first = &text_rows(&buf)[0];
@@ -431,9 +480,9 @@ mod tests {
         let s = AppState::default();
         let mut art = ArtCache::disabled();
         let buf = render_rows(40, 2, &s, &mut art, 1, |_| Row {
-            title: "Song".to_owned(),
-            subtitle: "Artist".to_owned(),
-            right: "1:02:03".to_owned(),
+            title: Cow::Borrowed("Song"),
+            subtitle: Cow::Borrowed("Artist"),
+            right: Cow::Borrowed("1:02:03"),
             ..Row::default()
         });
         let second = &text_rows(&buf)[1];
@@ -450,9 +499,9 @@ mod tests {
         let s = AppState::default();
         let mut art = ArtCache::disabled();
         let buf = render_rows(20, 2, &s, &mut art, 1, |_| Row {
-            title: "日本語のとても長いタイトル".to_owned(),
-            subtitle: "Artist".to_owned(),
-            right: "1:23".to_owned(),
+            title: Cow::Borrowed("日本語のとても長いタイトル"),
+            subtitle: Cow::Borrowed("Artist"),
+            right: Cow::Borrowed("1:23"),
             ..Row::default()
         });
 
@@ -480,7 +529,7 @@ mod tests {
         let buf = render_rows(30, 5, &s, &mut art, 2, |idx| {
             if idx == 0 {
                 Row {
-                    title: "Quick picks".to_owned(),
+                    title: Cow::Borrowed("Quick picks"),
                     heading: true,
                     ..Row::default()
                 }
@@ -522,7 +571,7 @@ mod tests {
         let mut art = ArtCache::disabled();
         let buf = render_rows(40, 2, &s, &mut art, 1, |_| Row {
             marked: true,
-            marker: "\u{2022} ".to_owned(),
+            marker: Cow::Borrowed("\u{2022} "),
             ..song("Marked")
         });
         let theme = Theme::default();
@@ -553,7 +602,10 @@ mod tests {
         };
         let mut art = ArtCache::disabled();
         // 8 lines fit 3 spaced items: (0..2), gap 2, (3..5), gap 5, (6..8).
-        let buf = render_rows(30, 8, &s, &mut art, 10, |idx| song(&format!("Track {idx}")));
+        let buf = render_rows(30, 8, &s, &mut art, 10, |idx| Row {
+            title: Cow::Owned(format!("Track {idx}")),
+            ..song("")
+        });
         let text = text_rows(&buf).concat();
         assert!(text.contains("Track 2"), "first visible row");
         assert!(text.contains("Track 3"));
@@ -569,7 +621,10 @@ mod tests {
             ..Default::default()
         };
         let mut art = ArtCache::disabled();
-        let buf = render_rows(40, 5, &s, &mut art, 2, |idx| song(&format!("Track {idx}")));
+        let buf = render_rows(40, 5, &s, &mut art, 2, |idx| Row {
+            title: Cow::Owned(format!("Track {idx}")),
+            ..song("")
+        });
         let theme = Theme::default();
         let rows = text_rows(&buf);
         assert!(rows[0].contains("Track 0"));
@@ -620,7 +675,7 @@ mod tests {
     fn thumbnail_keys_ask_the_cdn_for_the_row_size() {
         assert_eq!(
             thumbnail_key("https://example.com/a.jpg=w120-h120-l90-rj"),
-            "https://example.com/a.jpg=w96-h96-l90-rj"
+            "https://example.com/a.jpg=w64-h64-l90-rj"
         );
         assert_eq!(
             thumbnail_key("https://example.com/plain.jpg"),
@@ -643,7 +698,7 @@ mod tests {
 
         let s = AppState::default();
         let buf = render_rows(40, 2, &s, &mut art, 1, |_| Row {
-            thumbnail: Some(url.to_owned()),
+            thumbnail: Some(url),
             ..song("With cover")
         });
         let painted = (0..4).any(|x| {
@@ -676,8 +731,8 @@ mod tests {
             ..Default::default()
         };
         let buf = render_rows(40, 2, &s, &mut art, 3, |idx| Row {
-            title: format!("Track {idx}"),
-            thumbnail: (idx == 2).then(|| url.to_owned()),
+            title: Cow::Owned(format!("Track {idx}")),
+            thumbnail: (idx == 2).then_some(url),
             ..Row::default()
         });
 

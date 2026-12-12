@@ -2,6 +2,8 @@
 //! to the bottom. Every widget guards on a zero-sized `Rect` — layout math on a
 //! tiny terminal is how a TUI panics and loses the user's session.
 
+use std::borrow::Cow;
+
 use crate::{
     app::{AppState, Modal, Pane},
     keymap::KeyMap,
@@ -98,6 +100,29 @@ pub fn click_target_with_art(
     click_target_with_panel(
         area, col, row, search_row, filter_row, header_row, art_shown, None,
     )
+}
+
+/// Exact screen `Rect` of the docked right-side lyrics panel (header + rule + body),
+/// shared between mouse hit-testing, click-to-seek, and mouse-wheel scrolling.
+pub fn lyrics_panel_rect(
+    area: Rect,
+    panel_reserved: bool,
+    square_art_h: Option<u16>,
+) -> Option<Rect> {
+    let (body, _) = body_and_nowplaying(area);
+    let sw = sidebar_width_for(area.width);
+    let main_x = if sw > 0 { sw + 1 } else { 0 };
+    let main_container = Rect::new(
+        body.x.saturating_add(main_x),
+        body.y,
+        body.width.saturating_sub(main_x),
+        body.height,
+    );
+    let (_, panel_area) = split_for_art(main_container, panel_reserved, true);
+    let panel = panel_area?;
+    let art_h = square_art_h.unwrap_or_else(|| (panel.width / 2).max(1));
+    let (_, lyrics_area) = split_art_and_lyrics(panel, art_h);
+    lyrics_area
 }
 
 /// Resolve a click at `(col, row)` with exact detected square art height so
@@ -378,7 +403,7 @@ pub fn render(f: &mut Frame, s: &AppState, t: &Theme, km: &KeyMap, art: &mut art
     // Overlays go last, over everything they describe.
     match &s.modal {
         Some(Modal::Help) => help::draw(f, area, km, t, s.help_page),
-        Some(Modal::Lyrics { .. }) => lyrics::draw(f, area, s, t),
+        Some(Modal::Lyrics { .. }) => lyrics::draw(f, area, s, t, km),
         Some(_) => modal::draw(f, area, s, t),
         None => {}
     }
@@ -386,15 +411,17 @@ pub fn render(f: &mut Frame, s: &AppState, t: &Theme, km: &KeyMap, art: &mut art
     toast::draw(f, main_area, s, t);
 }
 
-/// A single dim vertical rule between sidebar and main. No heavy boxes.
+/// A single dim vertical rule between sidebar and main. Writes directly to the
+/// frame buffer without allocating a per-row `Vec<Line>`.
 fn draw_rule(f: &mut Frame, area: Rect, t: &Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let lines: Vec<Line> = (0..area.height)
-        .map(|_| Line::from(Span::styled("│", Style::default().fg(t.divider()))))
-        .collect();
-    f.render_widget(Paragraph::new(lines), area);
+    let fg = t.divider();
+    let buf = f.buffer_mut();
+    for y in area.y..area.bottom() {
+        buf[(area.x, y)].set_symbol("│").set_fg(fg);
+    }
 }
 
 /// The main pane: a heading row, then the list for whichever pane is active. The
@@ -452,11 +479,25 @@ fn draw_main(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::
         spans.push(Span::styled(o, Style::default().fg(t.fg_dim)));
     }
     if count > 0 && s.pane != Pane::Home {
-        let count = row::count_label(s, count);
-        if spans.iter().map(Span::width).sum::<usize>() + display_width(&count) + 6 <= w {
+        let count_str = if s.pane == Pane::Queue && !s.is_filtering() {
+            match s.queue_current {
+                Some(cur) if cur < s.queue.len() => {
+                    let noun = if s.queue.len() == 1 {
+                        "track"
+                    } else {
+                        "tracks"
+                    };
+                    format!("{}/{} {noun}", cur + 1, s.queue.len())
+                }
+                _ => row::count_label(s, count),
+            }
+        } else {
+            row::count_label(s, count)
+        };
+        if spans.iter().map(Span::width).sum::<usize>() + display_width(&count_str) + 6 <= w {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
-                format!(" {count} "),
+                format!(" {count_str} "),
                 Style::default().bg(t.bg_sel).fg(t.accent),
             ));
         }
@@ -511,48 +552,49 @@ fn draw_search(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art
 /// exactly like the ones `v` makes; offline outlives its startup toast and
 /// would otherwise read as panes that are simply empty. Three pieces so each
 /// styles apart; badges are dropped, not truncated, when narrow.
-fn heading_parts(s: &AppState, w: usize) -> (String, Option<String>, Option<String>) {
+fn heading_parts(s: &AppState, w: usize) -> (String, Option<String>, Option<&'static str>) {
     let title = pane_title(s);
+    let title_w = display_width(&title);
     let visual = if s.in_visual_mode() {
         let badge = format!("  VISUAL {}", s.marked.len());
-        (display_width(&title) + display_width(&badge) <= w).then_some(badge)
+        (title_w + display_width(&badge) <= w).then_some(badge)
     } else {
         None
     };
-    let used = display_width(&title) + visual.as_deref().map_or(0, display_width);
-    let offline =
-        (s.offline && used + display_width("  offline") <= w).then(|| "  offline".to_owned());
+    let used = title_w + visual.as_deref().map_or(0, display_width);
+    let offline = (s.offline && used + display_width("  offline") <= w).then_some("  offline");
     (truncate_to_width(&title, w), visual, offline)
 }
 
-fn pane_title(s: &AppState) -> String {
+fn pane_title(s: &AppState) -> Cow<'_, str> {
     match s.pane {
         Pane::Playlists => match &s.open_playlist {
-            Some(id) => s
-                .playlists
-                .iter()
-                .find(|p| &p.id == id)
-                .map(|p| p.title.clone())
-                .unwrap_or_else(|| "Playlist".to_owned()),
-            None => "Playlists".to_owned(),
+            Some(id) => Cow::Borrowed(
+                s.playlists
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .map(|p| p.title.as_str())
+                    .unwrap_or("Playlist"),
+            ),
+            None => Cow::Borrowed("Playlists"),
         },
-        Pane::Home => "Home".to_owned(),
+        Pane::Home => Cow::Borrowed("Home"),
         // Renamed at the owner's request: the pane is the liked/saved songs, and
         // "Songs" read as if it were every song.
-        Pane::Songs => "Fav".to_owned(),
+        Pane::Songs => Cow::Borrowed("Fav"),
         // An open album is headed by its title, like an open playlist.
         Pane::Albums => match &s.open_album {
-            Some((_, name)) => name.clone(),
-            None => "Albums".to_owned(),
+            Some((_, name)) => Cow::Borrowed(name.as_str()),
+            None => Cow::Borrowed("Albums"),
         },
         // An open artist is headed by their name, like an open playlist.
         Pane::Artists => match &s.open_artist {
-            Some((_, name)) => name.clone(),
-            None => "Artists".to_owned(),
+            Some((_, name)) => Cow::Borrowed(name.as_str()),
+            None => Cow::Borrowed("Artists"),
         },
-        Pane::Search => "Search".to_owned(),
-        Pane::Queue => "Queue".to_owned(),
-        Pane::Downloads => "Downloads".to_owned(),
+        Pane::Search => Cow::Borrowed("Search"),
+        Pane::Queue => Cow::Borrowed("Queue"),
+        Pane::Downloads => Cow::Borrowed("Downloads"),
     }
 }
 
@@ -1104,7 +1146,8 @@ mod tests {
         let area = Rect::new(0, 0, 209, 51);
         let click = |x, y| click_target_with_panel(area, x, y, false, true, false, true, Some(20));
         assert_eq!(list_rows_for(area, false, true, false), 13);
-        assert_eq!(click(6, 20), ClickTarget::Source(6));
+        assert_eq!(click(6, 13), ClickTarget::Source(6));
+        assert_eq!(click(6, 11), ClickTarget::Nothing);
         assert_eq!(click(6, 16), ClickTarget::Nothing);
         assert_eq!(click(40, 4), ClickTarget::Nothing);
         assert_eq!(click(40, 6), ClickTarget::Row(0));

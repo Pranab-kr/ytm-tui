@@ -2,20 +2,45 @@
 //! lines keep their original Latin spelling, punctuation and spacing.
 
 use lipilekhika::{Script as Indic, transliterate};
+use std::borrow::Cow;
 use unicode_script::{Script, UnicodeScript};
 use uroman::{Uroman, rom_format};
 
+fn is_passthrough_script(script: Script) -> bool {
+    matches!(
+        script,
+        Script::Latin | Script::Common | Script::Unknown | Script::Inherited
+    )
+}
+
 pub(super) fn reading(text: &str) -> Option<String> {
-    if text.is_ascii() {
+    if text.is_ascii() || !text.chars().any(|c| !is_passthrough_script(c.script())) {
         return None;
     }
     let mut output = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(first) = rest.chars().next() {
         let script = first.script();
-        let end = rest
-            .find(|c: char| c.script() != script && c.script() != Script::Inherited)
-            .unwrap_or(rest.len());
+        let end = if is_passthrough_script(script) {
+            rest.find(|c: char| !is_passthrough_script(c.script()))
+                .unwrap_or(rest.len())
+        } else {
+            // Coalesce consecutive words in the same non-Latin script across spaces
+            // and neutral punctuation (`Script::Common`) so a whole phrase runs
+            // through one romanizer invocation instead of one per word.
+            let mut last_same_end = first.len_utf8();
+            for (idx, c) in rest.char_indices().skip(1) {
+                let s = c.script();
+                if s == script || s == Script::Inherited {
+                    last_same_end = idx + c.len_utf8();
+                } else if s == Script::Common {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            last_same_end
+        };
         let (run, tail) = rest.split_at(end);
         rest = tail;
         match script {
@@ -35,9 +60,18 @@ pub(super) fn reading(text: &str) -> Option<String> {
     (output != text && !output.trim().is_empty()).then_some(output)
 }
 
+fn replace_if_present(s: String, from: &str, to: &str) -> String {
+    if s.contains(from) {
+        s.replace(from, to)
+    } else {
+        s
+    }
+}
+
 fn general(run: &str, script: Script) -> String {
-    let romanize = |text: &str, language| {
-        Uroman::new()
+    let engine = Uroman::new();
+    let romanize = |text: &str, language| -> String {
+        engine
             .romanize_string::<rom_format::Str>(text, language)
             .to_string()
     };
@@ -46,24 +80,27 @@ fn general(run: &str, script: Script) -> String {
             // Nasal vowels in words like हाँ and मैं are conventionally written
             // with an n in sing-along text. Keep the m before labial consonants.
             let nasal = nasal_vowels(run, &['ं', 'ँ'], "न्", "पफबभम");
-            romanize(&nasal, Some("hin"))
-                .replace('c', "ch")
-                .replace("ii", "ee")
-                .replace("uu", "oo")
+            let r = romanize(&nasal, Some("hin"));
+            let r = replace_if_present(r, "c", "ch");
+            let r = replace_if_present(r, "ii", "ee");
+            replace_if_present(r, "uu", "oo")
         }
         Script::Gurmukhi => {
             let nasal = nasal_vowels(run, &['ਂ', 'ੰ'], "ਨ੍", "ਪਫਬਭਮ");
-            romanize(&nasal, Some("pan"))
-                .replace("ee", "e")
-                .replace("ii", "ee")
-                .replace("ttt", "tt")
+            let r = romanize(&nasal, Some("pan"));
+            let r = replace_if_present(r, "ee", "e");
+            let r = replace_if_present(r, "ii", "ee");
+            replace_if_present(r, "ttt", "tt")
         }
         _ => romanize(run, None),
     }
 }
 
-fn nasal_vowels(run: &str, marks: &[char], nasal: &str, labials: &str) -> String {
-    let mut result = String::new();
+fn nasal_vowels<'a>(run: &'a str, marks: &[char], nasal: &str, labials: &str) -> Cow<'a, str> {
+    if !run.contains(marks) {
+        return Cow::Borrowed(run);
+    }
+    let mut result = String::with_capacity(run.len() + 8);
     let mut chars = run.chars().peekable();
     while let Some(c) = chars.next() {
         if marks.contains(&c) && !chars.peek().is_some_and(|next| labials.contains(*next)) {
@@ -72,7 +109,7 @@ fn nasal_vowels(run: &str, marks: &[char], nasal: &str, labials: &str) -> String
             result.push(c);
         }
     }
-    result
+    Cow::Owned(result)
 }
 
 /// The Indic converter understands chillu letters and conjuncts. Simplify the

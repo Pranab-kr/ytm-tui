@@ -22,7 +22,7 @@ type Group = (&'static str, Vec<Entry>);
 fn groups(km: &KeyMap) -> Vec<Group> {
     let key = |action, label| km.shortcut(action).map(|k| (k, label));
     let fixed = |k: &str, label| Some((k.to_owned(), label));
-    let zz = if km.bindings().iter().any(|(k, _)| k == "z") {
+    let zz = if km.is_bound('z') {
         None
     } else {
         fixed("zz", "center current row")
@@ -49,8 +49,9 @@ fn groups(km: &KeyMap) -> Vec<Group> {
                 key(A::OpenSearch, "search music or lyrics"),
                 key(A::OpenQueue, "open queue"),
                 fixed("1-8", "jump to source"),
-                fixed("Tab", "next source"),
+                fixed("Tab", "next / Shift+Tab prev"),
                 fixed("Enter", "open / play"),
+                fixed("Esc", "clear filter / marks"),
                 key(A::Up, "move up"),
                 key(A::Down, "move down"),
                 key(A::Left, "back / sidebar"),
@@ -78,6 +79,7 @@ fn groups(km: &KeyMap) -> Vec<Group> {
             "Lyrics & display",
             vec![
                 key(A::OpenLyrics, "show / hide lyrics"),
+                fixed("Click", "seek to synced lyric"),
                 key(A::ToggleRomanization, "romanized lyrics"),
                 key(A::CycleTheme, "cycle themes"),
                 key(A::ToggleAdaptive, "cover colors"),

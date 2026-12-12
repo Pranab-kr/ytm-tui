@@ -57,9 +57,9 @@ pub enum HomeRow {
     Item(HomeItem),
 }
 
-/// Pixels to request for album art. Comfortably over the ~240px a 24-column
-/// panel needs, so the art stays sharp if the panel or the font grows.
-pub const ART_PX: u32 = 600;
+/// Pixels to request for album art. Comfortably covers a 40-column panel at
+/// 10px/cell while cutting decoded RAM and network bytes by ~55% vs 600px.
+pub const ART_PX: u32 = 400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Focus {
@@ -149,6 +149,9 @@ pub struct LyricsPanel {
     pub lyrics: Option<ytm_core::lyrics::Lyrics>,
     pub error: Option<String>,
     pub scroll: usize,
+    /// Automatically track the active synced lyric line; disabled while manually
+    /// wheel-scrolling and re-enabled on track change, `c`, or clicking a line.
+    pub follow_sync: bool,
 }
 
 impl Default for LyricsPanel {
@@ -161,6 +164,7 @@ impl Default for LyricsPanel {
             lyrics: None,
             error: None,
             scroll: 0,
+            follow_sync: true,
         }
     }
 }
@@ -182,6 +186,8 @@ pub struct AppState {
     pub playlists: Vec<Playlist>,
     pub tracks: Vec<Track>,
     pub downloaded_tracks: Vec<Track>,
+    /// O(1) lookup set synced with `downloaded_tracks` for inline `↓` badges.
+    pub downloaded_ids: HashSet<VideoId>,
     pub albums: Vec<Album>,
     pub artists: Vec<Artist>,
     pub open_playlist: Option<PlaylistId>,
@@ -204,6 +210,10 @@ pub struct AppState {
     /// Live substring filter over the rows on screen (`/`), independent of the
     /// Search pane's server-side query. Empty means no filter.
     pub filter: String,
+    /// Optional byte offset of the caret inside `filter` (`None` means end of line).
+    pub filter_cursor: Option<usize>,
+    /// Optional byte offset of the caret inside `Modal::Prompt::value` (`None` = end).
+    pub prompt_cursor: Option<usize>,
 
     /// True while the Artists pane's own search field is showing results.
     ///
@@ -321,15 +331,17 @@ impl AppState {
                 self.end_load();
             }
             AppEvent::DownloadedTracksLoaded(v) => {
+                self.downloaded_ids = v.iter().map(|t| t.video_id.clone()).collect();
                 self.downloaded_tracks = v;
                 self.end_load();
             }
             AppEvent::DownloadedTrackSaved(track) => {
                 let title = track.title.clone();
-                if !self
-                    .downloaded_tracks
-                    .iter()
-                    .any(|t| t.video_id == track.video_id)
+                if self.downloaded_ids.insert(track.video_id.clone())
+                    && !self
+                        .downloaded_tracks
+                        .iter()
+                        .any(|t| t.video_id == track.video_id)
                 {
                     self.downloaded_tracks.insert(0, track);
                 }
@@ -419,6 +431,7 @@ impl AppState {
                     self.lyrics.lyrics = lyrics.clone();
                     self.lyrics.error = None;
                     self.lyrics.scroll = 0;
+                    self.lyrics.follow_sync = true;
                 }
                 if let Some(Modal::Lyrics {
                     video_id: cur_id,
@@ -477,8 +490,16 @@ impl AppState {
                 self.end_load();
                 self.push_toast(ToastKind::Error, &m, self.elapsed_ms);
             }
-            AppEvent::LoginNeeded { .. } | AppEvent::LoginComplete => {}
         }
+    }
+
+    /// Synchronize `downloaded_ids` after bulk edits to `downloaded_tracks`.
+    pub fn sync_downloaded_ids(&mut self) {
+        self.downloaded_ids = self
+            .downloaded_tracks
+            .iter()
+            .map(|t| t.video_id.clone())
+            .collect();
     }
 
     fn apply_input(&mut self, a: InputAction) {
@@ -498,8 +519,12 @@ impl AppState {
         // inside a prompt the keymap resolves `q` to `Char('q')`, and a confirm
         // must be answered or cancelled rather than quit out of.
         if let Some(modal) = self.modal.as_mut() {
+            let prompt_cursor = &mut self.prompt_cursor;
             match (modal, a) {
-                (_, InputAction::Cancel) => self.modal = None,
+                (_, InputAction::Cancel) => {
+                    *prompt_cursor = None;
+                    self.modal = None;
+                }
                 (Modal::Help, InputAction::OpenHelp) => self.modal = None,
                 (
                     Modal::Help,
@@ -519,14 +544,72 @@ impl AppState {
                 ) => self.help_page -= 1,
                 (Modal::Help, InputAction::Home) => self.help_page = 0,
                 (Modal::Help, InputAction::End) => self.help_page = -1,
-                (Modal::Prompt { value, .. }, InputAction::Char(c)) => value.push(c),
+                (Modal::Prompt { value, .. }, InputAction::Char(c)) => {
+                    let at = clamp_opt_cursor(value, *prompt_cursor);
+                    value.insert(at, c);
+                    let next = at + c.len_utf8();
+                    *prompt_cursor = (next < value.len()).then_some(next);
+                }
+                (Modal::Prompt { value, .. }, InputAction::Backspace) => {
+                    let at = clamp_opt_cursor(value, *prompt_cursor);
+                    if let Some((i, _)) = value[..at].char_indices().next_back() {
+                        value.remove(i);
+                        *prompt_cursor = (i < value.len()).then_some(i);
+                    }
+                }
+                (Modal::Prompt { value, .. }, InputAction::DeleteCharForward) => {
+                    let at = clamp_opt_cursor(value, *prompt_cursor);
+                    if at < value.len() {
+                        value.remove(at);
+                        *prompt_cursor = (at < value.len()).then_some(at);
+                    }
+                }
+                (Modal::Prompt { value, .. }, InputAction::DeleteWordBack) => {
+                    let at = clamp_opt_cursor(value, *prompt_cursor);
+                    let from = crate::util::text::prev_word_boundary(value, at);
+                    value.replace_range(from..at, "");
+                    *prompt_cursor = (from < value.len()).then_some(from);
+                }
+                (Modal::Prompt { value, .. }, InputAction::CharLeft) => {
+                    let at = clamp_opt_cursor(value, *prompt_cursor);
+                    let next = value[..at]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    *prompt_cursor = Some(next);
+                }
+                (Modal::Prompt { value, .. }, InputAction::CharRight) => {
+                    let at = clamp_opt_cursor(value, *prompt_cursor);
+                    let next = value[at..]
+                        .chars()
+                        .next()
+                        .map(|c| at + c.len_utf8())
+                        .unwrap_or(at);
+                    *prompt_cursor = (next < value.len()).then_some(next);
+                }
+                (Modal::Prompt { value, .. }, InputAction::WordLeft) => {
+                    let at = clamp_opt_cursor(value, *prompt_cursor);
+                    *prompt_cursor = Some(crate::util::text::prev_word_boundary(value, at));
+                }
+                (Modal::Prompt { value, .. }, InputAction::WordRight) => {
+                    let at = clamp_opt_cursor(value, *prompt_cursor);
+                    let next = crate::util::text::next_word_boundary(value, at);
+                    *prompt_cursor = (next < value.len()).then_some(next);
+                }
+                (Modal::Prompt { .. }, InputAction::LineStart) => {
+                    *prompt_cursor = Some(0);
+                }
+                (Modal::Prompt { .. }, InputAction::LineEnd) => {
+                    *prompt_cursor = None;
+                }
                 (
                     Modal::PickPlaylist {
                         selected, choices, ..
                     },
-                    InputAction::Down,
+                    InputAction::Down | InputAction::ScrollDown,
                 ) => *selected = (*selected + 1).min(choices.len().saturating_sub(1)),
-                (Modal::PickPlaylist { selected, .. }, InputAction::Up) => {
+                (Modal::PickPlaylist { selected, .. }, InputAction::Up | InputAction::ScrollUp) => {
                     *selected = selected.saturating_sub(1)
                 }
                 (Modal::PickPlaylist { selected, .. }, InputAction::Home) => {
@@ -549,27 +632,25 @@ impl AppState {
                 (Modal::PickPlaylist { selected, .. }, InputAction::PageUp) => {
                     *selected = selected.saturating_sub(5);
                 }
-                // pop() removes a whole char — byte slicing would panic on
-                // multibyte input.
-                (Modal::Prompt { value, .. }, InputAction::Backspace) => {
-                    value.pop();
-                }
-                // Prompts have no caret, so only end-of-line word deletion applies.
-                (Modal::Prompt { value, .. }, InputAction::DeleteWordBack) => {
-                    let at = crate::util::text::prev_word_boundary(value, value.len());
-                    value.truncate(at);
-                }
                 (Modal::Lyrics { .. }, InputAction::OpenLyrics) => self.modal = None,
                 (
                     Modal::Lyrics {
                         scroll,
                         follow_sync,
+                        lyrics,
                         ..
                     },
                     InputAction::Down | InputAction::ScrollDown,
                 ) => {
                     *follow_sync = false;
-                    *scroll = scroll.saturating_add(1);
+                    let max =
+                        crate::widgets::lyrics::last_modal_max_scroll().unwrap_or_else(|| {
+                            lyrics
+                                .as_ref()
+                                .map(|l| l.lines.len().saturating_sub(1))
+                                .unwrap_or(0)
+                        });
+                    *scroll = scroll.saturating_add(1).min(max);
                 }
                 (
                     Modal::Lyrics {
@@ -586,12 +667,20 @@ impl AppState {
                     Modal::Lyrics {
                         scroll,
                         follow_sync,
+                        lyrics,
                         ..
                     },
                     InputAction::PageDown,
                 ) => {
                     *follow_sync = false;
-                    *scroll = scroll.saturating_add(8);
+                    let max =
+                        crate::widgets::lyrics::last_modal_max_scroll().unwrap_or_else(|| {
+                            lyrics
+                                .as_ref()
+                                .map(|l| l.lines.len().saturating_sub(1))
+                                .unwrap_or(0)
+                        });
+                    *scroll = scroll.saturating_add(8).min(max);
                 }
                 (
                     Modal::Lyrics {
@@ -615,6 +704,24 @@ impl AppState {
                     *follow_sync = false;
                     *scroll = 0;
                 }
+                (
+                    Modal::Lyrics {
+                        scroll,
+                        follow_sync,
+                        lyrics,
+                        ..
+                    },
+                    InputAction::End,
+                ) => {
+                    *follow_sync = false;
+                    *scroll =
+                        crate::widgets::lyrics::last_modal_max_scroll().unwrap_or_else(|| {
+                            lyrics
+                                .as_ref()
+                                .map(|l| l.lines.len().saturating_sub(1))
+                                .unwrap_or(0)
+                        });
+                }
                 (Modal::Lyrics { follow_sync, .. }, InputAction::FocusCurrent) => {
                     *follow_sync = true;
                 }
@@ -628,24 +735,84 @@ impl AppState {
             match a {
                 InputAction::Char(c) => {
                     let keep = self.unfiltered_index_of_selected();
-                    self.filter.push(c);
+                    let at = clamp_opt_cursor(&self.filter, self.filter_cursor);
+                    self.filter.insert(at, c);
+                    let next = at + c.len_utf8();
+                    self.filter_cursor = (next < self.filter.len()).then_some(next);
                     self.selected = self.visible_index_of_unfiltered(keep).unwrap_or(0);
                     self.scroll_offset = 0;
                     return;
                 }
                 InputAction::Backspace => {
                     let keep = self.unfiltered_index_of_selected();
-                    self.filter.pop();
+                    let at = clamp_opt_cursor(&self.filter, self.filter_cursor);
+                    if let Some((i, _)) = self.filter[..at].char_indices().next_back() {
+                        self.filter.remove(i);
+                        self.filter_cursor = (i < self.filter.len()).then_some(i);
+                    }
+                    self.selected = self.visible_index_of_unfiltered(keep).unwrap_or(0);
+                    self.scroll_offset = 0;
+                    return;
+                }
+                InputAction::DeleteCharForward => {
+                    let keep = self.unfiltered_index_of_selected();
+                    let at = clamp_opt_cursor(&self.filter, self.filter_cursor);
+                    if at < self.filter.len() {
+                        self.filter.remove(at);
+                        self.filter_cursor = (at < self.filter.len()).then_some(at);
+                    }
                     self.selected = self.visible_index_of_unfiltered(keep).unwrap_or(0);
                     self.scroll_offset = 0;
                     return;
                 }
                 InputAction::DeleteWordBack => {
                     let keep = self.unfiltered_index_of_selected();
-                    let at = crate::util::text::prev_word_boundary(&self.filter, self.filter.len());
-                    self.filter.truncate(at);
+                    let at = clamp_opt_cursor(&self.filter, self.filter_cursor);
+                    let from = crate::util::text::prev_word_boundary(&self.filter, at);
+                    self.filter.replace_range(from..at, "");
+                    self.filter_cursor = (from < self.filter.len()).then_some(from);
                     self.selected = self.visible_index_of_unfiltered(keep).unwrap_or(0);
                     self.scroll_offset = 0;
+                    return;
+                }
+                InputAction::CharLeft => {
+                    let at = clamp_opt_cursor(&self.filter, self.filter_cursor);
+                    let next = self.filter[..at]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    self.filter_cursor = Some(next);
+                    return;
+                }
+                InputAction::CharRight => {
+                    let at = clamp_opt_cursor(&self.filter, self.filter_cursor);
+                    let next = self.filter[at..]
+                        .chars()
+                        .next()
+                        .map(|c| at + c.len_utf8())
+                        .unwrap_or(at);
+                    self.filter_cursor = (next < self.filter.len()).then_some(next);
+                    return;
+                }
+                InputAction::WordLeft => {
+                    let at = clamp_opt_cursor(&self.filter, self.filter_cursor);
+                    self.filter_cursor =
+                        Some(crate::util::text::prev_word_boundary(&self.filter, at));
+                    return;
+                }
+                InputAction::WordRight => {
+                    let at = clamp_opt_cursor(&self.filter, self.filter_cursor);
+                    let next = crate::util::text::next_word_boundary(&self.filter, at);
+                    self.filter_cursor = (next < self.filter.len()).then_some(next);
+                    return;
+                }
+                InputAction::LineStart => {
+                    self.filter_cursor = Some(0);
+                    return;
+                }
+                InputAction::LineEnd => {
+                    self.filter_cursor = None;
                     return;
                 }
                 // First Esc/Enter leaves the field; a later Esc clears the filter.
@@ -653,13 +820,25 @@ impl AppState {
                     self.focus = Focus::Main;
                     return;
                 }
-                // Arrows walk the filtered rows without leaving the field.
+                // Arrows & paging walk the filtered rows without leaving the field.
                 InputAction::Down => {
                     self.select_next();
                     return;
                 }
                 InputAction::Up => {
                     self.select_prev();
+                    return;
+                }
+                InputAction::PageDown | InputAction::PageUp => {
+                    let step = self.page_step();
+                    if a == InputAction::PageDown {
+                        let n = self.list_len();
+                        if n > 0 {
+                            self.selected = (self.selected + step).min(n - 1);
+                        }
+                    } else {
+                        self.selected = self.selected.saturating_sub(step);
+                    }
                     return;
                 }
                 _ => return,
@@ -684,6 +863,14 @@ impl AppState {
                         self.search_cursor = i;
                     }
                     self.selected = 0;
+                    return;
+                }
+                InputAction::DeleteCharForward => {
+                    let at = self.clamped_cursor();
+                    if at < self.search_query.len() {
+                        self.search_query.remove(at);
+                        self.selected = 0;
+                    }
                     return;
                 }
                 // Ctrl+W. Shell-style, so it eats a trailing space with the word.
@@ -826,11 +1013,15 @@ impl AppState {
                 // Reopening lands the caret after whatever query is still there.
                 self.search_cursor = self.search_query.len();
             }
-            // `/` filters the rows already on screen. Deliberately not a
-            // request: the Search pane (`S`) is what asks YouTube.
+            // `/` filters the rows already on screen, or re-focuses the search
+            // box when already in the Search pane.
             InputAction::OpenFilter => {
-                if !matches!(self.pane, Pane::Search | Pane::Home) {
+                if self.pane == Pane::Search {
+                    self.focus = Focus::SearchInput;
+                    self.search_cursor = self.search_query.len();
+                } else if self.pane != Pane::Home {
                     self.focus = Focus::FilterInput;
+                    self.filter_cursor = None;
                 }
             }
             InputAction::OpenQueue => self.set_pane(Pane::Queue),
@@ -843,6 +1034,7 @@ impl AppState {
                 // than the one they had picked out of the filtered list.
                 let keep = self.unfiltered_index_of_selected();
                 self.filter.clear();
+                self.filter_cursor = None;
                 self.selected = keep;
                 self.scroll_offset = 0;
             }
@@ -898,6 +1090,7 @@ impl AppState {
                             self.lyrics.lyrics = None;
                             self.lyrics.error = None;
                             self.lyrics.scroll = 0;
+                            self.lyrics.follow_sync = true;
                         }
                     }
                     _ => {
@@ -906,6 +1099,7 @@ impl AppState {
                         self.lyrics.lyrics = None;
                         self.lyrics.error = None;
                         self.lyrics.scroll = 0;
+                        self.lyrics.follow_sync = true;
                     }
                 }
                 if let (
@@ -1008,15 +1202,30 @@ impl AppState {
         }
     }
 
+    /// Unfiltered row count of whatever the main pane is showing (used to display
+    /// `shown/total` filter match counts).
+    pub fn unfiltered_list_len(&self) -> usize {
+        match self.pane {
+            Pane::Home => self.home_rows.len(),
+            Pane::Playlists if self.open_playlist.is_some() => self.tracks.len(),
+            Pane::Playlists => self.playlists.len(),
+            Pane::Songs => self.tracks.len(),
+            Pane::Albums if self.open_album.is_some() => self.album_tracks.len(),
+            Pane::Albums => self.albums.len(),
+            Pane::Artists if self.open_artist.is_some() => self.artist_tracks.len(),
+            Pane::Artists => self.artists.len(),
+            Pane::Search => self.search_results.len(),
+            Pane::Queue => self.queue.len(),
+            Pane::Downloads => self.downloaded_tracks.len(),
+        }
+    }
+
     /// Covers for exactly the rows in the current scroll window, already sized
     /// through [`row::thumbnail_key`] so a fetch matches what the renderer draws.
     ///
-    /// The event loop calls this each tick and spawns the misses; it must stay a
-    /// cheap read of state. Blank URLs are dropped rather than requested, and
-    /// duplicates are removed in row order so a repeated cover costs one fetch.
+    /// Uses zero-allocation slicing when unfiltered and deduplicates raw URLs
+    /// before rewriting size parameters.
     pub fn visible_row_thumbnails(&self) -> Vec<String> {
-        // Nothing is on screen, so nothing is worth fetching. Navigation floors
-        // the height at 1 before the first frame; the fetch path must not.
         if self.viewport_rows == 0 {
             return Vec::new();
         }
@@ -1030,81 +1239,113 @@ impl AppState {
             return Vec::new();
         }
 
-        // `get` rather than indexing: a pane whose filtered length differs from
-        // `list_len` must fetch nothing rather than panic the UI thread.
-        let urls: Vec<&str> = match self.pane {
-            Pane::Home => self
-                .home_rows
-                .get(start..end)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|row| match row {
-                    HomeRow::Item(item) => item.thumbnail_url.as_deref(),
-                    HomeRow::Heading(_) => None,
-                })
-                .collect(),
-            Pane::Playlists if self.open_playlist.is_some() => self
-                .visible_tracks()
-                .get(start..end)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|t| t.thumbnail_url.as_deref())
-                .collect(),
-            Pane::Playlists => self
-                .visible_playlists()
-                .get(start..end)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|p| p.thumbnail_url.as_deref())
-                .collect(),
-            Pane::Albums if self.open_album.is_some() => self
-                .visible_tracks()
-                .get(start..end)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|t| t.thumbnail_url.as_deref())
-                .collect(),
-            Pane::Albums => self
-                .visible_albums()
-                .get(start..end)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|a| a.thumbnail_url.as_deref())
-                .collect(),
-            Pane::Artists if self.open_artist.is_some() => self
-                .visible_tracks()
-                .get(start..end)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|t| t.thumbnail_url.as_deref())
-                .collect(),
-            Pane::Artists => self
-                .visible_artists()
-                .get(start..end)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|a| a.thumbnail_url.as_deref())
-                .collect(),
-            Pane::Songs | Pane::Search | Pane::Queue | Pane::Downloads => self
-                .visible_tracks()
-                .get(start..end)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|t| t.thumbnail_url.as_deref())
-                .collect(),
-        };
-
-        let mut seen = HashSet::new();
-        let mut covers = Vec::new();
-        for url in urls {
-            if url.trim().is_empty() {
-                continue;
-            }
-            let key = row::thumbnail_key(url);
-            if seen.insert(key.clone()) {
-                covers.push(key);
+        fn push_url<'a>(
+            seen_raw: &mut HashSet<&'a str>,
+            covers: &mut Vec<String>,
+            url: Option<&'a str>,
+        ) {
+            if let Some(u) = url {
+                let trimmed = u.trim();
+                if !trimmed.is_empty() && seen_raw.insert(trimmed) {
+                    covers.push(row::thumbnail_key(trimmed));
+                }
             }
         }
+
+        let mut seen_raw: HashSet<&str> = HashSet::with_capacity(end - start);
+        let mut covers = Vec::with_capacity(end - start);
+
+        let is_track_pane = matches!(
+            self.pane,
+            Pane::Songs | Pane::Search | Pane::Queue | Pane::Downloads
+        ) || (self.pane == Pane::Playlists && self.open_playlist.is_some())
+            || (self.pane == Pane::Albums && self.open_album.is_some())
+            || (self.pane == Pane::Artists && self.open_artist.is_some());
+
+        if self.pane == Pane::Home {
+            for r in self.home_rows.get(start..end).unwrap_or(&[]) {
+                if let HomeRow::Item(item) = r {
+                    push_url(&mut seen_raw, &mut covers, item.thumbnail_url.as_deref());
+                }
+            }
+        } else if is_track_pane {
+            let src = self.unfiltered_tracks();
+            if self.filter.is_empty() {
+                for t in src.get(start..end).unwrap_or(&[]) {
+                    push_url(&mut seen_raw, &mut covers, t.thumbnail_url.as_deref());
+                }
+            } else {
+                let needle_folded = self.folded_filter_needle();
+                for t in src
+                    .iter()
+                    .filter(|t| self.track_matches_filter_folded(t, needle_folded.as_deref()))
+                    .skip(start)
+                    .take(end - start)
+                {
+                    push_url(&mut seen_raw, &mut covers, t.thumbnail_url.as_deref());
+                }
+            }
+        } else if self.pane == Pane::Playlists {
+            if self.filter.is_empty() {
+                for p in self.playlists.get(start..end).unwrap_or(&[]) {
+                    push_url(&mut seen_raw, &mut covers, p.thumbnail_url.as_deref());
+                }
+            } else {
+                let needle_folded = self.folded_filter_needle();
+                for p in self
+                    .playlists
+                    .iter()
+                    .filter(|p| {
+                        contains_ignore_case_folded(
+                            &p.title,
+                            &self.filter,
+                            needle_folded.as_deref(),
+                        )
+                    })
+                    .skip(start)
+                    .take(end - start)
+                {
+                    push_url(&mut seen_raw, &mut covers, p.thumbnail_url.as_deref());
+                }
+            }
+        } else if self.pane == Pane::Albums {
+            if self.filter.is_empty() {
+                for a in self.albums.get(start..end).unwrap_or(&[]) {
+                    push_url(&mut seen_raw, &mut covers, a.thumbnail_url.as_deref());
+                }
+            } else {
+                let needle_folded = self.folded_filter_needle();
+                for a in self
+                    .albums
+                    .iter()
+                    .filter(|a| self.album_matches_folded(a, needle_folded.as_deref()))
+                    .skip(start)
+                    .take(end - start)
+                {
+                    push_url(&mut seen_raw, &mut covers, a.thumbnail_url.as_deref());
+                }
+            }
+        } else if self.pane == Pane::Artists {
+            if self.filter.is_empty() {
+                for a in self.artists.get(start..end).unwrap_or(&[]) {
+                    push_url(&mut seen_raw, &mut covers, a.thumbnail_url.as_deref());
+                }
+            } else {
+                let needle_folded = self.folded_filter_needle();
+                for a in self
+                    .artists
+                    .iter()
+                    .filter(|a| {
+                        contains_ignore_case_folded(&a.name, &self.filter, needle_folded.as_deref())
+                    })
+                    .skip(start)
+                    .take(end - start)
+                {
+                    push_url(&mut seen_raw, &mut covers, a.thumbnail_url.as_deref());
+                }
+            }
+        }
+
         covers
     }
 
@@ -1292,32 +1533,6 @@ impl AppState {
         false
     }
 
-    /// Whether the current pane has at least one visible row. Stops at the first.
-    /// Test-only now that the column header it fed is gone.
-    #[cfg(test)]
-    fn has_any_row(&self) -> bool {
-        match self.pane {
-            Pane::Home => !self.home_rows.is_empty(),
-            Pane::Search => !self.search_results.is_empty(),
-            Pane::Playlists if self.open_playlist.is_some() => self.any_track_visible(),
-            Pane::Albums if self.open_album.is_some() => self.any_track_visible(),
-            Pane::Artists if self.open_artist.is_some() => self.any_track_visible(),
-            Pane::Songs | Pane::Queue | Pane::Downloads => self.any_track_visible(),
-            Pane::Playlists => self.playlists.iter().any(|p| self.matches_filter(&p.title)),
-            Pane::Albums => self.albums.iter().any(|a| self.album_matches(a)),
-            Pane::Artists => self.artists.iter().any(|a| self.matches_filter(&a.name)),
-        }
-    }
-
-    #[cfg(test)]
-    fn any_track_visible(&self) -> bool {
-        let source = self.unfiltered_tracks();
-        if self.filter.is_empty() {
-            return !source.is_empty();
-        }
-        source.iter().any(|t| self.track_matches_filter(t))
-    }
-
     /// Whether a query row is drawn; Artists uses it only for online search.
     pub fn search_row_visible(&self) -> bool {
         match self.pane {
@@ -1329,14 +1544,17 @@ impl AppState {
         }
     }
 
-    /// Does this text survive the filter? Case-insensitive substring. The render
-    /// path calls this three or more times per track, per frame, while the user
-    /// types, so it must not allocate the way the two-String version did.
+    fn folded_filter_needle(&self) -> Option<String> {
+        (!self.filter.is_empty() && !self.filter.is_ascii()).then(|| self.filter.to_lowercase())
+    }
+
+    /// Does this text survive the filter? Case-insensitive substring.
     fn matches_filter(&self, text: &str) -> bool {
         if self.filter.is_empty() {
             return true;
         }
-        contains_ignore_case(text, &self.filter)
+        let folded = self.folded_filter_needle();
+        contains_ignore_case_folded(text, &self.filter, folded.as_deref())
     }
 
     /// Count filtered tracks without cloning the list on every frame.
@@ -1345,34 +1563,57 @@ impl AppState {
         if self.filter.is_empty() {
             return source.len();
         }
+        let folded = self.folded_filter_needle();
         source
             .iter()
-            .filter(|t| self.track_matches_filter(t))
+            .filter(|t| self.track_matches_filter_folded(t, folded.as_deref()))
             .count()
+    }
+
+    fn track_matches_filter_folded(&self, t: &Track, folded_needle: Option<&str>) -> bool {
+        contains_ignore_case_folded(&t.title, &self.filter, folded_needle)
+            || t.artists
+                .iter()
+                .any(|a| contains_ignore_case_folded(a, &self.filter, folded_needle))
+            || t.album
+                .as_deref()
+                .is_some_and(|a| contains_ignore_case_folded(a, &self.filter, folded_needle))
     }
 
     /// Does this track survive the filter? Title, artist, or album.
     fn track_matches_filter(&self, t: &Track) -> bool {
-        self.matches_filter(&t.title)
-            || t.artists.iter().any(|a| self.matches_filter(a))
-            || t.album.as_deref().is_some_and(|a| self.matches_filter(a))
+        let folded = self.folded_filter_needle();
+        self.track_matches_filter_folded(t, folded.as_deref())
     }
 
-    /// Visible tracks, borrowed: the render path calls this every frame and uses
-    /// only the ~20 rows in the viewport.
+    /// Zero-allocation O(1) track lookup when unfiltered, or filtered `nth`.
+    pub fn visible_track_at(&self, idx: usize) -> Option<&Track> {
+        let source = self.unfiltered_tracks();
+        if self.filter.is_empty() {
+            return source.get(idx);
+        }
+        let folded = self.folded_filter_needle();
+        source
+            .iter()
+            .filter(|t| self.track_matches_filter_folded(t, folded.as_deref()))
+            .nth(idx)
+    }
+
+    /// Visible tracks, borrowed: the render path calls this when filtering.
     pub fn visible_tracks(&self) -> Vec<&Track> {
         let source = self.unfiltered_tracks();
         if self.filter.is_empty() {
             return source.iter().collect();
         }
+        let folded = self.folded_filter_needle();
         source
             .iter()
-            .filter(|t| self.track_matches_filter(t))
+            .filter(|t| self.track_matches_filter_folded(t, folded.as_deref()))
             .collect()
     }
 
     /// Which track list this pane draws from, before filtering.
-    fn unfiltered_tracks(&self) -> &[Track] {
+    pub fn unfiltered_tracks(&self) -> &[Track] {
         match self.pane {
             Pane::Artists if self.open_artist.is_some() => &self.artist_tracks,
             Pane::Albums if self.open_album.is_some() => &self.album_tracks,
@@ -1387,9 +1628,10 @@ impl AppState {
         if self.filter.is_empty() {
             return self.playlists.len();
         }
+        let folded = self.folded_filter_needle();
         self.playlists
             .iter()
-            .filter(|p| self.matches_filter(&p.title))
+            .filter(|p| contains_ignore_case_folded(&p.title, &self.filter, folded.as_deref()))
             .count()
     }
 
@@ -1397,52 +1639,106 @@ impl AppState {
         if self.filter.is_empty() {
             return self.albums.len();
         }
-        self.albums.iter().filter(|a| self.album_matches(a)).count()
+        let folded = self.folded_filter_needle();
+        self.albums
+            .iter()
+            .filter(|a| self.album_matches_folded(a, folded.as_deref()))
+            .count()
     }
 
     fn visible_artist_count(&self) -> usize {
         if self.filter.is_empty() {
             return self.artists.len();
         }
+        let folded = self.folded_filter_needle();
         self.artists
             .iter()
-            .filter(|a| self.matches_filter(&a.name))
+            .filter(|a| contains_ignore_case_folded(&a.name, &self.filter, folded.as_deref()))
             .count()
     }
 
+    fn album_matches_folded(&self, a: &Album, folded_needle: Option<&str>) -> bool {
+        contains_ignore_case_folded(&a.title, &self.filter, folded_needle)
+            || a.artists
+                .iter()
+                .any(|x| contains_ignore_case_folded(x, &self.filter, folded_needle))
+    }
+
     fn album_matches(&self, a: &Album) -> bool {
-        self.matches_filter(&a.title) || a.artists.iter().any(|x| self.matches_filter(x))
+        let folded = self.folded_filter_needle();
+        self.album_matches_folded(a, folded.as_deref())
     }
 
     pub fn visible_playlists(&self) -> Vec<&Playlist> {
+        if self.filter.is_empty() {
+            return self.playlists.iter().collect();
+        }
+        let folded = self.folded_filter_needle();
         self.playlists
             .iter()
-            .filter(|p| self.matches_filter(&p.title))
+            .filter(|p| contains_ignore_case_folded(&p.title, &self.filter, folded.as_deref()))
             .collect()
     }
 
     pub fn visible_albums(&self) -> Vec<&Album> {
+        if self.filter.is_empty() {
+            return self.albums.iter().collect();
+        }
+        let folded = self.folded_filter_needle();
         self.albums
             .iter()
-            .filter(|a| self.album_matches(a))
+            .filter(|a| self.album_matches_folded(a, folded.as_deref()))
             .collect()
     }
 
     pub fn visible_artists(&self) -> Vec<&Artist> {
+        if self.filter.is_empty() {
+            return self.artists.iter().collect();
+        }
+        let folded = self.folded_filter_needle();
         self.artists
             .iter()
-            .filter(|a| self.matches_filter(&a.name))
+            .filter(|a| contains_ignore_case_folded(&a.name, &self.filter, folded.as_deref()))
             .collect()
+    }
+
+    pub fn visible_playlist_at(&self, idx: usize) -> Option<&Playlist> {
+        if self.filter.is_empty() {
+            return self.playlists.get(idx);
+        }
+        let folded = self.folded_filter_needle();
+        self.playlists
+            .iter()
+            .filter(|p| contains_ignore_case_folded(&p.title, &self.filter, folded.as_deref()))
+            .nth(idx)
+    }
+
+    pub fn visible_album_at(&self, idx: usize) -> Option<&Album> {
+        if self.filter.is_empty() {
+            return self.albums.get(idx);
+        }
+        let folded = self.folded_filter_needle();
+        self.albums
+            .iter()
+            .filter(|a| self.album_matches_folded(a, folded.as_deref()))
+            .nth(idx)
+    }
+
+    pub fn visible_artist_at(&self, idx: usize) -> Option<&Artist> {
+        if self.filter.is_empty() {
+            return self.artists.get(idx);
+        }
+        let folded = self.folded_filter_needle();
+        self.artists
+            .iter()
+            .filter(|a| contains_ignore_case_folded(&a.name, &self.filter, folded.as_deref()))
+            .nth(idx)
     }
 
     /// The artist under the cursor, when the Artists pane is showing the list.
     pub fn selected_artist(&self) -> Option<Artist> {
         (self.pane == Pane::Artists && self.open_artist.is_none())
-            .then(|| {
-                self.visible_artists()
-                    .get(self.selected)
-                    .map(|a| (*a).clone())
-            })
+            .then(|| self.visible_artist_at(self.selected).cloned())
             .flatten()
     }
 
@@ -1486,11 +1782,7 @@ impl AppState {
     /// The album under the cursor, when the Albums pane is showing the list.
     pub fn selected_album(&self) -> Option<Album> {
         (self.pane == Pane::Albums && self.open_album.is_none())
-            .then(|| {
-                self.visible_albums()
-                    .get(self.selected)
-                    .map(|a| (*a).clone())
-            })
+            .then(|| self.visible_album_at(self.selected).cloned())
             .flatten()
     }
 
@@ -1502,6 +1794,9 @@ impl AppState {
         }
         let opened = self.open_album.take().map(|(id, _)| id);
         self.album_tracks.clear();
+        if self.album_tracks.capacity() > 128 {
+            self.album_tracks.shrink_to_fit();
+        }
         self.selected = opened
             .as_ref()
             .and_then(|id| self.visible_albums().iter().position(|a| &a.id == id))
@@ -1517,6 +1812,9 @@ impl AppState {
         }
         let opened = self.open_artist.take().map(|(id, _)| id);
         self.artist_tracks.clear();
+        if self.artist_tracks.capacity() > 128 {
+            self.artist_tracks.shrink_to_fit();
+        }
         self.selected = opened
             .as_ref()
             .and_then(|id| self.visible_artists().iter().position(|a| &a.id == id))
@@ -1577,8 +1875,13 @@ impl AppState {
         self.scroll_offset = self.selected.saturating_sub(height / 2).min(max_start);
     }
 
-    /// Select and reveal the playing row without changing playback.
+    /// Select and reveal the playing row without changing playback, and re-sync
+    /// docked lyrics if manually scrolled.
     pub fn focus_current(&mut self) {
+        let resynced_lyrics = self.lyrics.visible && !self.lyrics.follow_sync;
+        if resynced_lyrics {
+            self.lyrics.follow_sync = true;
+        }
         let track_pane = matches!(
             self.pane,
             Pane::Songs | Pane::Search | Pane::Queue | Pane::Downloads
@@ -1598,10 +1901,20 @@ impl AppState {
                 .iter()
                 .position(|t| t.video_id == playing.video_id)
         };
-        let Some(target) = target else { return };
+        let Some(target) = target else {
+            if !resynced_lyrics && self.now_playing.is_some() {
+                self.push_toast(
+                    ToastKind::Info,
+                    "Playing track is not in this list",
+                    self.elapsed_ms,
+                );
+            }
+            return;
+        };
 
         let visible = self.visible_index_of_unfiltered(target).or_else(|| {
             self.filter.clear();
+            self.filter_cursor = None;
             self.visible_index_of_unfiltered(target)
         });
         if let Some(row) = visible {
@@ -1686,6 +1999,9 @@ impl AppState {
         self.marked.clear();
         self.visual_anchor = None;
         self.marks_before_visual.clear();
+        if self.marks_before_visual.capacity() > 128 {
+            self.marks_before_visual.shrink_to_fit();
+        }
     }
 
     /// Ensure `selected` and `scroll_offset` remain within the bounds of the
@@ -1765,20 +2081,31 @@ impl AppState {
         // The filter narrows one pane's rows. Carrying it across would hide
         // rows in the new pane for a reason the user cannot see.
         self.filter.clear();
+        self.filter_cursor = None;
         self.scroll_offset = 0;
         self.clear_marks();
     }
 
     pub fn push_toast(&mut self, kind: ToastKind, text: &str, now_ms: u64) {
+        const MAX_TOASTS: usize = 16;
+        let clean = if text.contains(['\n', '\r', '\t']) {
+            text.replace(['\n', '\r', '\t'], " ")
+        } else {
+            text.to_owned()
+        };
         // A mode switch only describes the current state. Repeated messages
         // refresh their timer without hiding distinct failures.
         self.toasts
-            .retain(|old| old.kind != kind || (kind != ToastKind::Info && old.text != text));
+            .retain(|old| old.kind != kind || (kind != ToastKind::Info && old.text != clean));
         self.toasts.push(Toast {
             kind,
-            text: text.to_owned(),
+            text: clean,
             born_ms: now_ms,
         });
+        if self.toasts.len() > MAX_TOASTS {
+            let drop_n = self.toasts.len() - MAX_TOASTS;
+            self.toasts.drain(..drop_n);
+        }
     }
 
     pub fn expire_toasts(&mut self, now_ms: u64) {
@@ -1881,51 +2208,7 @@ impl AppState {
 
     /// Caret clamped to a valid char boundary after external query changes.
     fn clamped_cursor(&self) -> usize {
-        let mut at = self.search_cursor.min(self.search_query.len());
-        while at > 0 && !self.search_query.is_char_boundary(at) {
-            at -= 1;
-        }
-        at
-    }
-
-    /// Visible video ids in display order, matching `selected_track`'s panes.
-    /// Deliberately not via `track_rows`: that clones each `Track`, and visual
-    /// mode calls this on every cursor move.
-    fn row_ids(&self) -> Vec<VideoId> {
-        match self.pane {
-            Pane::Home => self
-                .home_rows
-                .iter()
-                .filter_map(|r| match r {
-                    HomeRow::Item(i) => match &i.target {
-                        HomeTarget::Track(v) => Some(v.clone()),
-                        _ => None,
-                    },
-                    HomeRow::Heading(_) => None,
-                })
-                .collect(),
-            Pane::Search | Pane::Queue | Pane::Songs | Pane::Downloads => self
-                .visible_tracks()
-                .iter()
-                .map(|t| t.video_id.clone())
-                .collect(),
-            Pane::Playlists if self.open_playlist.is_some() => self
-                .visible_tracks()
-                .iter()
-                .map(|t| t.video_id.clone())
-                .collect(),
-            Pane::Albums if self.open_album.is_some() => self
-                .visible_tracks()
-                .iter()
-                .map(|t| t.video_id.clone())
-                .collect(),
-            Pane::Artists if self.open_artist.is_some() => self
-                .visible_tracks()
-                .iter()
-                .map(|t| t.video_id.clone())
-                .collect(),
-            Pane::Playlists | Pane::Albums | Pane::Artists => Vec::new(),
-        }
+        crate::util::text::clamp_char_boundary(&self.search_query, self.search_cursor)
     }
 
     /// Visible track rows, shared by selection and bulk actions.
@@ -1973,21 +2256,14 @@ impl AppState {
         }
     }
 
-    /// Return the tracks for a playlist. If the playlist is currently open, or
-    /// if tracks are loaded in state, returns them; otherwise empty.
-    pub fn tracks_for_playlist(&self, id: &PlaylistId) -> Vec<Track> {
-        if self.open_playlist.as_ref() == Some(id) || self.open_playlist.is_none() {
-            self.tracks.clone()
-        } else {
-            Vec::new()
-        }
-    }
-
     /// Toggle an anchored range; closing keeps marks, while Esc restores them.
     pub fn toggle_visual(&mut self) {
         if self.visual_anchor.is_some() {
             self.visual_anchor = None;
             self.marks_before_visual.clear();
+            if self.marks_before_visual.capacity() > 128 {
+                self.marks_before_visual.shrink_to_fit();
+            }
             return;
         }
         // Nothing to anchor to on an empty list, and an anchor into a list with
@@ -2009,7 +2285,8 @@ impl AppState {
         }
     }
 
-    /// Recompute the range so walking back unmarks overshot rows.
+    /// Recompute the range so walking back unmarks overshot rows — slicing only
+    /// `lo..=hi` rather than cloning every `VideoId` in the pane on every step.
     pub fn refresh_visual_marks(&mut self) {
         let Some(anchor) = self.visual_anchor else {
             return;
@@ -2035,17 +2312,43 @@ impl AppState {
             return;
         }
 
-        let rows = self.row_ids();
-        if rows.is_empty() {
+        let is_track_pane = matches!(
+            self.pane,
+            Pane::Search | Pane::Queue | Pane::Songs | Pane::Downloads
+        ) || (self.pane == Pane::Playlists && self.open_playlist.is_some())
+            || (self.pane == Pane::Albums && self.open_album.is_some())
+            || (self.pane == Pane::Artists && self.open_artist.is_some());
+        if !is_track_pane {
             return;
         }
-        // Clamped: a refresh can land after the list shrank under the anchor.
-        let last = rows.len() - 1;
+
+        let total = self.visible_track_count();
+        if total == 0 {
+            return;
+        }
+        let last = total - 1;
         let a = anchor.min(last);
         let b = self.selected.min(last);
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        self.marked = self.marks_before_visual.clone();
-        self.marked.extend(rows[lo..=hi].iter().cloned());
+
+        let mut next_marks = self.marks_before_visual.clone();
+        let src = self.unfiltered_tracks();
+        if self.filter.is_empty() {
+            for t in &src[lo..=hi] {
+                next_marks.insert(t.video_id.clone());
+            }
+        } else {
+            let folded = self.folded_filter_needle();
+            for t in src
+                .iter()
+                .filter(|t| self.track_matches_filter_folded(t, folded.as_deref()))
+                .skip(lo)
+                .take(hi - lo + 1)
+            {
+                next_marks.insert(t.video_id.clone());
+            }
+        }
+        self.marked = next_marks;
     }
 
     /// True while a range selection is being made — the status line says so.
@@ -2055,7 +2358,7 @@ impl AppState {
 
     /// Mark or unmark the selected track for a bulk action (FR-C4).
     pub fn toggle_mark(&mut self) {
-        let Some(id) = self.selected_track().map(|t| t.video_id.clone()) else {
+        let Some(id) = self.selected_track().map(|t| t.video_id) else {
             return;
         };
         if !self.marked.remove(&id) {
@@ -2072,39 +2375,26 @@ impl AppState {
                 HomeTarget::Track(_) => self.home_track_at(self.selected),
                 _ => None,
             },
-            Pane::Search | Pane::Queue | Pane::Songs | Pane::Downloads => self
-                .visible_tracks()
-                .get(self.selected)
-                .map(|t| (*t).clone()),
+            Pane::Search | Pane::Queue | Pane::Songs | Pane::Downloads => {
+                self.visible_track_at(self.selected).cloned()
+            }
             // Only an open playlist shows tracks; the list of playlists does not.
             Pane::Playlists => self
                 .open_playlist
                 .is_some()
-                .then(|| {
-                    self.visible_tracks()
-                        .get(self.selected)
-                        .map(|t| (*t).clone())
-                })
+                .then(|| self.visible_track_at(self.selected).cloned())
                 .flatten(),
             // Likewise an open artist.
             Pane::Artists => self
                 .open_artist
                 .is_some()
-                .then(|| {
-                    self.visible_tracks()
-                        .get(self.selected)
-                        .map(|t| (*t).clone())
-                })
+                .then(|| self.visible_track_at(self.selected).cloned())
                 .flatten(),
             // Likewise an open album; the album list itself holds no tracks.
             Pane::Albums => self
                 .open_album
                 .is_some()
-                .then(|| {
-                    self.visible_tracks()
-                        .get(self.selected)
-                        .map(|t| (*t).clone())
-                })
+                .then(|| self.visible_track_at(self.selected).cloned())
                 .flatten(),
         }
     }
@@ -2135,18 +2425,25 @@ impl AppState {
 
     pub fn selected_playlist(&self) -> Option<Playlist> {
         (self.pane == Pane::Playlists && self.open_playlist.is_none())
-            .then(|| {
-                self.visible_playlists()
-                    .get(self.selected)
-                    .map(|p| (*p).clone())
-            })
+            .then(|| self.visible_playlist_at(self.selected).cloned())
             .flatten()
     }
 }
 
-/// Case-insensitive substring test with a zero-allocation ASCII fast path.
-/// Falls back to full Unicode lowercase folding for non-ASCII titles (ẛ, İ, etc.).
-fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+fn clamp_opt_cursor(s: &str, cursor: Option<usize>) -> usize {
+    match cursor {
+        Some(c) => crate::util::text::clamp_char_boundary(s, c),
+        None => s.len(),
+    }
+}
+
+/// Case-insensitive substring test with a zero-allocation ASCII fast path and
+/// optional pre-folded needle for Unicode text.
+fn contains_ignore_case_folded(
+    haystack: &str,
+    needle: &str,
+    pre_folded_needle: Option<&str>,
+) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -2158,12 +2455,11 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
         }
         return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
     }
-    let hay: Vec<char> = haystack.chars().flat_map(char::to_lowercase).collect();
-    let ndl: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-    if ndl.len() > hay.len() {
-        return false;
+    let hay = haystack.to_lowercase();
+    match pre_folded_needle {
+        Some(ndl) => hay.contains(ndl),
+        None => hay.contains(&needle.to_lowercase()),
     }
-    hay.windows(ndl.len()).any(|w| w == ndl.as_slice())
 }
 
 #[cfg(test)]
@@ -4319,45 +4615,6 @@ mod tests {
     }
 
     #[test]
-    fn has_any_row_agrees_with_list_len_being_nonzero() {
-        // Two ways of asking the same question; a divergence would draw the
-        // column header over an empty list or hide it over a full one.
-        let mut s = AppState::default();
-        for pane in ytm_tui_panes() {
-            s.pane = pane;
-            assert_eq!(
-                s.has_any_row(),
-                s.list_len() > 0,
-                "empty state disagrees in {pane:?}"
-            );
-        }
-        s.tracks = vec![Track {
-            artists: Vec::new(),
-            ..Track::stub("v1", "gamma")
-        }];
-        for pane in ytm_tui_panes() {
-            s.pane = pane;
-            assert_eq!(
-                s.has_any_row(),
-                s.list_len() > 0,
-                "one-track state disagrees in {pane:?}"
-            );
-            s.filter = "zzz".to_owned();
-            assert_eq!(
-                s.has_any_row(),
-                s.list_len() > 0,
-                "filtered-to-nothing disagrees in {pane:?}"
-            );
-            s.filter = String::new();
-        }
-    }
-
-    /// Every pane, so a new one cannot be added without this test noticing.
-    fn ytm_tui_panes() -> Vec<Pane> {
-        PANE_ORDER.to_vec()
-    }
-
-    #[test]
     fn opening_an_artist_does_not_clobber_the_library_songs() {
         // artist_tracks is a separate field for exactly this reason: reusing
         // `tracks` would lose the Fav pane's rows and make list_len disagree
@@ -4814,7 +5071,7 @@ mod tests {
 
         assert_eq!(
             s.visible_row_thumbnails(),
-            vec!["https://example.com/a.jpg=w96-h96-l90-rj"]
+            vec!["https://example.com/a.jpg=w64-h64-l90-rj"]
         );
     }
 

@@ -5,8 +5,9 @@ use crate::mpris;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::collections::{HashMap, HashSet};
 use std::io::Stdout;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use ytm_core::MusicSource;
 use ytm_player::player::{Player, PlayerCommand};
 use ytm_tui::{
@@ -18,20 +19,14 @@ use ytm_tui::{
     theme::Theme,
 };
 
-/// Shared pooled HTTP client for cover art and LRCLIB lyrics requests so every
-/// cover fetch reuses TLS sessions and HTTP/2 connections instead of spinning up
-/// a fresh client per thumbnail.
+/// Shared pooled HTTP client fallback for unit tests that call `fetch_art`
+/// directly without going through `main.rs`.
+#[cfg(test)]
 fn shared_http_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
-                .use_rustls_tls()
-                .connect_timeout(std::time::Duration::from_secs(8))
-                .timeout(std::time::Duration::from_secs(15))
-                .pool_max_idle_per_host(8)
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
+            ytm_core::ytmusic::build_reqwest_client().unwrap_or_else(|_| reqwest::Client::new())
         })
         .clone()
 }
@@ -41,6 +36,13 @@ fn shared_http_client() -> reqwest::Client {
 fn download_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(2)))
+}
+
+/// Limit concurrent cover art network+decode tasks so fast scrolling never
+/// saturates the blocking pool or memory with dozens of in-flight bitmaps.
+fn art_fetch_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
 }
 
 /// Static and runtime options handed to [`run`].
@@ -57,6 +59,12 @@ pub struct RunOptions {
     pub auto_reload_theme: bool,
     pub storage: Option<ytm_player::storage::AudioStorageManager>,
     pub cookie_file: Option<std::path::PathBuf>,
+    pub http_client: reqwest::Client,
+    pub state_path: Option<std::path::PathBuf>,
+    pub initial_saved_volume: Option<u8>,
+    pub seek_step_atomic: Arc<AtomicI64>,
+    pub mpris_rx: Option<oneshot::Receiver<Option<mpris::MediaHandle>>>,
+    pub auth_config: crate::config::AuthConfig,
 }
 
 /// What a config reload produced. Rebuilt together: a `[keys]` change, a
@@ -75,6 +83,9 @@ pub struct ReloadedConfig {
     pub normalize: bool,
     pub gapless: bool,
     pub autoplay: bool,
+    pub tick_ms: u64,
+    pub mouse: bool,
+    pub auth: crate::config::AuthConfig,
 }
 
 /// Split an editor command line respecting single and double quotes, so Windows
@@ -127,12 +138,15 @@ pub fn edit_config_in_editor(
     };
 
     // Written on demand so the editor always opens on something real, and the
-    // user gets the documented defaults rather than an empty buffer.
+    // user gets the documented defaults rather than an empty buffer. Existing
+    // configs are silently topped up with newly documented keys before editing.
     if !path.exists() {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(path, crate::config::EXAMPLE_TOML)?;
+    } else {
+        let _ = crate::top_up_silent(path);
     }
     let before = std::fs::read_to_string(path).unwrap_or_default();
 
@@ -207,6 +221,9 @@ pub fn reload_config(text: &str) -> color_eyre::Result<ReloadedConfig> {
         normalize: cfg.playback.normalize,
         gapless: cfg.playback.gapless,
         autoplay: cfg.playback.autoplay,
+        tick_ms: cfg.ui.tick_ms,
+        mouse: cfg.ui.mouse,
+        auth: cfg.auth,
     })
 }
 
@@ -283,7 +300,10 @@ fn source_ready(state: &mut AppState, authenticated: bool) {
     state.home_rows.clear();
     state.open_playlist = None;
     state.pane = Pane::Search;
-    state.sidebar_selected = 5;
+    state.sidebar_selected = ytm_tui::app::PANE_ORDER
+        .iter()
+        .position(|&p| p == Pane::Search)
+        .unwrap_or(5);
     state.focus = Focus::SearchInput;
     state.push_toast(ToastKind::Info, GUEST_NOTICE, state.elapsed_ms);
 }
@@ -330,6 +350,147 @@ fn pending_source_notice(state: &mut AppState) {
     state.push_toast(ToastKind::Info, message, state.elapsed_ms);
 }
 
+fn enqueue_collection_toast(title: &str, count: usize, play_next: bool) -> String {
+    let where_to = if play_next {
+        "playing next"
+    } else {
+        "added to queue"
+    };
+    match count {
+        1 => format!("{where_to}: {title} (1 track)"),
+        n => format!("{where_to}: {title} ({n} tracks)"),
+    }
+}
+
+/// Promote a cached audio file into the permanent downloads folder atomically
+/// so already-streamed tracks download instantly without re-invoking `yt-dlp`.
+fn promote_cached_audio_to_download(
+    storage: &ytm_player::storage::AudioStorageManager,
+    video_id: &ytm_core::VideoId,
+) -> Option<std::path::PathBuf> {
+    let cached = storage.find_cached_audio(video_id)?;
+    let stem = ytm_player::storage::safe_file_stem(video_id)?;
+    let ext = cached
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("opus");
+    let dir = storage.download_dir();
+    std::fs::create_dir_all(dir).ok()?;
+    let dest = dir.join(format!("{stem}.{ext}"));
+    let tmp = dir.join(format!("{stem}.{}.promote.tmp", std::process::id()));
+    if std::fs::copy(&cached, &tmp).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    let renamed = match std::fs::rename(&tmp, &dest) {
+        Ok(()) => true,
+        Err(_) => {
+            #[cfg(windows)]
+            {
+                let _ = std::fs::remove_file(&dest);
+                std::fs::rename(&tmp, &dest).is_ok()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        }
+    };
+    if renamed {
+        Some(dest)
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        None
+    }
+}
+
+/// Download a batch of tracks concurrently (capped by `download_semaphore()`),
+/// skipping duplicates/already-downloaded tracks and promoting stream-cached
+/// files before falling back to `yt-dlp`.
+fn spawn_download_batch(
+    tracks: Vec<ytm_core::Track>,
+    storage: ytm_player::storage::AudioStorageManager,
+    cookie: Option<std::path::PathBuf>,
+    tx: mpsc::UnboundedSender<AppEvent>,
+    writer: Option<std::sync::mpsc::Sender<CacheWork>>,
+    already_downloaded: HashSet<ytm_core::VideoId>,
+) {
+    let mut seen = already_downloaded;
+    let unique: Vec<ytm_core::Track> = tracks
+        .into_iter()
+        .filter(|t| seen.insert(t.video_id.clone()))
+        .collect();
+    let total = unique.len();
+    if total == 0 {
+        return;
+    }
+    let done = Arc::new(AtomicUsize::new(0));
+    let sem = Arc::clone(download_semaphore());
+    for track in unique {
+        let storage = storage.clone();
+        let cookie = cookie.clone();
+        let tx = tx.clone();
+        let writer = writer.clone();
+        let sem = Arc::clone(&sem);
+        let done = Arc::clone(&done);
+        tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                let res = match promote_cached_audio_to_download(&storage, &track.video_id) {
+                    Some(path) => Ok(path),
+                    None => {
+                        let dest_hint = storage
+                            .download_dir()
+                            .join(format!("{}.opus", track.video_id.as_str()));
+                        storage.download_track_sync(&track.video_id, &dest_hint, cookie.as_deref())
+                    }
+                };
+                let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                match res {
+                    Ok(saved_path) => {
+                        let file_size = saved_path.metadata().map(|m| m.len()).unwrap_or(0);
+                        let dt = ytm_core::DownloadedTrack {
+                            video_id: track.video_id.clone(),
+                            title: track.title.clone(),
+                            artists: track.artists.clone(),
+                            album: track.album.clone(),
+                            duration_secs: track.duration.as_secs(),
+                            thumbnail_url: track.thumbnail_url.clone(),
+                            file_path: saved_path.to_string_lossy().into_owned(),
+                            file_size_bytes: file_size,
+                            downloaded_at: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                        };
+                        if let Some(w) = &writer {
+                            let _ = w.send(CacheWork::SaveDownloaded(dt));
+                        }
+                        if total > 1 {
+                            tracing::info!(
+                                done = finished,
+                                total,
+                                title = %track.title,
+                                "batch download progress"
+                            );
+                        }
+                        let _ = tx.send(AppEvent::DownloadedTrackSaved(track));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::DownloadFailed(format!(
+                            "Download failed ({finished}/{total}) for \"{}\": {}",
+                            track.title, e
+                        )));
+                    }
+                }
+            })
+            .await;
+        });
+    }
+}
+
 /// Start background work, declining with a toast if the source is not built yet
 /// — replaying it later would fire a request the user moved on from. Opening a
 /// playlist shows its cached rows first; nothing read them back before.
@@ -348,7 +509,10 @@ fn try_spawn(
         if let Some(cache) = cache {
             match cache.get_downloaded_tracks() {
                 Ok(v) => {
-                    let tracks = v.into_iter().map(|dt| dt.to_track()).collect();
+                    let tracks = v
+                        .into_iter()
+                        .map(ytm_core::DownloadedTrack::into_track)
+                        .collect();
                     let _ = tx.send(AppEvent::DownloadedTracksLoaded(tracks));
                 }
                 Err(e) => {
@@ -363,56 +527,14 @@ fn try_spawn(
     }
     if let Task::Download(tracks) = task {
         if let Some(storage) = storage.cloned() {
-            let cookie = cookie_file.map(|p| p.to_path_buf());
-            let tx = tx.clone();
-            let writer = cache_writer.cloned();
-            let sem = Arc::clone(download_semaphore());
-            tokio::spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return;
-                };
-                let _ = tokio::task::spawn_blocking(move || {
-                    for track in tracks {
-                        let dest_hint = storage
-                            .download_dir()
-                            .join(format!("{}.opus", track.video_id.as_str()));
-                        match storage.download_track_sync(
-                            &track.video_id,
-                            &dest_hint,
-                            cookie.as_deref(),
-                        ) {
-                            Ok(saved_path) => {
-                                let file_size = saved_path.metadata().map(|m| m.len()).unwrap_or(0);
-                                let dt = ytm_core::DownloadedTrack {
-                                    video_id: track.video_id.clone(),
-                                    title: track.title.clone(),
-                                    artists: track.artists.clone(),
-                                    album: track.album.clone(),
-                                    duration_secs: track.duration.as_secs(),
-                                    thumbnail_url: track.thumbnail_url.clone(),
-                                    file_path: saved_path.to_string_lossy().into_owned(),
-                                    file_size_bytes: file_size,
-                                    downloaded_at: std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_secs())
-                                        .unwrap_or(0),
-                                };
-                                if let Some(w) = &writer {
-                                    let _ = w.send(CacheWork::SaveDownloaded(dt));
-                                }
-                                let _ = tx.send(AppEvent::DownloadedTrackSaved(track));
-                            }
-                            Err(e) => {
-                                let _ = tx.send(AppEvent::DownloadFailed(format!(
-                                    "Download failed for \"{}\": {}",
-                                    track.title, e
-                                )));
-                            }
-                        }
-                    }
-                })
-                .await;
-            });
+            spawn_download_batch(
+                tracks,
+                storage,
+                cookie_file.map(std::path::Path::to_path_buf),
+                tx.clone(),
+                cache_writer.cloned(),
+                state.downloaded_ids.clone(),
+            );
         } else {
             state.push_toast(
                 ToastKind::Error,
@@ -422,31 +544,106 @@ fn try_spawn(
         }
         return;
     }
+    if let Task::DownloadPlaylist { id, title } = task {
+        let Some(storage) = storage.cloned() else {
+            state.push_toast(
+                ToastKind::Error,
+                "Download failed: storage not configured",
+                state.elapsed_ms,
+            );
+            return;
+        };
+        let already = state.downloaded_ids.clone();
+        if let Some(cache) = cache
+            && let Ok(tracks) = cache.load_playlist_tracks(&id)
+            && !tracks.is_empty()
+        {
+            spawn_download_batch(
+                tracks,
+                storage,
+                cookie_file.map(std::path::Path::to_path_buf),
+                tx.clone(),
+                cache_writer.cloned(),
+                already,
+            );
+            return;
+        }
+        let Some(src) = source.clone() else {
+            pending_source_notice(state);
+            return;
+        };
+        let tx = tx.clone();
+        let writer = cache_writer.cloned();
+        let cookie = cookie_file.map(std::path::Path::to_path_buf);
+        tokio::spawn(async move {
+            match src.playlist_tracks(id.clone()).await {
+                Ok(tracks) if !tracks.is_empty() => {
+                    if let Some(w) = &writer {
+                        let _ = w.send(CacheWork::PlaylistTracks {
+                            id,
+                            tracks: tracks.clone(),
+                        });
+                    }
+                    spawn_download_batch(tracks, storage, cookie, tx, writer, already);
+                }
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::DownloadFailed(format!(
+                        "playlist \"{title}\" is empty"
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::DownloadFailed(format!(
+                        "could not load playlist \"{title}\": {e}"
+                    )));
+                }
+            }
+        });
+        return;
+    }
+    if let Task::DownloadAlbum { id, title } = task {
+        let Some(storage) = storage.cloned() else {
+            state.push_toast(
+                ToastKind::Error,
+                "Download failed: storage not configured",
+                state.elapsed_ms,
+            );
+            return;
+        };
+        let Some(src) = source.clone() else {
+            pending_source_notice(state);
+            return;
+        };
+        let already = state.downloaded_ids.clone();
+        let tx = tx.clone();
+        let writer = cache_writer.cloned();
+        let cookie = cookie_file.map(std::path::Path::to_path_buf);
+        tokio::spawn(async move {
+            match src.album_tracks(id).await {
+                Ok(tracks) if !tracks.is_empty() => {
+                    spawn_download_batch(tracks, storage, cookie, tx, writer, already);
+                }
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::DownloadFailed(format!(
+                        "album \"{title}\" is empty"
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::DownloadFailed(format!(
+                        "could not load album \"{title}\": {e}"
+                    )));
+                }
+            }
+        });
+        return;
+    }
     if let Task::DeleteDownloads(tracks) = task {
         if let Some(storage) = storage.cloned() {
             let writer = cache_writer.cloned();
             tokio::task::spawn_blocking(move || {
                 for track in tracks {
-                    let Some(stem) = ytm_player::storage::safe_file_stem(&track.video_id) else {
-                        continue;
-                    };
-                    for ext in ytm_player::storage::AUDIO_EXTENSIONS
-                        .iter()
-                        .copied()
-                        .chain(std::iter::once(""))
-                    {
-                        let name = if ext.is_empty() {
-                            stem.to_owned()
-                        } else {
-                            format!("{stem}.{ext}")
-                        };
-                        let p = storage.download_dir().join(name);
-                        if p.is_file() {
-                            let _ = std::fs::remove_file(p);
-                        }
-                    }
+                    storage.delete_downloaded_audio(&track.video_id);
                     if let Some(w) = &writer {
-                        let _ = w.send(CacheWork::RemoveDownloaded(track.video_id.clone()));
+                        let _ = w.send(CacheWork::RemoveDownloaded(track.video_id));
                     }
                 }
             });
@@ -467,15 +664,7 @@ fn try_spawn(
             && !tracks.is_empty()
         {
             // The EnqueueTracks handler finishes the load for both cache and network.
-            let where_to = if play_next {
-                "playing next"
-            } else {
-                "added to queue"
-            };
-            let toast = match tracks.len() {
-                1 => format!("{where_to}: {title} (1 track)"),
-                n => format!("{where_to}: {title} ({n} tracks)"),
-            };
+            let toast = enqueue_collection_toast(&title, tracks.len(), play_next);
             let _ = tx.send(AppEvent::EnqueueTracks {
                 tracks,
                 play_next,
@@ -503,15 +692,7 @@ fn try_spawn(
                             tracks: tracks.clone(),
                         });
                     }
-                    let where_to = if play_next {
-                        "playing next"
-                    } else {
-                        "added to queue"
-                    };
-                    let toast = match tracks.len() {
-                        1 => format!("{where_to}: {title} (1 track)"),
-                        n => format!("{where_to}: {title} ({n} tracks)"),
-                    };
+                    let toast = enqueue_collection_toast(&title, tracks.len(), play_next);
                     let _ = tx.send(AppEvent::EnqueueTracks {
                         tracks,
                         play_next,
@@ -547,15 +728,7 @@ fn try_spawn(
                         let _ = tx.send(AppEvent::Error(format!("album \"{title}\" is empty")));
                         return;
                     }
-                    let where_to = if play_next {
-                        "playing next"
-                    } else {
-                        "added to queue"
-                    };
-                    let toast = match tracks.len() {
-                        1 => format!("{where_to}: {title} (1 track)"),
-                        n => format!("{where_to}: {title} ({n} tracks)"),
-                    };
+                    let toast = enqueue_collection_toast(&title, tracks.len(), play_next);
                     let _ = tx.send(AppEvent::EnqueueTracks {
                         tracks,
                         play_next,
@@ -637,6 +810,16 @@ pub enum Task {
     },
     /// Download track(s) for offline listening.
     Download(Vec<ytm_core::Track>),
+    /// Download every track in a selected playlist.
+    DownloadPlaylist {
+        id: ytm_core::PlaylistId,
+        title: String,
+    },
+    /// Download every track in a selected album.
+    DownloadAlbum {
+        id: ytm_core::AlbumId,
+        title: String,
+    },
     /// Delete downloaded track(s) from disk and local index.
     DeleteDownloads(Vec<ytm_core::Track>),
 }
@@ -645,10 +828,6 @@ pub enum Task {
 /// carry a mutation token: the response has to name the optimistic edit it
 /// settles, or a late failure reverts whichever edit was newest (FR-C6).
 #[derive(Debug, Clone, PartialEq, Eq)]
-// Delete is wired in Task 31, AddTracks/RemoveTracks in Tasks 31-32. Declared
-// now because `run_mutation` handles all five, and a partial enum would mean
-// touching its match again for every task.
-#[allow(dead_code)]
 pub enum MutationTask {
     Create {
         title: String,
@@ -782,6 +961,7 @@ pub fn submit_prompt(state: &mut AppState) -> Option<(u64, MutationTask)> {
 
 /// Open the create prompt. Always allowed — it depends on no selection.
 pub fn open_create_prompt(state: &mut AppState) {
+    state.prompt_cursor = None;
     state.modal = Some(Modal::Prompt {
         title: "New playlist name".to_owned(),
         value: String::new(),
@@ -800,6 +980,7 @@ pub fn open_rename_prompt(state: &mut AppState) -> Option<ytm_core::PlaylistId> 
         return None;
     }
     let (id, title) = (p.id.clone(), p.title.clone());
+    state.prompt_cursor = None;
     state.modal = Some(Modal::Prompt {
         title: "Rename playlist".to_owned(),
         value: title,
@@ -885,8 +1066,8 @@ pub fn targets_for_add(state: &AppState) -> Vec<ytm_core::VideoId> {
         return state
             .track_rows()
             .iter()
+            .filter(|t| state.marked.contains(&t.video_id))
             .map(|t| t.video_id.clone())
-            .filter(|id| state.marked.contains(id))
             .collect();
     }
     state
@@ -1038,6 +1219,38 @@ fn open_home_item(state: &mut AppState, item: &ytm_core::HomeItem) -> Option<Tas
     }
 }
 
+/// Descend into a selected playlist, artist, album, or Home non-track card.
+/// Shared by `Enter` (`Confirm`) and `l` (`Right`).
+fn open_selected_container(state: &mut AppState) -> Option<Task> {
+    if let Some(p) = state.selected_playlist() {
+        return start(state, Task::OpenPlaylist(p.id.clone()));
+    }
+    if let Some(a) = state.selected_artist() {
+        return start(
+            state,
+            Task::OpenArtist {
+                id: a.id.clone(),
+                name: a.name.clone(),
+            },
+        );
+    }
+    if let Some(a) = state.selected_album() {
+        return start(
+            state,
+            Task::OpenAlbum {
+                id: a.id.clone(),
+                name: a.title.clone(),
+            },
+        );
+    }
+    if state.pane == Pane::Home
+        && let Some(item) = state.selected_home_item().cloned()
+    {
+        return open_home_item(state, &item);
+    }
+    None
+}
+
 /// Translate one input action into player commands, state changes, and
 /// background work. Pure with respect to I/O — that is what makes it testable.
 pub fn dispatch_input(
@@ -1181,40 +1394,7 @@ pub fn dispatch_input(
                 }
                 return None;
             }
-            // In the playlist list, Enter opens; on a track, Enter plays.
-            if let Some(p) = state.selected_playlist() {
-                return start(state, Task::OpenPlaylist(p.id.clone()));
-            }
-            // An artist row opens their top tracks (FR-B7). Before this the
-            // Artists pane was a dead end: names on screen, and Enter did
-            // nothing at all.
-            if let Some(a) = state.selected_artist() {
-                return start(
-                    state,
-                    Task::OpenArtist {
-                        id: a.id.clone(),
-                        name: a.name.clone(),
-                    },
-                );
-            }
-            // An album row opens its songs, the same as a playlist row. Before
-            // this the Albums pane was a dead end in the same way.
-            if let Some(a) = state.selected_album() {
-                return start(
-                    state,
-                    Task::OpenAlbum {
-                        id: a.id.clone(),
-                        name: a.title.clone(),
-                    },
-                );
-            }
-            // A home card does whatever its kind implies: a track plays, and a
-            // playlist, artist, or album opens in its own pane. One carousel
-            // holds all of them, so the row decides, not the pane.
-            if state.pane == Pane::Home
-                && let Some(item) = state.selected_home_item().cloned()
-                && let Some(task) = open_home_item(state, &item)
-            {
+            if let Some(task) = open_selected_container(state) {
                 return Some(task);
             }
             if let Some(t) = state.selected_track() {
@@ -1324,6 +1504,7 @@ pub fn dispatch_input(
                 state
                     .downloaded_tracks
                     .retain(|t| !target_ids.contains(&t.video_id));
+                state.downloaded_ids.retain(|id| !target_ids.contains(id));
                 state.selected = min_target.min(state.downloaded_tracks.len().saturating_sub(1));
                 state.clamp_selection();
                 let msg = match targets.as_slice() {
@@ -1402,6 +1583,26 @@ pub fn dispatch_input(
         }
         A::ClearQueue => {}
         A::Download => {
+            if let Some(p) = state.selected_playlist() {
+                let title = p.title.clone();
+                let id = p.id.clone();
+                state.push_toast(
+                    ToastKind::Info,
+                    &format!("Downloading playlist \"{title}\"…"),
+                    state.elapsed_ms,
+                );
+                return Some(Task::DownloadPlaylist { id, title });
+            }
+            if let Some(a) = state.selected_album() {
+                let title = a.title.clone();
+                let id = a.id.clone();
+                state.push_toast(
+                    ToastKind::Info,
+                    &format!("Downloading album \"{title}\"…"),
+                    state.elapsed_ms,
+                );
+                return Some(Task::DownloadAlbum { id, title });
+            }
             let tracks = queue_targets(state);
             if tracks.is_empty() {
                 state.push_toast(
@@ -1411,13 +1612,22 @@ pub fn dispatch_input(
                 );
                 return None;
             }
-            let msg = match tracks.as_slice() {
+            let pending: Vec<ytm_core::Track> = tracks
+                .into_iter()
+                .filter(|t| !state.downloaded_ids.contains(&t.video_id))
+                .collect();
+            if pending.is_empty() {
+                state.push_toast(ToastKind::Info, "Already downloaded", state.elapsed_ms);
+                state.clear_marks();
+                return None;
+            }
+            let msg = match pending.as_slice() {
                 [one] => format!("Downloading \"{}\"…", one.title),
                 many => format!("Downloading {} tracks…", many.len()),
             };
             state.push_toast(ToastKind::Info, &msg, state.elapsed_ms);
             state.clear_marks();
-            return Some(Task::Download(tracks));
+            return Some(Task::Download(pending));
         }
         A::AddToPlaylist => open_add_to_playlist(state),
         A::RemoveFromPlaylist => open_remove_confirm(state),
@@ -1448,39 +1658,10 @@ pub fn dispatch_input(
             return start(state, task?);
         }
         // The forward half of the h/l pair, here rather than in the reducer because
-        // opening needs a fetch. Only descends from the playlist list: on a track
-        // pane it would make a navigation key start audio, and Enter is that key.
+        // opening needs a fetch. Only descends from containers: on a track pane it
+        // would make a navigation key start audio, and Enter is that key.
         A::Right => {
-            if let Some(p) = state.selected_playlist() {
-                return start(state, Task::OpenPlaylist(p.id.clone()));
-            }
-            // An artist row descends into their tracks, the same as Enter. The
-            // reducer's Right arm assumed the loop did this and nothing here
-            // checked, so `l` on an artist silently did nothing.
-            if let Some(a) = state.selected_artist() {
-                return start(
-                    state,
-                    Task::OpenArtist {
-                        id: a.id.clone(),
-                        name: a.name.clone(),
-                    },
-                );
-            }
-            // An album row descends into its songs, like the other two lists.
-            if let Some(a) = state.selected_album() {
-                return start(
-                    state,
-                    Task::OpenAlbum {
-                        id: a.id.clone(),
-                        name: a.title.clone(),
-                    },
-                );
-            }
-            // A home card opens the same thing `Enter` would: the row decides.
-            if state.pane == Pane::Home
-                && let Some(item) = state.selected_home_item().cloned()
-                && let Some(task) = open_home_item(state, &item)
-            {
+            if let Some(task) = open_selected_container(state) {
                 return Some(task);
             }
             state.apply(AppEvent::Input(A::Right));
@@ -1579,7 +1760,22 @@ fn handle_click_outcome(
             }
         }
         ClickTarget::ToggleLyrics => ClickOutcome::ToggledLyrics,
-        ClickTarget::LyricsPanel | ClickTarget::Nothing => ClickOutcome::Missed,
+        ClickTarget::LyricsPanel => {
+            if let Some(panel_rect) =
+                ytm_tui::render::lyrics_panel_rect(area, panel_reserved, square_art_h)
+                && let Some(ms) =
+                    ytm_tui::widgets::lyrics::timestamp_at_panel_row(panel_rect, row, state)
+            {
+                send(player, PlayerCommand::SeekAbsoluteMs(ms));
+                state.lyrics.follow_sync = true;
+                state.position_ms = ms;
+                state.position = ytm_core::TrackDuration::from_secs(ms / 1000);
+                ClickOutcome::Sought
+            } else {
+                ClickOutcome::Missed
+            }
+        }
+        ClickTarget::Nothing => ClickOutcome::Missed,
     }
 }
 
@@ -1625,7 +1821,7 @@ pub fn note_search_input(d: &mut SearchDebounce, state: &AppState, now_ms: u64) 
     if state.search_row_visible() {
         d.note_input(&state.search_query, now_ms);
     } else {
-        d.note_input("", now_ms);
+        d.cancel();
     }
 }
 
@@ -1674,13 +1870,21 @@ impl SessionTheme {
         let auto = crate::config::auto_theme_name();
         let light = auto == "dawn";
         let adaptive = name == "adaptive";
+        let fallback_colors = if adaptive {
+            let mut base = Theme::adaptive_base(light);
+            // Preserve an explicit `[ui] accent = "#..."` override if configured.
+            if colors.accent != Theme::adaptive_base(false).accent
+                && colors.accent != Theme::adaptive_base(true).accent
+            {
+                base.accent = colors.accent;
+            }
+            base
+        } else {
+            colors
+        };
         Self {
             name: if adaptive { auto } else { name },
-            colors: if adaptive {
-                Theme::adaptive_base(light)
-            } else {
-                colors
-            },
+            colors: fallback_colors,
             adaptive,
             light,
             last_adaptive: None,
@@ -1733,8 +1937,88 @@ impl SessionTheme {
     }
 }
 
-/// Run until the user quits. Event-driven with dirty-flag rendering so idle CPU
-/// stays near zero; nothing here awaits slow network, SQLite, or decode I/O (NFR-2).
+/// Bounded in-memory LRU cache for lyrics (replaces full `.clear()` flushes).
+struct LyricsMemoryCache {
+    entries: HashMap<ytm_core::VideoId, (u64, Option<ytm_core::lyrics::Lyrics>)>,
+    tick: u64,
+}
+
+impl LyricsMemoryCache {
+    const MAX_ENTRIES: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, id: &ytm_core::VideoId) -> Option<Option<ytm_core::lyrics::Lyrics>> {
+        if self.entries.contains_key(id) {
+            let stamp = self.next_tick();
+            if let Some(entry) = self.entries.get_mut(id) {
+                entry.0 = stamp;
+                return Some(entry.1.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, id: ytm_core::VideoId, lyrics: Option<ytm_core::lyrics::Lyrics>) {
+        let stamp = self.next_tick();
+        self.entries.insert(id, (stamp, lyrics));
+        while self.entries.len() > Self::MAX_ENTRIES {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (s, _))| *s)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn desired_window_title(state: &AppState) -> String {
+    use ytm_player::player::PlaybackState as P;
+    match (&state.now_playing, state.playback) {
+        (Some(track), P::Playing | P::Paused) => {
+            let icon = if state.playback == P::Playing {
+                "▶"
+            } else {
+                "⏸"
+            };
+            let artist = track.artist_display_cow();
+            let raw = format!("{icon} {} — {} · ytm-tui", track.title, artist);
+            raw.chars().filter(|c| !c.is_control()).collect()
+        }
+        _ => "ytm-tui".to_owned(),
+    }
+}
+
+fn sync_window_title(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    state: &AppState,
+    last_title: &mut String,
+) {
+    let next = desired_window_title(state);
+    if next != *last_title {
+        let _ = crossterm::execute!(terminal.backend_mut(), crossterm::terminal::SetTitle(&next));
+        *last_title = next;
+    }
+}
+
+/// Run until the user quits. Event-driven with dirty-flag rendering and an
+/// adaptive timer so idle/paused wakeups drop to 0 Hz; nothing here awaits slow
+/// network, SQLite, or decode I/O (NFR-2).
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
@@ -1754,15 +2038,18 @@ pub async fn run(
     mut media: Option<mpris::MediaHandle>,
     mut media_keys: mpsc::UnboundedReceiver<PlayerCommand>,
     opts: RunOptions,
-) -> color_eyre::Result<u8> {
-    use crossterm::event::{Event as CtEvent, EventStream, KeyEventKind, MouseEventKind};
-    use futures::StreamExt;
+) -> color_eyre::Result<(u8, Option<u8>)> {
+    use crossterm::event::{
+        DisableMouseCapture, EnableMouseCapture, Event as CtEvent, EventStream, KeyEventKind,
+        MouseButton, MouseEventKind,
+    };
+    use futures::{FutureExt, StreamExt};
 
     let RunOptions {
-        tick_ms,
+        mut tick_ms,
         mut behaviour,
-        cookie_auth,
-        mouse_enabled,
+        mut cookie_auth,
+        mut mouse_enabled,
         mut autoplay,
         config_path,
         theme_name,
@@ -1770,7 +2057,13 @@ pub async fn run(
         mut theme_file,
         mut auto_reload_theme,
         storage,
-        cookie_file,
+        mut cookie_file,
+        http_client,
+        state_path,
+        initial_saved_volume,
+        seek_step_atomic,
+        mut mpris_rx,
+        mut auth_config,
     } = opts;
 
     // App-internal events (results of background work).
@@ -1778,11 +2071,10 @@ pub async fn run(
     let (autoplay_tx, mut autoplay_rx) = mpsc::unbounded_channel::<Vec<ytm_core::Track>>();
     let (theme_reload_tx, mut theme_reload_rx) =
         mpsc::unbounded_channel::<(Theme, std::time::SystemTime)>();
-    let http_client = shared_http_client();
+    let (reconnect_tx, mut reconnect_rx) =
+        mpsc::unbounded_channel::<color_eyre::Result<Arc<dyn MusicSource>>>();
     let mut term_events = EventStream::new();
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(tick_ms.max(16)));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let mut debounce = SearchDebounce::default();
     let mut last_theme_mtime = theme_file
         .as_ref()
@@ -1790,30 +2082,35 @@ pub async fn run(
         .and_then(|m| m.modified().ok());
     let mut last_theme_check_ms: u64 = 0;
     const THEME_CHECK_INTERVAL_MS: u64 = 1000;
+    const VOLUME_SAVE_DEBOUNCE_MS: u64 = 500;
+    const ROW_ART_BATCH_DELAY_MS: u64 = 60;
+    const MPRIS_PROGRESS_INTERVAL_MS: u64 = 1000;
+
     let mut pending = ytm_tui::keymap::Pending::default();
     let mut last_click: Option<(usize, u64)> = None;
     let mut term_area: ratatui::layout::Rect = terminal.size()?.into();
     let mut last_spinner_step: u64 = 0;
-    // Per-session lyrics and theme selection.
-    let mut lyrics_cache: HashMap<ytm_core::VideoId, Option<ytm_core::lyrics::Lyrics>> =
-        HashMap::new();
+    let mut lyrics_cache = LyricsMemoryCache::new();
+    let mut lyrics_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut lyrics_in_flight: Option<ytm_core::VideoId> = None;
     let mut theme = SessionTheme::new(theme_name, theme);
-
-    // Draw initial cached frame immediately (NFR-1).
-    state.viewport_rows = ytm_tui::render::list_rows_for(
-        term_area,
-        state.search_row_visible(),
-        state.filter_row_visible(),
-        state.column_header_visible(),
-    );
-    let colors = theme.for_track(&state, &art);
-    terminal.draw(|f| ytm_tui::render::render(f, &state, &colors, &keymap, &mut art))?;
-    state.begin_load();
 
     let mut source: Option<Arc<dyn MusicSource>> = None;
     let mut source_fut = std::pin::pin!(source_fut);
     let mut pending_first_fetch = true;
-    let mut dirty = true;
+    let mut reconnect_in_flight = false;
+    let mut media_keys_open = true;
+
+    // Frame #1 was already drawn by `main.rs` with `viewport_rows` computed.
+    // Only redraw immediately if `ArtCache::detect()` changed panel reservation.
+    let mut dirty = art.is_enabled() && !state.lyrics.visible;
+    let mut row_art_dirty = art.is_enabled();
+    let mut row_art_pending_at: Option<u64> = None;
+    let mut last_title = String::from("ytm-tui");
+    let mut last_mpris_pos_secs: u64 = 0;
+    let mut last_mpris_push_ms: u64 = 0;
+    let mut last_saved_volume: Option<u8> = initial_saved_volume;
+    let mut pending_volume_save: Option<(u8, u64)> = None;
 
     loop {
         if dirty {
@@ -1828,96 +2125,628 @@ pub async fn run(
             dirty = false;
         }
 
-        if state.should_quit {
-            send(&player, PlayerCommand::Shutdown);
-            return Ok(state.volume);
+        if row_art_dirty && art.is_enabled() {
+            row_art_dirty = false;
+            let batch = row_art_tick(&mut art, &state);
+            let full_batch = batch.len() >= ROW_FETCH_PER_TICK;
+            for url in batch {
+                spawn_row_art_fetch(
+                    http_client.clone(),
+                    url,
+                    app_tx.clone(),
+                    disk_art.clone(),
+                    state.offline,
+                );
+            }
+            if full_batch {
+                let now_ms = started.elapsed().as_millis() as u64;
+                row_art_pending_at = Some(now_ms.saturating_add(ROW_ART_BATCH_DELAY_MS));
+            } else {
+                row_art_pending_at = None;
+            }
         }
 
+        if state.should_quit {
+            send(&player, PlayerCommand::Shutdown);
+            return Ok((state.volume, last_saved_volume));
+        }
+
+        // Compute the earliest upcoming timer deadline, or `None` for true 0 Hz
+        // sleep when idle/paused with no spinner, toast, debounce, or background poll.
+        let now_ms = started.elapsed().as_millis() as u64;
+        let mut wake_ms: Option<u64> = None;
+        let mut consider = |at: u64| {
+            wake_ms = Some(wake_ms.map_or(at, |cur| cur.min(at)));
+        };
+        if state.loading {
+            let step_ms = tick_ms.clamp(16, 100);
+            consider(now_ms.saturating_add(step_ms));
+        }
+        if !pending_first_fetch && let Some(due) = debounce.next_deadline_ms() {
+            consider(due);
+        }
+        if let Some(expiry) = state
+            .toasts
+            .iter()
+            .map(|t| t.born_ms.saturating_add(ytm_tui::app::TOAST_TTL_MS))
+            .min()
+        {
+            consider(expiry);
+        }
+        if auto_reload_theme && theme_file.is_some() {
+            consider(last_theme_check_ms.saturating_add(THEME_CHECK_INTERVAL_MS));
+        }
+        if let Some((_, save_at)) = pending_volume_save {
+            consider(save_at);
+        }
+        if let Some(art_at) = row_art_pending_at
+            && art.is_enabled()
+        {
+            consider(art_at);
+        }
+        let wake_instant = wake_ms.map(|ms| started + std::time::Duration::from_millis(ms));
+
         tokio::select! {
-            // Terminal input
-            Some(Ok(ev)) = term_events.next() => {
-                match ev {
-                    CtEvent::Mouse(m) => {
-                        use crossterm::event::MouseButton;
-                        state.elapsed_ms = started.elapsed().as_millis() as u64;
-                        let panel_reserved = art.is_enabled() || state.lyrics.visible;
-                        let square_art_h = if !art.is_enabled() {
-                            Some(0)
-                        } else {
-                            let sw = ytm_tui::render::sidebar_width_for(term_area.width);
-                            let main_x = if sw > 0 { sw + 1 } else { 0 };
-                            let container_w = term_area.width.saturating_sub(main_x);
-                            ytm_tui::render::side_panel_width_for(container_w)
-                                .map(|w| art.square_art_height(w))
-                        };
-                        match m.kind {
-                            MouseEventKind::ScrollDown => {
-                                let over_lyrics = state.modal.is_none()
-                                    && state.lyrics.visible
-                                    && matches!(
-                                        ytm_tui::render::click_target_with_panel(
-                                            term_area,
+            // Terminal input (burst-coalesced up to 16 events per frame)
+            maybe_ev = term_events.next() => {
+                if maybe_ev.is_none() {
+                    // Stdin EOF (e.g. closed terminal or pipe): exit cleanly
+                    // instead of spinning as a zombie process.
+                    tracing::info!("terminal input stream closed (EOF); exiting");
+                    state.should_quit = true;
+                }
+                let mut ev_opt = maybe_ev;
+                let mut processed = 0usize;
+                while let Some(res) = ev_opt {
+                    let ev = match res {
+                        Ok(ev) => ev,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "terminal input stream failed; exiting");
+                            state.should_quit = true;
+                            break;
+                        }
+                    };
+                    let mut stop_burst = false;
+                    match ev {
+                        CtEvent::Mouse(m) => {
+                            // Ignore high-frequency hover/drag/release events so mouse
+                            // motion across the terminal triggers zero work or redraws.
+                            if matches!(
+                                m.kind,
+                                MouseEventKind::Moved
+                                    | MouseEventKind::Drag(_)
+                                    | MouseEventKind::Up(_)
+                            ) {
+                                // no-op
+                            } else {
+                                state.elapsed_ms = started.elapsed().as_millis() as u64;
+                                let panel_reserved = art.is_enabled() || state.lyrics.visible;
+                                let square_art_h = if !art.is_enabled() {
+                                    Some(0)
+                                } else {
+                                    let sw = ytm_tui::render::sidebar_width_for(term_area.width);
+                                    let main_x = if sw > 0 { sw + 1 } else { 0 };
+                                    let container_w = term_area.width.saturating_sub(main_x);
+                                    ytm_tui::render::side_panel_width_for(container_w)
+                                        .map(|w| art.square_art_height(w))
+                                };
+                                match m.kind {
+                                    MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                                        let down = matches!(m.kind, MouseEventKind::ScrollDown);
+                                        let (body, _) =
+                                            ytm_tui::render::body_and_nowplaying(term_area);
+                                        if state.modal.is_none() && m.row >= body.height {
+                                            // Wheel over the Now Playing bar adjusts volume.
+                                            let vol_action = if down {
+                                                InputAction::VolumeDown
+                                            } else {
+                                                InputAction::VolumeUp
+                                            };
+                                            let prev_vol = state.volume;
+                                            let _ = dispatch_input(
+                                                vol_action,
+                                                &mut state,
+                                                &player,
+                                                &behaviour,
+                                            );
+                                            if state.volume != prev_vol && state_path.is_some() {
+                                                pending_volume_save = Some((
+                                                    state.volume,
+                                                    state.elapsed_ms.saturating_add(VOLUME_SAVE_DEBOUNCE_MS),
+                                                ));
+                                            }
+                                            dirty = true;
+                                        } else {
+                                            let over_lyrics = state.modal.is_none()
+                                                && state.lyrics.visible
+                                                && matches!(
+                                                    ytm_tui::render::click_target_with_panel(
+                                                        term_area,
+                                                        m.column,
+                                                        m.row,
+                                                        state.search_row_visible(),
+                                                        state.filter_row_visible(),
+                                                        state.column_header_visible(),
+                                                        panel_reserved,
+                                                        square_art_h,
+                                                    ),
+                                                    ytm_tui::render::ClickTarget::LyricsPanel
+                                                        | ytm_tui::render::ClickTarget::ToggleLyrics
+                                                );
+                                            if over_lyrics {
+                                                if let Some(panel_rect) =
+                                                    ytm_tui::render::lyrics_panel_rect(
+                                                        term_area,
+                                                        panel_reserved,
+                                                        square_art_h,
+                                                    )
+                                                    && let Some((cur_start, max_scroll)) =
+                                                        ytm_tui::widgets::lyrics::panel_scroll_state(
+                                                            panel_rect,
+                                                            &state,
+                                                        )
+                                                {
+                                                    state.lyrics.follow_sync = false;
+                                                    state.lyrics.scroll = if down {
+                                                        cur_start.saturating_add(1).min(max_scroll)
+                                                    } else {
+                                                        cur_start.saturating_sub(1).min(max_scroll)
+                                                    };
+                                                } else {
+                                                    state.lyrics.follow_sync = false;
+                                                    state.lyrics.scroll = if down {
+                                                        state.lyrics.scroll.saturating_add(1)
+                                                    } else {
+                                                        state.lyrics.scroll.saturating_sub(1)
+                                                    };
+                                                }
+                                            } else {
+                                                let scroll_action = if down {
+                                                    InputAction::ScrollDown
+                                                } else {
+                                                    InputAction::ScrollUp
+                                                };
+                                                state.apply(AppEvent::Input(scroll_action));
+                                                row_art_dirty = true;
+                                            }
+                                            dirty = true;
+                                        }
+                                    }
+                                    MouseEventKind::Down(MouseButton::Left)
+                                        if matches!(state.modal, Some(Modal::Lyrics { .. })) =>
+                                    {
+                                        // Click-to-seek on a synced lyric line inside Modal::Lyrics.
+                                        if let Some(ms) =
+                                            ytm_tui::widgets::lyrics::timestamp_at_modal_row(
+                                                term_area, m.column, m.row, &state,
+                                            )
+                                        {
+                                            send(&player, PlayerCommand::SeekAbsoluteMs(ms));
+                                            if let Some(Modal::Lyrics { follow_sync, .. }) =
+                                                state.modal.as_mut()
+                                            {
+                                                *follow_sync = true;
+                                            }
+                                            state.lyrics.follow_sync = true;
+                                            state.position_ms = ms;
+                                            state.position =
+                                                ytm_core::TrackDuration::from_secs(ms / 1000);
+                                            dirty = true;
+                                        }
+                                    }
+                                    MouseEventKind::Down(MouseButton::Left)
+                                        if state.modal.is_none() =>
+                                    {
+                                        let before = state.selected;
+                                        match handle_click_outcome(
                                             m.column,
                                             m.row,
-                                            state.search_row_visible(),
-                                            state.filter_row_visible(),
-                                            state.column_header_visible(),
-                                            panel_reserved,
-                                            square_art_h,
-                                        ),
-                                        ytm_tui::render::ClickTarget::LyricsPanel
-                                            | ytm_tui::render::ClickTarget::ToggleLyrics
-                                    );
-                                if over_lyrics {
-                                    state.lyrics.scroll = state.lyrics.scroll.saturating_add(1);
-                                } else {
-                                    state.apply(AppEvent::Input(InputAction::ScrollDown));
-                                }
-                                dirty = true;
-                            }
-                            MouseEventKind::ScrollUp => {
-                                let over_lyrics = state.modal.is_none()
-                                    && state.lyrics.visible
-                                    && matches!(
-                                        ytm_tui::render::click_target_with_panel(
                                             term_area,
-                                            m.column,
-                                            m.row,
-                                            state.search_row_visible(),
-                                            state.filter_row_visible(),
-                                            state.column_header_visible(),
                                             panel_reserved,
                                             square_art_h,
-                                        ),
-                                        ytm_tui::render::ClickTarget::LyricsPanel
-                                            | ytm_tui::render::ClickTarget::ToggleLyrics
-                                    );
-                                if over_lyrics {
-                                    state.lyrics.scroll = state.lyrics.scroll.saturating_sub(1);
-                                } else {
-                                    state.apply(AppEvent::Input(InputAction::ScrollUp));
+                                            &mut state,
+                                            &player,
+                                        ) {
+                                            ClickOutcome::SwitchedPane(task) => {
+                                                dirty = true;
+                                                row_art_dirty = true;
+                                                note_search_input(
+                                                    &mut debounce,
+                                                    &state,
+                                                    state.elapsed_ms,
+                                                );
+                                                if let Some(task) = task
+                                                    && let Some(t) = start(&mut state, task)
+                                                {
+                                                    try_spawn(
+                                                        t,
+                                                        &source,
+                                                        &app_tx,
+                                                        &mut state,
+                                                        cache_reader.as_ref(),
+                                                        storage.as_ref(),
+                                                        cookie_file.as_deref(),
+                                                        cache_writer.as_ref(),
+                                                    );
+                                                }
+                                                last_click = None;
+                                            }
+                                            ClickOutcome::SelectedRow => {
+                                                dirty = true;
+                                                let now = state.elapsed_ms;
+                                                let same = last_click.is_some_and(|(row, at)| {
+                                                    row == state.selected
+                                                        && now.saturating_sub(at) <= DOUBLE_CLICK_MS
+                                                });
+                                                if same && state.selected == before {
+                                                    if let Some(t) = dispatch_input(
+                                                        InputAction::Confirm,
+                                                        &mut state,
+                                                        &player,
+                                                        &behaviour,
+                                                    ) {
+                                                        try_spawn(
+                                                            t,
+                                                            &source,
+                                                            &app_tx,
+                                                            &mut state,
+                                                            cache_reader.as_ref(),
+                                                            storage.as_ref(),
+                                                            cookie_file.as_deref(),
+                                                            cache_writer.as_ref(),
+                                                        );
+                                                    }
+                                                    last_click = None;
+                                                } else {
+                                                    last_click = Some((state.selected, now));
+                                                }
+                                            }
+                                            ClickOutcome::Sought => {
+                                                dirty = true;
+                                                last_click = None;
+                                            }
+                                            ClickOutcome::ToggledLyrics => {
+                                                state.lyrics.visible = !state.lyrics.visible;
+                                                if state.lyrics.visible {
+                                                    ensure_panel_lyrics_loaded(
+                                                        &mut state,
+                                                        &mut lyrics_cache,
+                                                        &mut lyrics_task,
+                                                        &mut lyrics_in_flight,
+                                                        cache_reader.as_ref(),
+                                                        &source,
+                                                        &http_client,
+                                                        &app_tx,
+                                                    );
+                                                }
+                                                dirty = true;
+                                                last_click = None;
+                                            }
+                                            ClickOutcome::Missed => {
+                                                last_click = None;
+                                            }
+                                        }
+                                    }
+                                    MouseEventKind::Down(MouseButton::Right)
+                                        if state.modal.is_none() =>
+                                    {
+                                        // Hit-test FIRST so right-clicking the sidebar or
+                                        // progress bar never switches panes or seeks audio.
+                                        if let ytm_tui::render::ClickTarget::Row(offset) =
+                                            ytm_tui::render::click_target_with_panel(
+                                                term_area,
+                                                m.column,
+                                                m.row,
+                                                state.search_row_visible(),
+                                                state.filter_row_visible(),
+                                                state.column_header_visible(),
+                                                panel_reserved,
+                                                square_art_h,
+                                            )
+                                        {
+                                            let len = state.list_len();
+                                            let (start_idx, _) =
+                                                ytm_tui::widgets::tracklist::visible_window(
+                                                    state.selected,
+                                                    state.scroll_offset,
+                                                    state.viewport_rows.max(1),
+                                                    len,
+                                                );
+                                            let idx = start_idx + offset;
+                                            if idx < len {
+                                                state.selected = idx;
+                                                state.focus = Focus::Main;
+                                                state.refresh_visual_marks();
+                                                if let Some(t) = state.selected_track() {
+                                                    let msg = enqueue_message(
+                                                        std::slice::from_ref(&t),
+                                                        false,
+                                                    );
+                                                    send(&player, PlayerCommand::EnqueueBack(vec![t]));
+                                                    state.push_toast(
+                                                        ToastKind::Success,
+                                                        &msg,
+                                                        state.elapsed_ms,
+                                                    );
+                                                }
+                                                dirty = true;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                dirty = true;
                             }
-                            MouseEventKind::Down(MouseButton::Left) if state.modal.is_none() => {
-                                let before = state.selected;
-                                match handle_click_outcome(
-                                    m.column,
-                                    m.row,
-                                    term_area,
-                                    panel_reserved,
-                                    square_art_h,
-                                    &mut state,
-                                    &player,
-                                ) {
-                                    ClickOutcome::SwitchedPane(task) => {
-                                        dirty = true;
-                                        note_search_input(&mut debounce, &state, state.elapsed_ms);
-                                        if let Some(task) = task
-                                            && let Some(t) = start(&mut state, task)
+                        }
+                        // Accept Repeat alongside Press so held navigation/volume keys work smoothly on Windows.
+                        CtEvent::Key(k)
+                            if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                        {
+                            state.elapsed_ms = started.elapsed().as_millis() as u64;
+                            let (action, next) =
+                                keymap.resolve_chord(k, state.input_focus(), pending);
+                            pending = next;
+                            if let Some(a) = action {
+                                dirty = true;
+                                let prev_vol = state.volume;
+                                let prev_query = state.search_query.clone();
+                                let prev_artist_search = state.artist_search_active;
+                                let prev_sel = state.selected;
+                                let prev_pane = state.pane;
+                                match a {
+                                    InputAction::CycleTheme | InputAction::ToggleAdaptive
+                                        if state.modal.is_none() =>
+                                    {
+                                        if a == InputAction::ToggleAdaptive {
+                                            theme.toggle_adaptive();
+                                        } else {
+                                            theme.cycle(custom_theme);
+                                        }
+                                        if theme.adaptive {
+                                            maybe_fetch_art(
+                                                &mut art,
+                                                &state,
+                                                true,
+                                                theme.light,
+                                                &http_client,
+                                                &app_tx,
+                                                &disk_art,
+                                            );
+                                        }
+                                        state.push_toast(
+                                            ToastKind::Info,
+                                            &format!("theme: {}", theme.current_name()),
+                                            state.elapsed_ms,
+                                        );
+                                    }
+                                    InputAction::OpenLyrics if state.modal.is_none() => {
+                                        if ytm_tui::render::has_side_panel_room(term_area) {
+                                            state.lyrics.visible = !state.lyrics.visible;
+                                            if state.lyrics.visible {
+                                                ensure_panel_lyrics_loaded(
+                                                    &mut state,
+                                                    &mut lyrics_cache,
+                                                    &mut lyrics_task,
+                                                    &mut lyrics_in_flight,
+                                                    cache_reader.as_ref(),
+                                                    &source,
+                                                    &http_client,
+                                                    &app_tx,
+                                                );
+                                            }
+                                        } else if let Some(track) = state.now_playing.clone() {
+                                            let artist = track.artist_display();
+                                            let cached = lookup_lyrics_cached(
+                                                &track.video_id,
+                                                &mut lyrics_cache,
+                                                cache_reader.as_ref(),
+                                            );
+                                            if let Some(hit) = cached {
+                                                state.modal = Some(Modal::Lyrics {
+                                                    video_id: track.video_id,
+                                                    title: track.title,
+                                                    artist,
+                                                    loading: false,
+                                                    lyrics: hit,
+                                                    error: None,
+                                                    scroll: 0,
+                                                    follow_sync: true,
+                                                });
+                                            } else {
+                                                let vid = track.video_id.clone();
+                                                state.modal = Some(Modal::Lyrics {
+                                                    video_id: vid,
+                                                    title: track.title.clone(),
+                                                    artist,
+                                                    loading: true,
+                                                    lyrics: None,
+                                                    error: None,
+                                                    scroll: 0,
+                                                    follow_sync: true,
+                                                });
+                                                start_lyrics_fetch(
+                                                    &mut lyrics_task,
+                                                    &mut lyrics_in_flight,
+                                                    http_client.clone(),
+                                                    source.clone(),
+                                                    track,
+                                                    app_tx.clone(),
+                                                );
+                                            }
+                                        } else {
+                                            state.push_toast(
+                                                ToastKind::Info,
+                                                "nothing playing — play a track to view lyrics",
+                                                state.elapsed_ms,
+                                            );
+                                        }
+                                    }
+                                    InputAction::Refresh
+                                        if state.modal.is_none()
+                                            && !reconnect_in_flight
+                                            && (source.is_none()
+                                                || state.offline
+                                                || (state.guest
+                                                    && auth_config
+                                                        .cookie_file
+                                                        .as_deref()
+                                                        .map(crate::config::expand_tilde)
+                                                        .is_some_and(|p| p.is_file()))) =>
+                                    {
+                                        // Allow offline/guest users to reconnect cleanly with `L`.
+                                        reconnect_in_flight = true;
+                                        state.begin_load();
+                                        state.push_toast(
+                                            ToastKind::Info,
+                                            "reconnecting…",
+                                            state.elapsed_ms,
+                                        );
+                                        let cfg = crate::config::Config {
+                                            auth: auth_config.clone(),
+                                            ..Default::default()
+                                        };
+                                        let client = http_client.clone();
+                                        let tx = reconnect_tx.clone();
+                                        tokio::spawn(async move {
+                                            let res =
+                                                crate::build_source_or_guest(&cfg, client).await;
+                                            let _ = tx.send(res);
+                                        });
+                                    }
+                                    InputAction::EditConfig if state.modal.is_none() => {
+                                        // Drop crossterm's EventStream before spawning `$EDITOR` so
+                                        // the background stdin reader does not compete with the editor.
+                                        drop(term_events);
+                                        match edit_config_in_editor(
+                                            terminal,
+                                            &config_path,
+                                            mouse_enabled,
+                                        ) {
+                                            Ok(Some(reloaded)) => {
+                                                let auth_changed =
+                                                    reloaded.auth.kind != auth_config.kind
+                                                        || reloaded.auth.cookie_file
+                                                            != auth_config.cookie_file;
+                                                keymap = reloaded.keymap;
+                                                theme = SessionTheme::new(
+                                                    reloaded.theme_name,
+                                                    reloaded.theme,
+                                                );
+                                                if theme.adaptive {
+                                                    maybe_fetch_art(
+                                                        &mut art,
+                                                        &state,
+                                                        true,
+                                                        theme.light,
+                                                        &http_client,
+                                                        &app_tx,
+                                                        &disk_art,
+                                                    );
+                                                }
+                                                behaviour = reloaded.behaviour;
+                                                seek_step_atomic.store(
+                                                    behaviour.seek_step_secs,
+                                                    Ordering::Relaxed,
+                                                );
+                                                tick_ms = reloaded.tick_ms;
+                                                if reloaded.mouse != mouse_enabled {
+                                                    mouse_enabled = reloaded.mouse;
+                                                    if mouse_enabled {
+                                                        let _ = crossterm::execute!(
+                                                            terminal.backend_mut(),
+                                                            EnableMouseCapture
+                                                        );
+                                                    } else {
+                                                        let _ = crossterm::execute!(
+                                                            terminal.backend_mut(),
+                                                            DisableMouseCapture
+                                                        );
+                                                    }
+                                                }
+                                                custom_theme = reloaded.custom_theme;
+                                                theme_file = reloaded.theme_file;
+                                                auto_reload_theme = reloaded.auto_reload_theme;
+                                                autoplay = reloaded.autoplay;
+                                                state.lyrics.visible = reloaded.lyrics;
+                                                state.lyrics.romanized = reloaded.romanize_lyrics;
+                                                if state.lyrics.visible {
+                                                    ensure_panel_lyrics_loaded(
+                                                        &mut state,
+                                                        &mut lyrics_cache,
+                                                        &mut lyrics_task,
+                                                        &mut lyrics_in_flight,
+                                                        cache_reader.as_ref(),
+                                                        &source,
+                                                        &http_client,
+                                                        &app_tx,
+                                                    );
+                                                }
+                                                send(
+                                                    &player,
+                                                    PlayerCommand::SetNormalize(reloaded.normalize),
+                                                );
+                                                send(
+                                                    &player,
+                                                    PlayerCommand::SetGapless(reloaded.gapless),
+                                                );
+                                                last_theme_mtime = theme_file
+                                                    .as_ref()
+                                                    .and_then(|p| std::fs::metadata(p).ok())
+                                                    .and_then(|m| m.modified().ok());
+                                                if auth_changed {
+                                                    auth_config = reloaded.auth;
+                                                    cookie_file = auth_config
+                                                        .cookie_file
+                                                        .as_deref()
+                                                        .map(crate::config::expand_tilde);
+                                                    cookie_auth = auth_config.kind
+                                                        == crate::config::AuthKind::Cookie
+                                                        && cookie_file
+                                                            .as_deref()
+                                                            .is_some_and(|p| p.is_file());
+                                                    if !reconnect_in_flight {
+                                                        reconnect_in_flight = true;
+                                                        state.begin_load();
+                                                        let cfg = crate::config::Config {
+                                                            auth: auth_config.clone(),
+                                                            ..Default::default()
+                                                        };
+                                                        let client = http_client.clone();
+                                                        let tx = reconnect_tx.clone();
+                                                        tokio::spawn(async move {
+                                                            let res =
+                                                                crate::build_source_or_guest(
+                                                                    &cfg, client,
+                                                                )
+                                                                .await;
+                                                            let _ = tx.send(res);
+                                                        });
+                                                    }
+                                                }
+                                                state.push_toast(
+                                                    ToastKind::Success,
+                                                    "config reloaded",
+                                                    state.elapsed_ms,
+                                                );
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => state.push_toast(
+                                                ToastKind::Error,
+                                                &format!("config not reloaded: {e}"),
+                                                state.elapsed_ms,
+                                            ),
+                                        }
+                                        term_events = EventStream::new();
+                                        term_area = terminal.size()?.into();
+                                        terminal.clear()?;
+                                        row_art_dirty = true;
+                                        stop_burst = true;
+                                    }
+                                    _ => {
+                                        if let Some(task) =
+                                            dispatch_input(a, &mut state, &player, &behaviour)
                                         {
                                             try_spawn(
-                                                t,
+                                                task,
                                                 &source,
                                                 &app_tx,
                                                 &mut state,
@@ -1927,308 +2756,80 @@ pub async fn run(
                                                 cache_writer.as_ref(),
                                             );
                                         }
-                                        last_click = None;
-                                    }
-                                    ClickOutcome::SelectedRow => {
-                                        dirty = true;
-                                        let now = state.elapsed_ms;
-                                        let same = last_click.is_some_and(|(row, at)| {
-                                            row == state.selected
-                                                && now.saturating_sub(at) <= DOUBLE_CLICK_MS
-                                        });
-                                        if same && state.selected == before {
-                                            if let Some(t) = dispatch_input(
-                                                InputAction::Confirm,
-                                                &mut state,
-                                                &player,
-                                                &behaviour,
-                                            ) {
-                                                try_spawn(
-                                                    t,
-                                                    &source,
-                                                    &app_tx,
-                                                    &mut state,
-                                                    cache_reader.as_ref(),
-                                                    storage.as_ref(),
-                                                    cookie_file.as_deref(),
-                                                    cache_writer.as_ref(),
-                                                );
-                                            }
-                                            last_click = None;
-                                        } else {
-                                            last_click = Some((state.selected, now));
-                                        }
-                                    }
-                                    ClickOutcome::Sought => {
-                                        dirty = true;
-                                        last_click = None;
-                                    }
-                                    ClickOutcome::ToggledLyrics => {
-                                        state.lyrics.visible = !state.lyrics.visible;
-                                        if state.lyrics.visible {
-                                            ensure_panel_lyrics_loaded(
-                                                &mut state,
-                                                &lyrics_cache,
-                                                &http_client,
-                                                &app_tx,
-                                            );
-                                        }
-                                        dirty = true;
-                                        last_click = None;
-                                    }
-                                    ClickOutcome::Missed => {
-                                        last_click = None;
                                     }
                                 }
-                            }
-                            MouseEventKind::Down(MouseButton::Right) if state.modal.is_none() => {
-                                if matches!(
-                                    handle_click_outcome(
-                                        m.column,
-                                        m.row,
-                                        term_area,
-                                        panel_reserved,
-                                        square_art_h,
-                                        &mut state,
-                                        &player,
-                                    ),
-                                    ClickOutcome::SelectedRow
-                                ) && let Some(t) = state.selected_track()
+                                if state.volume != prev_vol && state_path.is_some() {
+                                    pending_volume_save = Some((
+                                        state.volume,
+                                        state.elapsed_ms.saturating_add(VOLUME_SAVE_DEBOUNCE_MS),
+                                    ));
+                                }
+                                if state.selected != prev_sel || state.pane != prev_pane {
+                                    row_art_dirty = true;
+                                }
+                                if state.search_query != prev_query
+                                    || state.artist_search_active != prev_artist_search
+                                    || !state.search_row_visible()
                                 {
-                                    let msg = enqueue_message(std::slice::from_ref(&t), false);
-                                    send(&player, PlayerCommand::EnqueueBack(vec![t]));
-                                    state.push_toast(ToastKind::Success, &msg, state.elapsed_ms);
-                                    dirty = true;
+                                    note_search_input(&mut debounce, &state, state.elapsed_ms);
                                 }
                             }
-                            _ => {}
                         }
-                    }
-                    // Accept Repeat alongside Press so held navigation/volume keys work smoothly on Windows.
-                    CtEvent::Key(k)
-                        if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                    {
-                        state.elapsed_ms = started.elapsed().as_millis() as u64;
-                        let (action, next) =
-                            keymap.resolve_chord(k, state.input_focus(), pending);
-                        pending = next;
-                        if let Some(a) = action {
+                        CtEvent::Resize(w, h) => {
+                            term_area = ratatui::layout::Rect::new(0, 0, w, h);
+                            state.apply(AppEvent::Resize);
+                            if state.lyrics.visible
+                                && ytm_tui::render::has_side_panel_room(term_area)
+                                && state.lyrics.video_id.as_ref()
+                                    != state.now_playing.as_ref().map(|t| &t.video_id)
+                            {
+                                ensure_panel_lyrics_loaded(
+                                    &mut state,
+                                    &mut lyrics_cache,
+                                    &mut lyrics_task,
+                                    &mut lyrics_in_flight,
+                                    cache_reader.as_ref(),
+                                    &source,
+                                    &http_client,
+                                    &app_tx,
+                                );
+                            }
+                            row_art_dirty = true;
                             dirty = true;
-                            match a {
-                                InputAction::CycleTheme | InputAction::ToggleAdaptive if state.modal.is_none() => {
-                                    if a == InputAction::ToggleAdaptive {
-                                        theme.toggle_adaptive();
-                                    } else {
-                                        theme.cycle(custom_theme);
-                                    }
-                                    if theme.adaptive {
-                                        maybe_fetch_art(
-                                            &mut art,
-                                            &state,
-                                            true,
-                                            &http_client,
-                                            &app_tx,
-                                            &disk_art,
-                                        );
-                                    }
-                                    state.push_toast(
-                                        ToastKind::Info,
-                                        &format!("theme: {}", theme.current_name()),
-                                        state.elapsed_ms,
-                                    );
-                                }
-                                InputAction::OpenLyrics if state.modal.is_none() => {
-                                    if ytm_tui::render::has_side_panel_room(term_area) {
-                                        state.lyrics.visible = !state.lyrics.visible;
-                                        if state.lyrics.visible {
-                                            ensure_panel_lyrics_loaded(
-                                                &mut state,
-                                                &lyrics_cache,
-                                                &http_client,
-                                                &app_tx,
-                                            );
-                                        }
-                                    } else if let Some(track) = state.now_playing.clone() {
-                                        let artist = track.artist_display();
-                                        if let Some(cached) = lyrics_cache.get(&track.video_id) {
-                                            state.modal = Some(Modal::Lyrics {
-                                                video_id: track.video_id,
-                                                title: track.title,
-                                                artist,
-                                                loading: false,
-                                                lyrics: cached.clone(),
-                                                error: None,
-                                                scroll: 0,
-                                                follow_sync: true,
-                                            });
-                                        } else {
-                                            let vid = track.video_id.clone();
-                                            state.modal = Some(Modal::Lyrics {
-                                                video_id: vid,
-                                                title: track.title.clone(),
-                                                artist,
-                                                loading: true,
-                                                lyrics: None,
-                                                error: None,
-                                                scroll: 0,
-                                                follow_sync: true,
-                                            });
-                                            spawn_lyrics_fetch(
-                                                http_client.clone(),
-                                                track,
-                                                app_tx.clone(),
-                                            );
-                                        }
-                                    } else {
-                                        state.push_toast(
-                                            ToastKind::Info,
-                                            "nothing playing — play a track to view lyrics",
-                                            state.elapsed_ms,
-                                        );
-                                    }
-                                }
-                                InputAction::EditConfig if state.modal.is_none() => {
-                                    // Drop crossterm's EventStream before spawning `$EDITOR` so
-                                    // the background stdin reader does not compete with the editor.
-                                    drop(term_events);
-                                    match edit_config_in_editor(
-                                        terminal,
-                                        &config_path,
-                                        mouse_enabled,
-                                    ) {
-                                        Ok(Some(reloaded)) => {
-                                            keymap = reloaded.keymap;
-                                            theme = SessionTheme::new(reloaded.theme_name, reloaded.theme);
-                                            if theme.adaptive {
-                                                maybe_fetch_art(
-                                                    &mut art,
-                                                    &state,
-                                                    true,
-                                                    &http_client,
-                                                    &app_tx,
-                                                    &disk_art,
-                                                );
-                                            }
-                                            behaviour = reloaded.behaviour;
-                                            custom_theme = reloaded.custom_theme;
-                                            theme_file = reloaded.theme_file;
-                                            auto_reload_theme = reloaded.auto_reload_theme;
-                                            autoplay = reloaded.autoplay;
-                                            state.lyrics.visible = reloaded.lyrics;
-                                            state.lyrics.romanized = reloaded.romanize_lyrics;
-                                            if state.lyrics.visible {
-                                                ensure_panel_lyrics_loaded(
-                                                    &mut state,
-                                                    &lyrics_cache,
-                                                    &http_client,
-                                                    &app_tx,
-                                                );
-                                            }
-                                            send(
-                                                &player,
-                                                PlayerCommand::SetNormalize(reloaded.normalize),
-                                            );
-                                            send(
-                                                &player,
-                                                PlayerCommand::SetGapless(reloaded.gapless),
-                                            );
-                                            last_theme_mtime = theme_file
-                                                .as_ref()
-                                                .and_then(|p| std::fs::metadata(p).ok())
-                                                .and_then(|m| m.modified().ok());
-                                            state.push_toast(
-                                                ToastKind::Success,
-                                                "config reloaded",
-                                                state.elapsed_ms,
-                                            );
-                                        }
-                                        Ok(None) => {}
-                                        Err(e) => state.push_toast(
-                                            ToastKind::Error,
-                                            &format!("config not reloaded: {e}"),
-                                            state.elapsed_ms,
-                                        ),
-                                    }
-                                    term_events = EventStream::new();
-                                    term_area = terminal.size()?.into();
-                                    terminal.clear()?;
-                                }
-                                _ => {
-                                    if let Some(task) =
-                                        dispatch_input(a, &mut state, &player, &behaviour)
-                                    {
-                                        try_spawn(
-                                            task,
-                                            &source,
-                                            &app_tx,
-                                            &mut state,
-                                            cache_reader.as_ref(),
-                                            storage.as_ref(),
-                                            cookie_file.as_deref(),
-                                            cache_writer.as_ref(),
-                                        );
-                                    }
-                                }
-                            }
-                            note_search_input(&mut debounce, &state, state.elapsed_ms);
                         }
+                        _ => {}
                     }
-                    CtEvent::Resize(w, h) => {
-                        term_area = ratatui::layout::Rect::new(0, 0, w, h);
-                        state.apply(AppEvent::Resize);
-                        if state.lyrics.visible {
-                            ensure_panel_lyrics_loaded(
-                                &mut state,
-                                &lyrics_cache,
-                                &http_client,
-                                &app_tx,
-                            );
-                        }
-                        dirty = true;
+                    processed += 1;
+                    if stop_burst || state.should_quit || processed >= 16 {
+                        break;
                     }
-                    _ => {}
+                    ev_opt = match term_events.next().now_or_never() {
+                        Some(next) => next,
+                        None => break,
+                    };
                 }
             }
 
-            // Player actor (drain burst events before redrawing)
+            // Player actor (drain burst events and coalesce MPRIS/title/lyrics updates)
             Some(first_pe) = player_events.recv() => {
                 let mut pe = first_pe;
                 let mut track_changed = false;
+                let mut state_changed = false;
+                let mut dur_changed_any = false;
+                let mut sec_changed_any = false;
+                let mut vol_changed_to: Option<u8> = None;
+                let mut queue_changed = false;
                 loop {
                     match &pe {
-                        ytm_player::player::PlayerEvent::TrackChanged(next_track) => {
+                        ytm_player::player::PlayerEvent::TrackChanged(_) => {
                             dirty = true;
                             track_changed = true;
-                            let next_cloned = next_track.clone();
                             state.apply(AppEvent::Player(pe));
-                            if let Some(c) = media.as_mut() {
-                                mpris::update(c, &state);
-                            }
-                            // Keep docked lyrics panel or modal lyrics synced to the new track.
-                            let modal_lyrics = matches!(state.modal, Some(Modal::Lyrics { .. }));
-                            if let Some(track) = next_cloned
-                                && (modal_lyrics || state.lyrics.visible)
-                            {
-                                if let Some(cached) = lyrics_cache.get(&track.video_id) {
-                                    state.apply(AppEvent::LyricsLoaded {
-                                        video_id: track.video_id,
-                                        lyrics: cached.clone(),
-                                    });
-                                } else {
-                                    spawn_lyrics_fetch(
-                                        http_client.clone(),
-                                        track,
-                                        app_tx.clone(),
-                                    );
-                                }
-                            }
                         }
                         ytm_player::player::PlayerEvent::StateChanged(_) => {
                             dirty = true;
+                            state_changed = true;
                             state.apply(AppEvent::Player(pe));
-                            if let Some(c) = media.as_mut() {
-                                mpris::update_playback(c, &state);
-                            }
                         }
                         ytm_player::player::PlayerEvent::Progress {
                             position,
@@ -2243,22 +2844,18 @@ pub async fn run(
                             if sec_changed || dur_changed || lyric_before != lyric_after {
                                 dirty = true;
                             }
-                            if let Some(c) = media.as_mut() {
-                                if dur_changed {
-                                    mpris::update_metadata(c, &state);
-                                }
-                                if sec_changed {
-                                    mpris::update_playback(c, &state);
-                                }
-                            }
+                            sec_changed_any |= sec_changed;
+                            dur_changed_any |= dur_changed;
                         }
                         ytm_player::player::PlayerEvent::VolumeChanged(v) => {
                             dirty = true;
-                            let vol = *v;
+                            vol_changed_to = Some(*v);
                             state.apply(AppEvent::Player(pe));
-                            if let Some(c) = media.as_mut() {
-                                mpris::update_volume(c, vol);
-                            }
+                        }
+                        ytm_player::player::PlayerEvent::QueueChanged { .. } => {
+                            dirty = true;
+                            queue_changed = true;
+                            state.apply(AppEvent::Player(pe));
                         }
                         ytm_player::player::PlayerEvent::QueueNearlyEnded(seed) => {
                             if autoplay
@@ -2285,15 +2882,102 @@ pub async fn run(
                         Err(_) => break,
                     }
                 }
+                if track_changed || state_changed {
+                    sync_window_title(terminal, &state, &mut last_title);
+                }
+                if queue_changed && state.pane == Pane::Queue {
+                    row_art_dirty = true;
+                }
+                if let Some(c) = media.as_mut() {
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    if track_changed {
+                        mpris::update(c, &state);
+                        last_mpris_pos_secs = state.position.as_secs();
+                        last_mpris_push_ms = now_ms;
+                    } else {
+                        if dur_changed_any {
+                            mpris::update_metadata(c, &state);
+                        }
+                        let cur_secs = state.position.as_secs();
+                        let seek_jumped = cur_secs.abs_diff(last_mpris_pos_secs) > 2;
+                        if state_changed
+                            || seek_jumped
+                            || (sec_changed_any
+                                && now_ms.saturating_sub(last_mpris_push_ms)
+                                    >= MPRIS_PROGRESS_INTERVAL_MS)
+                        {
+                            mpris::update_playback(c, &state);
+                            last_mpris_pos_secs = cur_secs;
+                            last_mpris_push_ms = now_ms;
+                        }
+                    }
+                    if let Some(vol) = vol_changed_to {
+                        mpris::update_volume(c, vol);
+                    }
+                }
+                if let Some(vol) = vol_changed_to
+                    && state_path.is_some()
+                {
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    pending_volume_save =
+                        Some((vol, now_ms.saturating_add(VOLUME_SAVE_DEBOUNCE_MS)));
+                }
                 if track_changed {
                     maybe_fetch_art(
                         &mut art,
                         &state,
                         theme.adaptive,
+                        theme.light,
                         &http_client,
                         &app_tx,
                         &disk_art,
                     );
+                    // Keep docked lyrics panel or modal lyrics synced to the new track.
+                    let modal_lyrics = matches!(state.modal, Some(Modal::Lyrics { .. }));
+                    if let Some(track) = state.now_playing.clone()
+                        && (modal_lyrics || state.lyrics.visible)
+                    {
+                        if let Some(cached) = lookup_lyrics_cached(
+                            &track.video_id,
+                            &mut lyrics_cache,
+                            cache_reader.as_ref(),
+                        ) {
+                            if let Some(h) = lyrics_task.take() {
+                                h.abort();
+                            }
+                            lyrics_in_flight = None;
+                            state.apply(AppEvent::LyricsLoaded {
+                                video_id: track.video_id,
+                                lyrics: cached,
+                            });
+                        } else {
+                            start_lyrics_fetch(
+                                &mut lyrics_task,
+                                &mut lyrics_in_flight,
+                                http_client.clone(),
+                                source.clone(),
+                                track,
+                                app_tx.clone(),
+                            );
+                        }
+                    } else if let Some(h) = lyrics_task.take() {
+                        h.abort();
+                        lyrics_in_flight = None;
+                    }
+                }
+            }
+
+            // Deferred OS media-control attach completion (never blocks startup)
+            mpris_res = async {
+                match mpris_rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            }, if mpris_rx.is_some() => {
+                mpris_rx = None;
+                if let Ok(Some(mut handle)) = mpris_res {
+                    mpris::update(&mut handle, &state);
+                    media = Some(handle);
                 }
             }
 
@@ -2328,17 +3012,70 @@ pub async fn run(
                 }
             }
 
-            // OS media keys
-            Some(cmd) = media_keys.recv() => {
-                tracing::debug!(?cmd, "media key");
-                send(&player, cmd);
+            // Offline / guest reconnect completion (`L` or `,`)
+            Some(reconnected) = reconnect_rx.recv() => {
+                reconnect_in_flight = false;
+                dirty = true;
+                state.end_load();
+                match reconnected {
+                    Ok(src) => {
+                        let authed = src.is_authenticated();
+                        source_ready(&mut state, authed);
+                        art.clear_failed();
+                        maybe_fetch_art(
+                            &mut art,
+                            &state,
+                            theme.adaptive,
+                            theme.light,
+                            &http_client,
+                            &app_tx,
+                            &disk_art,
+                        );
+                        row_art_dirty = true;
+                        source = Some(src);
+                        state.push_toast(
+                            ToastKind::Success,
+                            if authed { "connected" } else { "connected (guest mode)" },
+                            state.elapsed_ms,
+                        );
+                        if let Some(task) = pane_task(&state)
+                            && let Some(t) = start(&mut state, task)
+                        {
+                            try_spawn(
+                                t,
+                                &source,
+                                &app_tx,
+                                &mut state,
+                                cache_reader.as_ref(),
+                                storage.as_ref(),
+                                cookie_file.as_deref(),
+                                cache_writer.as_ref(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        source_failed(&mut state, &e);
+                    }
+                }
+            }
+
+            // OS media keys (guarded so a closed channel never busy-polls)
+            maybe_cmd = media_keys.recv(), if media_keys_open => {
+                match maybe_cmd {
+                    Some(cmd) => {
+                        tracing::debug!(?cmd, "media key");
+                        send(&player, cmd);
+                    }
+                    None => {
+                        media_keys_open = false;
+                    }
+                }
             }
 
             // Background work results (drain bursts so row covers coalesce into one frame)
             Some(first_ae) = app_rx.recv() => {
                 let mut ae = first_ae;
                 loop {
-                    dirty = true;
                     if let Some(hint) = empty_library_hint(cookie_auth, &ae) {
                         state.push_toast(ToastKind::Info, &hint, state.elapsed_ms);
                     }
@@ -2348,18 +3085,47 @@ pub async fn run(
                         let _ = tx.send(work);
                     }
                     match ae {
-                        AppEvent::ArtFailed { url } => art.mark_failed(&url),
-                        AppEvent::ArtLoaded { url, image } => {
-                            art.insert(&url, *image, theme.light);
+                        AppEvent::ArtFailed { url } => {
+                            art.mark_failed(&url);
+                            if theme.adaptive && state.art_url().as_deref() == Some(url.as_str()) {
+                                dirty = true;
+                            }
                         }
-                        AppEvent::RowArtFailed { url } => art.mark_row_failed(&url),
-                        AppEvent::RowArtLoaded { url, image } => art.insert_row(&url, *image),
+                        AppEvent::ArtLoaded {
+                            url,
+                            image,
+                            palette,
+                        } => {
+                            art.insert_with_palette(&url, *image, palette, theme.light);
+                            dirty = true;
+                        }
+                        AppEvent::RowArtFailed { url } => {
+                            art.mark_row_failed(&url);
+                        }
+                        AppEvent::RowArtLoaded { url, image } => {
+                            art.insert_row(&url, *image);
+                            dirty = true;
+                        }
                         AppEvent::LyricsLoaded { video_id, lyrics } => {
-                            if lyrics_cache.len() >= 64 {
-                                lyrics_cache.clear();
+                            if lyrics_in_flight.as_ref() == Some(&video_id) {
+                                lyrics_in_flight = None;
                             }
                             lyrics_cache.insert(video_id.clone(), lyrics.clone());
+                            if let Some(tx) = cache_writer.as_ref() {
+                                let _ = tx.send(CacheWork::SaveLyrics {
+                                    video_id: video_id.clone(),
+                                    lyrics: lyrics.clone(),
+                                });
+                            }
                             state.apply(AppEvent::LyricsLoaded { video_id, lyrics });
+                            dirty = true;
+                        }
+                        AppEvent::LyricsFailed { video_id, message } => {
+                            if lyrics_in_flight.as_ref() == Some(&video_id) {
+                                lyrics_in_flight = None;
+                            }
+                            state.apply(AppEvent::LyricsFailed { video_id, message });
+                            dirty = true;
                         }
                         AppEvent::EnqueueTracks {
                             tracks,
@@ -2376,8 +3142,28 @@ pub async fn run(
                             if let Some(msg) = toast {
                                 state.push_toast(ToastKind::Success, &msg, state.elapsed_ms);
                             }
+                            dirty = true;
                         }
-                        other => state.apply(other),
+                        other => {
+                            if matches!(
+                                other,
+                                AppEvent::PlaylistsLoaded(_)
+                                    | AppEvent::LibrarySongsLoaded(_)
+                                    | AppEvent::DownloadedTracksLoaded(_)
+                                    | AppEvent::AlbumsLoaded(_)
+                                    | AppEvent::ArtistsLoaded(_)
+                                    | AppEvent::HomeLoaded(_)
+                                    | AppEvent::ArtistTracksLoaded { .. }
+                                    | AppEvent::AlbumTracksLoaded { .. }
+                                    | AppEvent::PlaylistTracksLoaded { .. }
+                                    | AppEvent::SearchResults { .. }
+                                    | AppEvent::ArtistSearchResults { .. }
+                            ) {
+                                row_art_dirty = true;
+                            }
+                            state.apply(other);
+                            dirty = true;
+                        }
                     }
                     match app_rx.try_recv() {
                         Ok(next) => ae = next,
@@ -2398,10 +3184,12 @@ pub async fn run(
                             &mut art,
                             &state,
                             theme.adaptive,
+                            theme.light,
                             &http_client,
                             &app_tx,
                             &disk_art,
                         );
+                        row_art_dirty = true;
                         source = Some(src);
                         if let Some(task) = pane_task(&state) {
                             // Downloads reads the local cache, including on initial startup.
@@ -2419,8 +3207,14 @@ pub async fn run(
                 }
             }
 
-            // Render tick — only marks dirty when visible state actually changes
-            _ = ticker.tick() => {
+            // Adaptive wake timer — only fires when a spinner, toast expiry,
+            // search debounce, volume save, theme poll, or row-art batch is due.
+            _ = async {
+                match wake_instant {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            }, if wake_instant.is_some() => {
                 let now_ms = started.elapsed().as_millis() as u64;
                 state.elapsed_ms = now_ms;
                 let toasts_before = state.toasts.len();
@@ -2451,7 +3245,9 @@ pub async fn run(
                         }
                     });
                 }
-                if !pending_first_fetch && let Some(task) = search_tick(&mut debounce, &mut state, now_ms) {
+                if !pending_first_fetch
+                    && let Some(task) = search_tick(&mut debounce, &mut state, now_ms)
+                {
                     dirty = true;
                     try_spawn(
                         task,
@@ -2464,34 +3260,63 @@ pub async fn run(
                         cache_writer.as_ref(),
                     );
                 }
-                maybe_fetch_art(
-                    &mut art,
-                    &state,
-                    theme.adaptive,
-                    &http_client,
-                    &app_tx,
-                    &disk_art,
-                );
-                if art.is_enabled() {
-                    for url in row_art_tick(&mut art, &state) {
-                        spawn_row_art_fetch(
-                            http_client.clone(),
-                            url,
-                            app_tx.clone(),
-                            disk_art.clone(),
-                            state.offline,
-                        );
+                if let Some((vol, save_at)) = pending_volume_save
+                    && now_ms >= save_at
+                {
+                    pending_volume_save = None;
+                    if last_saved_volume != Some(vol)
+                        && let Some(path) = state_path.clone()
+                    {
+                        last_saved_volume = Some(vol);
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(e) = crate::state_file::save(
+                                &path,
+                                &crate::state_file::RuntimeState { volume: Some(vol) },
+                            ) {
+                                tracing::warn!(error = %e, "could not save runtime state");
+                            }
+                        });
                     }
+                }
+                if let Some(art_at) = row_art_pending_at
+                    && now_ms >= art_at
+                {
+                    row_art_pending_at = None;
+                    row_art_dirty = true;
                 }
             }
         }
     }
 }
 
+/// Look up lyrics first in the session LRU, then in the persistent SQLite cache.
+/// Returns `Some(lyrics_opt)` on either a positive or fresh negative cache hit.
+fn lookup_lyrics_cached(
+    video_id: &ytm_core::VideoId,
+    lyrics_cache: &mut LyricsMemoryCache,
+    cache_reader: Option<&ytm_core::cache::Cache>,
+) -> Option<Option<ytm_core::lyrics::Lyrics>> {
+    if let Some(hit) = lyrics_cache.get(video_id) {
+        return Some(hit);
+    }
+    if let Some(cache) = cache_reader
+        && let Ok(Some(hit)) = cache.load_lyrics(video_id)
+    {
+        lyrics_cache.insert(video_id.clone(), hit.clone());
+        return Some(hit);
+    }
+    None
+}
+
 /// Populate the docked lyrics panel for the current track from cache or fetch it.
+#[allow(clippy::too_many_arguments)]
 fn ensure_panel_lyrics_loaded(
     state: &mut AppState,
-    lyrics_cache: &HashMap<ytm_core::VideoId, Option<ytm_core::lyrics::Lyrics>>,
+    lyrics_cache: &mut LyricsMemoryCache,
+    lyrics_task: &mut Option<tokio::task::JoinHandle<()>>,
+    lyrics_in_flight: &mut Option<ytm_core::VideoId>,
+    cache_reader: Option<&ytm_core::cache::Cache>,
+    source: &Option<Arc<dyn MusicSource>>,
     http_client: &reqwest::Client,
     app_tx: &mpsc::UnboundedSender<AppEvent>,
 ) {
@@ -2501,28 +3326,47 @@ fn ensure_panel_lyrics_loaded(
     if state.lyrics.video_id.as_ref() == Some(&track.video_id) && state.lyrics.error.is_none() {
         return;
     }
+    if lyrics_in_flight.as_ref() == Some(&track.video_id) {
+        return;
+    }
     state.lyrics.video_id = Some(track.video_id.clone());
     state.lyrics.error = None;
     state.lyrics.scroll = 0;
-    if let Some(cached) = lyrics_cache.get(&track.video_id) {
+    state.lyrics.follow_sync = true;
+    if let Some(cached) = lookup_lyrics_cached(&track.video_id, lyrics_cache, cache_reader) {
         state.lyrics.loading = false;
-        state.lyrics.lyrics = cached.clone();
+        state.lyrics.lyrics = cached;
     } else {
         state.lyrics.loading = true;
         state.lyrics.lyrics = None;
-        spawn_lyrics_fetch(http_client.clone(), track, app_tx.clone());
+        start_lyrics_fetch(
+            lyrics_task,
+            lyrics_in_flight,
+            http_client.clone(),
+            source.clone(),
+            track,
+            app_tx.clone(),
+        );
     }
 }
 
-/// Fetch lyrics asynchronously from LRCLIB via the shared HTTP client.
-fn spawn_lyrics_fetch(
+/// Abort any stale lyrics request and start fetching lyrics for `track`
+/// (LRCLIB first, falling back to YouTube Music's native lyrics endpoint).
+fn start_lyrics_fetch(
+    lyrics_task: &mut Option<tokio::task::JoinHandle<()>>,
+    lyrics_in_flight: &mut Option<ytm_core::VideoId>,
     client: reqwest::Client,
+    source: Option<Arc<dyn MusicSource>>,
     track: ytm_core::Track,
     tx: mpsc::UnboundedSender<AppEvent>,
 ) {
-    tokio::spawn(async move {
+    if let Some(prev) = lyrics_task.take() {
+        prev.abort();
+    }
+    *lyrics_in_flight = Some(track.video_id.clone());
+    let handle = tokio::spawn(async move {
         let artist = track.artists.first().map(String::as_str).unwrap_or("");
-        let res = ytm_core::lyrics::fetch_lyrics(
+        let lrclib_res = ytm_core::lyrics::fetch_lyrics(
             &client,
             &track.title,
             artist,
@@ -2530,14 +3374,39 @@ fn spawn_lyrics_fetch(
             track.duration.as_secs(),
         )
         .await;
-        match res {
-            Ok(lyrics) => {
+        match lrclib_res {
+            Ok(Some(lyrics)) => {
                 let _ = tx.send(AppEvent::LyricsLoaded {
                     video_id: track.video_id,
-                    lyrics,
+                    lyrics: Some(lyrics),
+                });
+            }
+            Ok(None) => {
+                // Fall back to YouTube Music native lyrics when LRCLIB has no match.
+                let fallback = match source {
+                    Some(src) => src
+                        .track_lyrics(track.video_id.clone())
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                let _ = tx.send(AppEvent::LyricsLoaded {
+                    video_id: track.video_id,
+                    lyrics: fallback,
                 });
             }
             Err(message) => {
+                // On LRCLIB transport error, still try YTM native lyrics before failing.
+                if let Some(src) = source
+                    && let Ok(Some(lyrics)) = src.track_lyrics(track.video_id.clone()).await
+                {
+                    let _ = tx.send(AppEvent::LyricsLoaded {
+                        video_id: track.video_id,
+                        lyrics: Some(lyrics),
+                    });
+                    return;
+                }
                 let _ = tx.send(AppEvent::LyricsFailed {
                     video_id: track.video_id,
                     message,
@@ -2545,6 +3414,7 @@ fn spawn_lyrics_fetch(
             }
         }
     });
+    *lyrics_task = Some(handle);
 }
 
 /// Run one unit of work off-thread and post the result back.
@@ -2600,6 +3470,8 @@ fn spawn_task(task: Task, source: Arc<dyn MusicSource>, tx: mpsc::UnboundedSende
             Task::Mutate { token, task } => run_mutation(token, task, source.clone()).await,
             Task::LoadDownloads
             | Task::Download(_)
+            | Task::DownloadPlaylist { .. }
+            | Task::DownloadAlbum { .. }
             | Task::DeleteDownloads(_)
             | Task::EnqueuePlaylist { .. }
             | Task::EnqueueAlbum { .. } => return,
@@ -2694,7 +3566,17 @@ pub fn preload_from_cache(cache: &ytm_core::cache::Cache, state: &mut AppState) 
         Err(e) => tracing::warn!(error = %e, "could not read cached songs"),
     }
     match cache.get_downloaded_tracks() {
-        Ok(v) => state.downloaded_tracks = v.into_iter().map(|dt| dt.to_track()).collect(),
+        Ok(v) => {
+            state.downloaded_tracks = v
+                .into_iter()
+                .map(ytm_core::DownloadedTrack::into_track)
+                .collect();
+            state.downloaded_ids = state
+                .downloaded_tracks
+                .iter()
+                .map(|t| t.video_id.clone())
+                .collect();
+        }
         Err(e) => tracing::warn!(error = %e, "could not read downloaded tracks"),
     }
 }
@@ -2750,6 +3632,10 @@ pub enum CacheWork {
     },
     SaveDownloaded(ytm_core::DownloadedTrack),
     RemoveDownloaded(ytm_core::VideoId),
+    SaveLyrics {
+        video_id: ytm_core::VideoId,
+        lyrics: Option<ytm_core::lyrics::Lyrics>,
+    },
 }
 
 impl CacheWork {
@@ -2760,6 +3646,7 @@ impl CacheWork {
             Self::PlaylistTracks { id, tracks } => c.save_playlist_tracks(&id, &tracks),
             Self::SaveDownloaded(track) => c.save_downloaded_track(&track),
             Self::RemoveDownloaded(id) => c.remove_downloaded_track(&id),
+            Self::SaveLyrics { video_id, lyrics } => c.save_lyrics(&video_id, lyrics.as_ref()),
         }
     }
 
@@ -2770,6 +3657,7 @@ impl CacheWork {
             Self::PlaylistTracks { .. } => "playlist_tracks",
             Self::SaveDownloaded(_) => "save_downloaded",
             Self::RemoveDownloaded(_) => "remove_downloaded",
+            Self::SaveLyrics { .. } => "save_lyrics",
         }
     }
 }
@@ -2806,10 +3694,12 @@ fn art_tick(art: &mut ytm_tui::widgets::art::ArtCache, state: &AppState) -> Opti
     art.should_fetch(&url).then_some(url)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn maybe_fetch_art(
     art: &mut ytm_tui::widgets::art::ArtCache,
     state: &AppState,
     adaptive: bool,
+    light: bool,
     http_client: &reqwest::Client,
     app_tx: &mpsc::UnboundedSender<AppEvent>,
     disk_art: &DiskArtCache,
@@ -2823,6 +3713,7 @@ fn maybe_fetch_art(
             app_tx.clone(),
             disk_art.clone(),
             state.offline,
+            light,
         );
     }
 }
@@ -2847,7 +3738,11 @@ fn spawn_row_art_fetch(
     disk: DiskArtCache,
     offline: bool,
 ) {
+    let sem = Arc::clone(art_fetch_semaphore());
     tokio::spawn(async move {
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
         let ev = match fetch_art_with_client(
             &client,
             &url,
@@ -2870,28 +3765,41 @@ fn spawn_row_art_fetch(
     });
 }
 
-/// Fetch and decode one now-playing cover off the UI thread (NFR-2).
+/// Fetch, decode, downscale, and extract the adaptive palette for one
+/// now-playing cover completely off the UI thread (NFR-2).
 fn spawn_art_fetch(
     client: reqwest::Client,
     url: String,
     tx: mpsc::UnboundedSender<AppEvent>,
     disk: DiskArtCache,
     offline: bool,
+    light: bool,
 ) {
+    let sem = Arc::clone(art_fetch_semaphore());
     tokio::spawn(async move {
-        let ev =
-            match fetch_art_with_client(&client, &url, &disk, Some(ytm_tui::app::ART_PX), offline)
-                .await
-            {
-                Ok(image) => AppEvent::ArtLoaded {
-                    url: url.clone(),
-                    image: Box::new(image),
-                },
-                Err(e) => {
-                    tracing::debug!(url = %url, error = %e, "album art unavailable");
-                    AppEvent::ArtFailed { url: url.clone() }
-                }
-            };
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
+        let ev = match fetch_art_with_palette(
+            &client,
+            &url,
+            &disk,
+            Some(ytm_tui::app::ART_PX),
+            offline,
+            light,
+        )
+        .await
+        {
+            Ok((image, palette)) => AppEvent::ArtLoaded {
+                url: url.clone(),
+                image: Box::new(image),
+                palette: Some(palette),
+            },
+            Err(e) => {
+                tracing::debug!(url = %url, error = %e, "album art unavailable");
+                AppEvent::ArtFailed { url: url.clone() }
+            }
+        };
         let _ = tx.send(ev);
     });
 }
@@ -2951,6 +3859,64 @@ async fn fetch_art_with_client(
                 tracing::debug!(url = %key, error = %e, "could not cache cover on disk");
             }
             Ok(image)
+        },
+    )
+    .await?
+}
+
+/// Same as [`fetch_art_with_client`], also extracting the adaptive [`Theme`]
+/// palette inside the same `spawn_blocking` call so the event loop never runs
+/// K-means/pixel sampling on the render thread.
+async fn fetch_art_with_palette(
+    client: &reqwest::Client,
+    url: &str,
+    disk: &DiskArtCache,
+    max_px: Option<u32>,
+    offline: bool,
+    light: bool,
+) -> Result<(image::DynamicImage, Theme), Box<dyn std::error::Error + Send + Sync>> {
+    let getter = disk.clone();
+    let key = url.to_owned();
+    let cached = tokio::task::spawn_blocking(move || {
+        let bytes = getter.get(&key)?;
+        match decode_and_scale(&bytes, max_px) {
+            Ok(img) => {
+                let palette = Theme::adaptive_from_image(&img, light);
+                Some((img, palette))
+            }
+            Err(_) => {
+                getter.remove(&key);
+                None
+            }
+        }
+    })
+    .await
+    .unwrap_or(None);
+
+    if let Some(pair) = cached {
+        return Ok(pair);
+    }
+    if offline {
+        return Err("offline".into());
+    }
+
+    let bytes = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let cache = disk.clone();
+    let key = url.to_owned();
+    tokio::task::spawn_blocking(
+        move || -> Result<(image::DynamicImage, Theme), Box<dyn std::error::Error + Send + Sync>> {
+            let image = decode_and_scale(&bytes, max_px)?;
+            let palette = Theme::adaptive_from_image(&image, light);
+            if let Err(e) = cache.put(&key, &bytes) {
+                tracing::debug!(url = %key, error = %e, "could not cache cover on disk");
+            }
+            Ok((image, palette))
         },
     )
     .await?
@@ -5121,7 +6087,7 @@ mod tests {
 
         assert_eq!(
             row_art_tick(&mut art, &s),
-            vec!["https://example.com/a.jpg=w96-h96-l90-rj"],
+            vec!["https://example.com/a.jpg=w64-h64-l90-rj"],
             "fetching a different size than the renderer draws would never paint"
         );
     }
@@ -6101,5 +7067,73 @@ mod tests {
         s.scroll_offset = 0;
         assert!(handle_click(40, 2, area, &mut s, &*player).is_none());
         assert_eq!(s.selected, 6, "the artist line belongs to the same item");
+    }
+
+    #[test]
+    fn clicking_a_synced_lyric_line_in_the_docked_panel_seeks_playback() {
+        let (_src, player) = deps();
+        let lyrics = ytm_core::lyrics::Lyrics {
+            synced: true,
+            source: "lrclib".into(),
+            lines: vec![
+                ytm_core::lyrics::LyricLine::from_parts(Some(5_000), "First line".into(), None),
+                ytm_core::lyrics::LyricLine::from_parts(Some(12_500), "Second line".into(), None),
+            ],
+        };
+        let mut s = AppState {
+            now_playing: Some(ytm_core::Track::stub("v1", "Song")),
+            position_ms: 5_000,
+            lyrics: ytm_tui::app::LyricsPanel {
+                visible: true,
+                video_id: Some(ytm_core::VideoId::from("v1")),
+                lyrics: Some(lyrics),
+                follow_sync: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let area = ratatui::layout::Rect::new(0, 0, 140, 36);
+        let panel_rect =
+            ytm_tui::render::lyrics_panel_rect(area, true, Some(10)).expect("lyrics panel visible");
+        // panel_rect.y is the toggle row, +1 is blank gap, +2 is line 0, +3 is blank gap, +4 is line 1.
+        let outcome = handle_click_outcome(
+            panel_rect.x + 2,
+            panel_rect.y + 4,
+            area,
+            true,
+            Some(10),
+            &mut s,
+            &*player,
+        );
+        assert!(matches!(outcome, ClickOutcome::Sought));
+        assert!(
+            matches!(
+                player.commands().as_slice(),
+                [PlayerCommand::SeekAbsoluteMs(12_500)]
+            ),
+            "expected SeekAbsoluteMs(12500), got {:?}",
+            player.commands()
+        );
+        assert!(s.lyrics.follow_sync, "clicking a lyric re-enables sync");
+        assert_eq!(s.position_ms, 12_500);
+    }
+
+    #[test]
+    fn pressing_d_on_a_playlist_dispatches_download_playlist() {
+        let (_src, player) = deps();
+        let mut s = AppState {
+            pane: Pane::Playlists,
+            playlists: vec![ytm_core::Playlist::stub("p1", "Road Trip")],
+            selected: 0,
+            ..Default::default()
+        };
+        let task = dispatch_input(InputAction::Download, &mut s, &*player, &beh());
+        assert_eq!(
+            task,
+            Some(Task::DownloadPlaylist {
+                id: ytm_core::PlaylistId::from("p1"),
+                title: "Road Trip".to_owned(),
+            })
+        );
     }
 }

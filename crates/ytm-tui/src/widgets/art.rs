@@ -5,7 +5,7 @@ use crate::theme::Theme;
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
 };
 #[cfg(windows)]
@@ -20,7 +20,7 @@ use ratatui_image::{
     picker::{Picker, ProtocolType},
     protocol::StatefulProtocol,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 /// True when running inside tmux, where probing stdio breaks key input.
 fn in_tmux() -> bool {
@@ -314,35 +314,34 @@ pub struct ArtCache {
     /// `None` when the terminal cannot display images. Also the picker that
     /// builds protocol objects, so "enabled" and "can decode" cannot disagree.
     picker: Option<Picker>,
-    /// The bundled icon is independent of the cover caches and their eviction.
-    sidebar_icon: Option<StatefulProtocol>,
+    /// Monotonic counter for O(1) LRU timestamping without duplicate URL queues.
+    lru_tick: u64,
     /// Decoded protocol objects, keyed by URL. Bounded — see `MAX_IMAGES`.
-    images: HashMap<String, StatefulProtocol>,
+    images: HashMap<String, (u64, StatefulProtocol)>,
     /// One palette per cover, including color-only fetches without a picker.
-    palettes: HashMap<String, Theme>,
-    /// Insertion order shared by the palettes and display protocols.
-    order: VecDeque<String>,
+    palettes: HashMap<String, (u64, Theme)>,
     in_flight: HashSet<String>,
     failed: HashSet<String>,
 
     /// Covers for the two-line list rows. Kept apart from `images` so a
     /// screenful of covers can never evict the now-playing image. Downscaled to
-    /// 96px, so the cap is kilobytes.
-    rows: HashMap<String, StatefulProtocol>,
-    row_order: VecDeque<String>,
+    /// 64px, so the cap is kilobytes.
+    rows: HashMap<String, (u64, StatefulProtocol)>,
     row_in_flight: HashSet<String>,
     row_failed: HashSet<String>,
 }
 
 impl ArtCache {
-    /// Each entry retains a full decoded image at `ART_PX` (600x600x3 ≈ 1 MiB),
-    /// so an unbounded map cost ~1 MiB per track played. 16 is ~16 MiB and far
-    /// more history than the one visible panel can use.
-    pub const MAX_IMAGES: usize = 16;
+    /// Each entry retains a decoded image at `ART_PX` (400x400x3 ≈ 480 KiB).
+    /// 6 entries cover now-playing + recent back/next skips in ~3 MiB instead of ~16 MiB.
+    pub const MAX_IMAGES: usize = 6;
 
-    /// Several screenfuls of two-line rows. Covers are downscaled to 96px, so
-    /// 128 entries stay in the low hundreds of kilobytes and scrolling back up
-    /// a list does not re-download every cover.
+    /// Tiny extracted `Theme` palettes (~40 B each) are cached separately from
+    /// decoded cover bitmaps so revisited tracks re-theme immediately.
+    pub const MAX_PALETTES: usize = 32;
+
+    /// Several screenfuls of two-line rows. Covers are downscaled to 64px, so
+    /// 128 entries stay tiny and scrolling back up does not re-download covers.
     pub const MAX_ROWS: usize = 128;
 
     /// Cap failed URL sets so long offline sessions cannot leak unbounded memory
@@ -359,6 +358,12 @@ impl ArtCache {
 
     pub fn row_len(&self) -> usize {
         self.rows.len()
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        self.lru_tick
     }
 
     /// Enabled without probing the terminal. Halfblocks need no protocol
@@ -420,14 +425,12 @@ impl ArtCache {
     fn with_picker(picker: Option<Picker>) -> Self {
         Self {
             picker,
-            sidebar_icon: None,
+            lru_tick: 0,
             images: HashMap::new(),
             palettes: HashMap::new(),
-            order: VecDeque::new(),
             in_flight: HashSet::new(),
             failed: HashSet::new(),
             rows: HashMap::new(),
-            row_order: VecDeque::new(),
             row_in_flight: HashSet::new(),
             row_failed: HashSet::new(),
         }
@@ -435,31 +438,6 @@ impl ArtCache {
 
     pub fn is_enabled(&self) -> bool {
         self.picker.is_some()
-    }
-
-    /// Six columns of half-blocks lose the headphones and play symbol. Leave
-    /// the text logo in place unless the terminal can display actual pixels.
-    pub(super) fn sidebar_icon(&mut self, surface: Color) -> Option<&mut StatefulProtocol> {
-        let picker = self.picker.as_ref()?;
-        if picker.protocol_type() == ProtocolType::Halfblocks {
-            return None;
-        }
-        let background = match surface {
-            Color::Rgb(r, g, b) => Some(image::Rgba([r, g, b, 255])),
-            _ => None,
-        };
-        if self
-            .sidebar_icon
-            .as_ref()
-            .is_none_or(|icon| icon.background_color() != background)
-        {
-            // Composite the transparent corners against this theme for Sixel.
-            let mut picker = picker.clone();
-            picker.set_background_color(background);
-            let icon = image::load_from_memory(include_bytes!("../../../../docs/icon.png")).ok()?;
-            self.sidebar_icon = Some(picker.new_resize_protocol(icon));
-        }
-        self.sidebar_icon.as_mut()
     }
 
     /// Rows needed for a 1:1 square cover image inside `width_cols` terminal
@@ -478,11 +456,11 @@ impl ArtCache {
     }
 
     pub fn get(&self, url: &str) -> Option<&StatefulProtocol> {
-        self.images.get(url)
+        self.images.get(url).map(|(_, p)| p)
     }
 
     pub fn palette(&self, url: &str) -> Option<Theme> {
-        self.palettes.get(url).copied()
+        self.palettes.get(url).map(|(_, t)| *t)
     }
 
     pub fn is_failed(&self, url: &str) -> bool {
@@ -490,15 +468,17 @@ impl ArtCache {
     }
 
     pub fn get_row(&self, url: &str) -> Option<&StatefulProtocol> {
-        self.rows.get(url)
+        self.rows.get(url).map(|(_, p)| p)
     }
 
     /// True exactly once per URL, unless it later fails.
     pub fn should_fetch(&mut self, url: &str) -> bool {
-        if self.palettes.contains_key(url)
-            || self.in_flight.contains(url)
-            || self.failed.contains(url)
-        {
+        let cached = if self.picker.is_some() {
+            self.images.contains_key(url) && self.palettes.contains_key(url)
+        } else {
+            self.palettes.contains_key(url)
+        };
+        if cached || self.in_flight.contains(url) || self.failed.contains(url) {
             return false;
         }
         self.in_flight.insert(url.to_owned());
@@ -519,20 +499,13 @@ impl ArtCache {
         self.row_failed.clear();
     }
 
-    /// Mark a row cover as just drawn, so eviction drops the least recently
-    /// *seen* cover. Insertion-order eviction would drop the top of the list
-    /// while the user scrolls back up through it.
+    /// O(1) LRU touch when a row cover is drawn.
     fn touch_row(&mut self, url: &str) {
-        if !self.rows.contains_key(url) {
-            return;
-        }
-        if self.row_order.back().is_some_and(|back| back == url) {
-            return;
-        }
-        if let Some(pos) = self.row_order.iter().position(|u| u == url)
-            && let Some(entry) = self.row_order.remove(pos)
-        {
-            self.row_order.push_back(entry);
+        if self.rows.contains_key(url) {
+            let tick = self.next_tick();
+            if let Some((stamp, _)) = self.rows.get_mut(url) {
+                *stamp = tick;
+            }
         }
     }
 
@@ -558,41 +531,78 @@ impl ArtCache {
 
     /// Sample each cover once. Without a picker only its colors are kept.
     pub fn insert(&mut self, url: &str, image: image::DynamicImage, light: bool) {
+        self.insert_with_palette(url, image, None, light);
+    }
+
+    /// Insert a decoded cover along with an optional palette already extracted
+    /// off the UI thread.
+    pub fn insert_with_palette(
+        &mut self,
+        url: &str,
+        image: image::DynamicImage,
+        precomputed_palette: Option<Theme>,
+        light: bool,
+    ) {
         self.in_flight.remove(url);
         self.failed.remove(url);
-        let palette = Theme::adaptive_from_image(&image, light);
+        let palette =
+            precomputed_palette.unwrap_or_else(|| Theme::adaptive_from_image(&image, light));
+        let tick = self.next_tick();
         if let Some(picker) = self.picker.as_ref() {
             self.images
-                .insert(url.to_owned(), picker.new_resize_protocol(image));
+                .insert(url.to_owned(), (tick, picker.new_resize_protocol(image)));
+            while self.images.len() > Self::MAX_IMAGES {
+                if let Some(oldest) = self
+                    .images
+                    .iter()
+                    .min_by_key(|(_, (stamp, _))| *stamp)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.images.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
         }
-        if self.palettes.insert(url.to_owned(), palette).is_none() {
-            self.order.push_back(url.to_owned());
-        }
-        while self.order.len() > Self::MAX_IMAGES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.images.remove(&oldest);
+        self.palettes.insert(url.to_owned(), (tick, palette));
+        while self.palettes.len() > Self::MAX_PALETTES {
+            if let Some(oldest) = self
+                .palettes
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(k, _)| k.clone())
+            {
                 self.palettes.remove(&oldest);
+            } else {
+                break;
             }
         }
     }
 
     /// Build the protocol object for a two-line row's cover. Downscaled to at
-    /// most 96px so a screenful is kilobytes. A disabled cache stores nothing.
+    /// most 64px so a screenful is kilobytes. A disabled cache stores nothing.
     /// Entries here never evict now-playing art: the maps are separate, which
     /// is the whole point of the second cache.
     pub fn insert_row(&mut self, url: &str, image: image::DynamicImage) {
         self.row_in_flight.remove(url);
+        self.row_failed.remove(url);
         let Some(picker) = self.picker.as_ref() else {
             return;
         };
         let downscaled = downscale_for_rows(image);
         let proto = picker.new_resize_protocol(downscaled);
-        if self.rows.insert(url.to_owned(), proto).is_none() {
-            self.row_order.push_back(url.to_owned());
-        }
-        while self.row_order.len() > Self::MAX_ROWS {
-            if let Some(oldest) = self.row_order.pop_front() {
+        let tick = self.next_tick();
+        self.rows.insert(url.to_owned(), (tick, proto));
+        while self.rows.len() > Self::MAX_ROWS {
+            if let Some(oldest) = self
+                .rows
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(k, _)| k.clone())
+            {
                 self.rows.remove(&oldest);
+            } else {
+                break;
             }
         }
     }
@@ -603,9 +613,15 @@ pub fn draw(f: &mut Frame, area: Rect, url: Option<&str>, art: &mut ArtCache, t:
     if !art.is_enabled() || !should_draw(area) {
         return;
     }
-    if let Some(cover) = url.and_then(|url| art.images.get_mut(url)) {
-        f.render_stateful_widget(StatefulImage::default(), area, cover);
-        return;
+    if let Some(url) = url
+        && art.images.contains_key(url)
+    {
+        let tick = art.next_tick();
+        if let Some((stamp, cover)) = art.images.get_mut(url) {
+            *stamp = tick;
+            f.render_stateful_widget(StatefulImage::default(), area, cover);
+            return;
+        }
     }
 
     let brand = Line::from(vec![
@@ -619,7 +635,7 @@ pub fn draw(f: &mut Frame, area: Rect, url: Option<&str>, art: &mut ArtCache, t:
     );
 }
 
-/// A list-row cover is four columns wide, never 600px. Fitting it inside 96px
+/// A list-row cover is four columns wide, never 400px. Fitting it inside 64px
 /// keeps a screenful of covers down to kilobytes without visible blur. Skips
 /// rescaling if the caller already downscaled it off the UI thread.
 pub fn downscale_for_rows(image: image::DynamicImage) -> image::DynamicImage {
@@ -639,7 +655,7 @@ pub fn draw_row(f: &mut Frame, area: Rect, url: Option<&str>, art: &mut ArtCache
     }
     let Some(url) = url else { return };
     art.touch_row(url);
-    let Some(proto) = art.rows.get_mut(url) else {
+    let Some((_, proto)) = art.rows.get_mut(url) else {
         return;
     };
     f.render_stateful_widget(StatefulImage::default(), area, proto);
@@ -656,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_icon_replaces_only_the_waveform_after_graphics_detection() {
+    fn sidebar_always_renders_clean_typographic_header_even_on_sixel_terminals() {
         use crate::{app::AppState, keymap::KeyMap, widgets::sidebar};
         use ratatui::{Terminal, backend::TestBackend};
 
@@ -678,22 +694,27 @@ mod tests {
                 x.map(|x| frame.buffer[(x, y)].symbol()).collect::<String>()
             };
             assert_eq!(row(1, 10..17), "ytm-tui");
-            assert_eq!(row(4, 5..9), "Home");
-            row(0, 2..8) + &row(1, 2..8)
+            assert_eq!(row(3, 4..8), "Home");
+            assert!(
+                frame
+                    .buffer
+                    .content()
+                    .iter()
+                    .all(|cell| !cell.symbol().contains('\x1b')),
+                "sidebar header must remain pure typography with no raster icon escapes"
+            );
+            row(1, 2..8)
         };
         let neutral = Theme::default();
-        for mut art in [ArtCache::disabled(), ArtCache::for_test()] {
-            assert_eq!(render(&mut art, neutral).trim(), "▂▅█▃▆▂");
-            assert!(art.sidebar_icon.is_none());
+        for mut art in [
+            ArtCache::disabled(),
+            ArtCache::for_test(),
+            ArtCache::with_picker(Some(picker_from_probe_responses(&[Response::Sixel], false))),
+        ] {
+            assert_eq!(render(&mut art, neutral), "▂▅█▃▆▂");
+            assert!(art.is_empty());
+            assert_eq!(art.row_len(), 0);
         }
-        let picker = picker_from_probe_responses(&[Response::Sixel], false);
-        let mut art = ArtCache::with_picker(Some(picker));
-        let dark = render(&mut art, neutral);
-        assert!(dark.starts_with('\x1b'));
-        assert_eq!(dark, render(&mut art, neutral));
-        assert_ne!(dark, render(&mut art, Theme::preset("paper").unwrap()));
-        assert!(art.is_empty());
-        assert_eq!(art.row_len(), 0);
     }
 
     #[test]
@@ -794,7 +815,7 @@ mod tests {
         assert_eq!(c.len(), 0);
         assert!(c.palette("u1").is_some());
         assert!(!c.should_fetch("u1"));
-        for i in 0..ArtCache::MAX_IMAGES {
+        for i in 0..ArtCache::MAX_PALETTES {
             c.insert(&format!("other{i}"), tiny(1), false);
         }
         assert!(c.palette("u1").is_none());

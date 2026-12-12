@@ -59,6 +59,8 @@ pub enum PlayerCommand {
     Previous,
     SeekRelative(i64),
     SeekAbsolute(u64),
+    /// Seek to an exact millisecond offset (used by click-to-seek on synced lyrics).
+    SeekAbsoluteMs(u64),
     SetVolume(u8),
     ToggleMute,
     SetShuffle(bool),

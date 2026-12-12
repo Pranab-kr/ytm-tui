@@ -3,6 +3,8 @@
 //! the count/year/subscribers on the right. Keeping them on the same renderer is
 //! what stops the columns drifting between panes.
 
+use std::borrow::Cow;
+
 use crate::{
     app::AppState,
     theme::Theme,
@@ -29,7 +31,7 @@ pub fn draw_home(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut a
         };
         match home_row {
             HomeRow::Heading(title) => row::Row {
-                title: title.clone(),
+                title: Cow::Borrowed(title.as_str()),
                 heading: true,
                 ..row::Row::default()
             },
@@ -37,95 +39,125 @@ pub fn draw_home(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut a
                 let is_sel = idx == s.selected;
                 // Only tracks can be multi-selected; a library card has no
                 // video id to mark.
-                let marked = match &i.target {
-                    HomeTarget::Track(v) => s.marked.contains(v),
-                    _ => false,
+                let (marked, downloaded) = match &i.target {
+                    HomeTarget::Track(v) => (s.marked.contains(v), s.downloaded_ids.contains(v)),
+                    _ => (false, false),
                 };
                 row::Row {
-                    title: i.title.clone(),
-                    subtitle: i.subtitle.clone(),
+                    title: Cow::Borrowed(i.title.as_str()),
+                    subtitle: Cow::Borrowed(i.subtitle.as_str()),
                     album: None,
-                    right: i.kind_label().to_owned(),
-                    thumbnail: i.thumbnail_url.clone(),
-                    marker: if marked {
-                        "\u{2022} ".to_owned()
-                    } else {
-                        String::new()
-                    },
+                    right: Cow::Borrowed(i.kind_label()),
+                    thumbnail: i.thumbnail_url.as_deref(),
+                    marker: Cow::Borrowed(if marked { "\u{2022} " } else { "" }),
                     accent: false,
                     marked: is_sel || marked,
                     heading: false,
+                    explicit: false,
+                    downloaded,
                 }
             }
         }
     });
 }
 
+fn playlist_row<'a>(idx: usize, selected: usize, p: &'a ytm_core::Playlist) -> row::Row<'a> {
+    let subtitle = match p.track_count {
+        Some(n) => Cow::Owned(format!("Playlist \u{2022} {n} tracks")),
+        None => Cow::Borrowed("Playlist \u{2022} ?"),
+    };
+    row::Row {
+        title: Cow::Borrowed(p.title.as_str()),
+        subtitle,
+        right: Cow::Borrowed(if p.is_system { READONLY } else { "" }),
+        thumbnail: p.thumbnail_url.as_deref(),
+        marked: idx == selected,
+        ..row::Row::default()
+    }
+}
+
 pub fn draw_playlists(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::ArtCache) {
-    // The filtered view, not `s.playlists`: the reducer counts and indexes this
-    // list, so drawing the raw one makes `/` appear to do nothing and puts the
-    // cursor on a different row than Enter acts on.
-    let rows = s.visible_playlists();
-    row::draw_list(f, area, s, t, art, rows.len(), |idx| {
-        let Some(p) = rows.get(idx) else {
-            return row::Row::default();
-        };
-        let count = match p.track_count {
-            Some(n) => format!("{n} tracks"),
-            None => "?".to_owned(),
-        };
-        row::Row {
-            title: p.title.clone(),
-            subtitle: format!("Playlist \u{2022} {count}"),
-            right: if p.is_system {
-                READONLY.to_owned()
-            } else {
-                String::new()
-            },
-            thumbnail: p.thumbnail_url.clone(),
-            marked: idx == s.selected,
-            ..row::Row::default()
-        }
-    });
+    if !s.is_filtering() {
+        row::draw_list(f, area, s, t, art, s.playlists.len(), |idx| {
+            s.playlists
+                .get(idx)
+                .map(|p| playlist_row(idx, s.selected, p))
+                .unwrap_or_default()
+        });
+    } else {
+        let rows = s.visible_playlists();
+        row::draw_list(f, area, s, t, art, rows.len(), |idx| {
+            rows.get(idx)
+                .copied()
+                .map(|p| playlist_row(idx, s.selected, p))
+                .unwrap_or_default()
+        });
+    }
+}
+
+fn album_row<'a>(idx: usize, selected: usize, a: &'a ytm_core::Album) -> row::Row<'a> {
+    let artists: Cow<'a, str> = match a.artists.as_slice() {
+        [] => Cow::Borrowed("Unknown artist"),
+        [only] => Cow::Borrowed(only.as_str()),
+        many => Cow::Owned(many.join(", ")),
+    };
+    row::Row {
+        title: Cow::Borrowed(a.title.as_str()),
+        subtitle: artists,
+        right: Cow::Borrowed(a.year.as_deref().unwrap_or("\u{2014}")),
+        thumbnail: a.thumbnail_url.as_deref(),
+        marked: idx == selected,
+        ..row::Row::default()
+    }
 }
 
 pub fn draw_albums(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::ArtCache) {
-    let rows = s.visible_albums();
-    row::draw_list(f, area, s, t, art, rows.len(), |idx| {
-        let Some(a) = rows.get(idx) else {
-            return row::Row::default();
-        };
-        let artists = if a.artists.is_empty() {
-            "Unknown artist".to_owned()
-        } else {
-            a.artists.join(", ")
-        };
-        row::Row {
-            title: a.title.clone(),
-            subtitle: artists,
-            right: a.year.clone().unwrap_or_else(|| "\u{2014}".to_owned()),
-            thumbnail: a.thumbnail_url.clone(),
-            marked: idx == s.selected,
-            ..row::Row::default()
-        }
-    });
+    if !s.is_filtering() {
+        row::draw_list(f, area, s, t, art, s.albums.len(), |idx| {
+            s.albums
+                .get(idx)
+                .map(|a| album_row(idx, s.selected, a))
+                .unwrap_or_default()
+        });
+    } else {
+        let rows = s.visible_albums();
+        row::draw_list(f, area, s, t, art, rows.len(), |idx| {
+            rows.get(idx)
+                .copied()
+                .map(|a| album_row(idx, s.selected, a))
+                .unwrap_or_default()
+        });
+    }
+}
+
+fn artist_row<'a>(idx: usize, selected: usize, a: &'a ytm_core::Artist) -> row::Row<'a> {
+    row::Row {
+        title: Cow::Borrowed(a.name.as_str()),
+        subtitle: Cow::Borrowed("Artist"),
+        right: Cow::Borrowed(a.subscribers.as_deref().unwrap_or("")),
+        thumbnail: a.thumbnail_url.as_deref(),
+        marked: idx == selected,
+        ..row::Row::default()
+    }
 }
 
 pub fn draw_artists(f: &mut Frame, area: Rect, s: &AppState, t: &Theme, art: &mut art::ArtCache) {
-    let rows = s.visible_artists();
-    row::draw_list(f, area, s, t, art, rows.len(), |idx| {
-        let Some(a) = rows.get(idx) else {
-            return row::Row::default();
-        };
-        row::Row {
-            title: a.name.clone(),
-            subtitle: "Artist".to_owned(),
-            right: a.subscribers.clone().unwrap_or_default(),
-            thumbnail: a.thumbnail_url.clone(),
-            marked: idx == s.selected,
-            ..row::Row::default()
-        }
-    });
+    if !s.is_filtering() {
+        row::draw_list(f, area, s, t, art, s.artists.len(), |idx| {
+            s.artists
+                .get(idx)
+                .map(|a| artist_row(idx, s.selected, a))
+                .unwrap_or_default()
+        });
+    } else {
+        let rows = s.visible_artists();
+        row::draw_list(f, area, s, t, art, rows.len(), |idx| {
+            rows.get(idx)
+                .copied()
+                .map(|a| artist_row(idx, s.selected, a))
+                .unwrap_or_default()
+        });
+    }
 }
 
 #[cfg(test)]

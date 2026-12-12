@@ -230,7 +230,6 @@ impl StorageConfig {
     /// Return the resolved download directory:
     /// If configured, expand leading `~/` if present.
     /// If unset, default to `~/Music/ytm` or system audio directory.
-    #[allow(dead_code)]
     pub fn download_dir(&self) -> PathBuf {
         if let Some(dir) = &self.download_dir {
             expand_tilde(dir)
@@ -317,11 +316,16 @@ pub const EXAMPLE_TOML: &str = include_str!("../../../config.example.toml");
 
 /// Cross-platform home directory lookup (`BaseDirs`, falling back to `HOME`
 /// and `USERPROFILE` so tilde expansion works identically on Linux and Windows).
+/// Memoized for the process lifetime to avoid repeated OS known-folder queries.
 pub fn home_dir() -> Option<PathBuf> {
-    directories::BaseDirs::new()
-        .map(|d| d.home_dir().to_path_buf())
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        directories::BaseDirs::new()
+            .map(|d| d.home_dir().to_path_buf())
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+    })
+    .clone()
 }
 
 /// Cross-platform `~` expansion so `cookie_file = "~/.config/..."` or
@@ -395,14 +399,21 @@ pub fn auto_theme_name() -> String {
 pub mod paths {
     use directories::ProjectDirs;
     use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    fn project_dirs() -> Option<&'static ProjectDirs> {
+        static DIRS: OnceLock<Option<ProjectDirs>> = OnceLock::new();
+        DIRS.get_or_init(|| ProjectDirs::from("", "", "ytm-tui"))
+            .as_ref()
+    }
 
     pub fn config_dir() -> PathBuf {
-        ProjectDirs::from("", "", "ytm-tui")
+        project_dirs()
             .map(|d| d.config_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."))
     }
     pub fn cache_dir() -> PathBuf {
-        ProjectDirs::from("", "", "ytm-tui")
+        project_dirs()
             .map(|d| d.cache_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."))
     }

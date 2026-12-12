@@ -2,9 +2,17 @@
 //! if the platform bus is unavailable, the app runs exactly as before.
 
 use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, PlatformConfig};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use ytm_player::player::PlayerCommand;
 
+#[cfg(test)]
 pub fn to_command(ev: MediaControlEvent) -> Option<PlayerCommand> {
+    to_command_with_step(ev, 5)
+}
+
+pub fn to_command_with_step(ev: MediaControlEvent, seek_step_secs: i64) -> Option<PlayerCommand> {
+    let step = seek_step_secs.max(1);
     Some(match ev {
         MediaControlEvent::Toggle => PlayerCommand::TogglePause,
         MediaControlEvent::Play => PlayerCommand::Resume,
@@ -26,9 +34,11 @@ pub fn to_command(ev: MediaControlEvent) -> Option<PlayerCommand> {
         MediaControlEvent::SeekBy(souvlaki::SeekDirection::Backward, d) => {
             PlayerCommand::SeekRelative(-((d.as_secs_f64().round() as i64).max(1)))
         }
-        MediaControlEvent::Seek(souvlaki::SeekDirection::Forward) => PlayerCommand::SeekRelative(5),
+        MediaControlEvent::Seek(souvlaki::SeekDirection::Forward) => {
+            PlayerCommand::SeekRelative(step)
+        }
         MediaControlEvent::Seek(souvlaki::SeekDirection::Backward) => {
-            PlayerCommand::SeekRelative(-5)
+            PlayerCommand::SeekRelative(-step)
         }
         _ => return None,
     })
@@ -37,14 +47,17 @@ pub fn to_command(ev: MediaControlEvent) -> Option<PlayerCommand> {
 /// Owned metadata, so it is testable without a live bus. `souvlaki::MediaMetadata`
 /// borrows every field, which cannot outlive a function building it from `AppState`;
 /// owning it here is what makes the mapping a pure function.
+#[cfg(test)]
 pub struct OwnedMetadata {
     pub title: Option<String>,
     pub artist: Option<String>,
+    #[allow(dead_code)]
     pub album: Option<String>,
     pub cover_url: Option<String>,
     pub duration: Option<std::time::Duration>,
 }
 
+#[cfg(test)]
 pub fn metadata_of(s: &ytm_tui::app::AppState) -> OwnedMetadata {
     match &s.now_playing {
         None => OwnedMetadata {
@@ -103,16 +116,34 @@ pub struct MediaHandle {
     _win_window: Option<win_smtc::HiddenWindow>,
 }
 
-/// Push only the current track metadata to the OS.
+/// Push only the current track metadata to the OS, borrowing directly from
+/// `AppState` without cloning title/album/cover strings.
 pub fn update_metadata(handle: &mut MediaHandle, s: &ytm_tui::app::AppState) {
-    let m = metadata_of(s);
-    if let Err(e) = handle.controls.set_metadata(MediaMetadata {
-        title: m.title.as_deref(),
-        album: m.album.as_deref(),
-        artist: m.artist.as_deref(),
-        cover_url: m.cover_url.as_deref(),
-        duration: m.duration,
-    }) {
+    let res = match &s.now_playing {
+        None => handle.controls.set_metadata(MediaMetadata {
+            title: None,
+            album: None,
+            artist: None,
+            cover_url: None,
+            duration: None,
+        }),
+        Some(t) => {
+            let dur_secs = if s.duration.as_secs() > 0 {
+                s.duration.as_secs()
+            } else {
+                t.duration.as_secs()
+            };
+            let artist = t.artist_display_cow();
+            handle.controls.set_metadata(MediaMetadata {
+                title: Some(t.title.as_str()),
+                album: t.album.as_deref(),
+                artist: Some(artist.as_ref()),
+                cover_url: t.thumbnail_url.as_deref(),
+                duration: (dur_secs > 0).then(|| std::time::Duration::from_secs(dur_secs)),
+            })
+        }
+    };
+    if let Err(e) = res {
         tracing::debug!(error = ?e, "could not set OS media metadata");
     }
 }
@@ -144,7 +175,17 @@ pub fn update(handle: &mut MediaHandle, s: &ytm_tui::app::AppState) {
 /// Returns `None` when the platform has no media-control bus — not an error. The
 /// handler runs on souvlaki's own thread, so it may only send: it has no access to
 /// `AppState`, which the event loop owns.
+#[cfg(test)]
 pub fn attach(tx: tokio::sync::mpsc::UnboundedSender<PlayerCommand>) -> Option<MediaHandle> {
+    attach_with_seek_step(tx, Arc::new(AtomicI64::new(5)))
+}
+
+/// Same as [`attach`], honoring a live-configurable seek step for OS media-key
+/// `Seek` events.
+pub fn attach_with_seek_step(
+    tx: tokio::sync::mpsc::UnboundedSender<PlayerCommand>,
+    seek_step_secs: Arc<AtomicI64>,
+) -> Option<MediaHandle> {
     #[cfg(windows)]
     let (hwnd, win_window) = match win_smtc::HiddenWindow::spawn() {
         Some(w) => (Some(w.hwnd()), Some(w)),
@@ -170,7 +211,7 @@ pub fn attach(tx: tokio::sync::mpsc::UnboundedSender<PlayerCommand>) -> Option<M
         }
     };
     if let Err(e) = controls.attach(move |ev| {
-        if let Some(cmd) = to_command(ev) {
+        if let Some(cmd) = to_command_with_step(ev, seek_step_secs.load(Ordering::Relaxed)) {
             let _ = tx.send(cmd);
         }
     }) {

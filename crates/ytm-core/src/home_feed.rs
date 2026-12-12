@@ -63,14 +63,14 @@ pub fn continuation_token(json: &str) -> Option<String> {
 }
 
 fn shelf(section: &Value) -> Option<HomeShelf> {
-    let shelf = section.pointer("/musicCarouselShelfRenderer")?;
+    let shelf = section.get("musicCarouselShelfRenderer")?;
     let title = shelf
         .pointer("/header/musicCarouselShelfBasicHeaderRenderer/title/runs/0/text")
         .and_then(Value::as_str)
         .unwrap_or("Recommended")
         .to_owned();
     let items: Vec<HomeItem> = shelf
-        .pointer("/contents")?
+        .get("contents")?
         .as_array()?
         .iter()
         .filter_map(card)
@@ -87,7 +87,7 @@ fn shelf(section: &Value) -> Option<HomeShelf> {
 /// interchangeable: `musicTwoRowItemRenderer` for page 1's artwork cards,
 /// `musicResponsiveListItemRenderer` for the page-2 list rows ("Quick picks").
 fn card(item: &Value) -> Option<HomeItem> {
-    if let Some(r) = item.pointer("/musicResponsiveListItemRenderer") {
+    if let Some(r) = item.get("musicResponsiveListItemRenderer") {
         return list_row(r);
     }
     two_row_card(item)
@@ -96,7 +96,7 @@ fn card(item: &Value) -> Option<HomeItem> {
 /// The list-row shape: title and byline live in `flexColumns`, and the video id
 /// in `playlistItemData`.
 fn list_row(r: &Value) -> Option<HomeItem> {
-    let columns = r.pointer("/flexColumns").and_then(Value::as_array)?;
+    let columns = r.get("flexColumns").and_then(Value::as_array)?;
 
     /// The joined text of one flex column.
     fn column_text(col: &Value) -> Option<String> {
@@ -146,7 +146,7 @@ fn list_row(r: &Value) -> Option<HomeItem> {
 }
 
 fn two_row_card(item: &Value) -> Option<HomeItem> {
-    let r = item.pointer("/musicTwoRowItemRenderer")?;
+    let r = item.get("musicTwoRowItemRenderer")?;
     let title = r
         .pointer("/title/runs/0/text")
         .and_then(Value::as_str)
@@ -176,7 +176,7 @@ fn two_row_card(item: &Value) -> Option<HomeItem> {
     Some(HomeItem {
         title,
         subtitle,
-        target: target(r.pointer("/navigationEndpoint")?)?,
+        target: target(r.get("navigationEndpoint")?)?,
         thumbnail_url,
     })
 }
@@ -190,7 +190,7 @@ fn target(nav: &Value) -> Option<HomeTarget> {
     {
         return Some(HomeTarget::Track(VideoId::from(v)));
     }
-    let browse = nav.pointer("/browseEndpoint")?;
+    let browse = nav.get("browseEndpoint")?;
     let id = browse.get("browseId").and_then(Value::as_str)?;
     let page_type = browse
         .pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
@@ -212,7 +212,7 @@ fn target(nav: &Value) -> Option<HomeTarget> {
 /// lists only explicitly saved albums, so it is empty for most accounts. `year`
 /// stays `None`: the second line is a byline ("Example Name • EP"), not a year.
 pub fn albums_from_shelves(shelves: &[HomeShelf]) -> Vec<crate::model::Album> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::<&str>::new();
     shelves
         .iter()
         .flat_map(|s| &s.items)
@@ -222,7 +222,7 @@ pub fn albums_from_shelves(shelves: &[HomeShelf]) -> Vec<crate::model::Album> {
         })
         // One album can appear in several shelves; a list repeating it reads as
         // a bug.
-        .filter(|(id, _)| seen.insert((*id).clone()))
+        .filter(|(id, _)| seen.insert(id.as_str()))
         .map(|(id, i)| crate::model::Album {
             id: id.clone(),
             title: i.title.clone(),

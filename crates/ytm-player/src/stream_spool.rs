@@ -8,14 +8,16 @@
 //! reader handle drops (avoiding Windows sharing violations).
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_TYPE, RANGE, USER_AGENT};
+use bytes::Bytes;
+use reqwest::header::{ACCEPT_RANGES, CONTENT_TYPE, RANGE, USER_AGENT};
 use symphonia_core::io::MediaSource;
+use tokio::sync::Notify;
 use ytm_core::VideoId;
 
 use crate::storage::AudioStorageManager;
@@ -27,9 +29,18 @@ pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) 
 /// download frontier instead of opening a separate HTTP Range connection.
 const NEARBY_SEEK_BYTES: u64 = 512 * 1024;
 
+/// Byte chunk size for far-ahead HTTP Range seeks and lookahead prefetch.
+const RANGE_CHUNK_SIZE: u64 = 512 * 1024;
+
 /// Maximum time a reader waits for bytes from the downloader before treating
 /// the stream as stalled.
 const READ_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Flush threshold for progressive disk writes once past initial container probing.
+const WRITE_FLUSH_THRESHOLD: u64 = 32 * 1024;
+
+/// Always flush promptly during the initial container header probe window.
+const INITIAL_PROBE_WINDOW: u64 = 64 * 1024;
 
 static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -107,6 +118,7 @@ pub fn build_stream_client() -> reqwest::Client {
     reqwest::Client::builder()
         .use_rustls_tls()
         .connect_timeout(Duration::from_secs(12))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -133,28 +145,81 @@ struct SpoolShared {
     state: Mutex<SharedState>,
     condvar: Condvar,
     cancelled: AtomicBool,
+    /// Lock-free mirror of `state.downloaded` (flushed bytes safe to read from disk).
+    downloaded_atomic: AtomicU64,
+    /// Set by `RemoteReader::read` when blocked waiting on progressive download.
+    reader_waiting: AtomicBool,
+    /// Wakes `download_loop` immediately on cancellation instead of waiting for network timeout.
+    cancel_notify: Notify,
 }
 
 struct RemoteReader {
     /// Handle to the `.part` file being progressively written by the background task.
     file: Option<File>,
+    /// Current OS file offset of `self.file`, avoiding redundant `seek()` syscalls.
+    file_pos: u64,
     part_path: PathBuf,
     pos: u64,
     total_len: Option<u64>,
     accept_ranges: bool,
-    url: String,
+    url: Arc<str>,
     client: reqwest::Client,
     rt: tokio::runtime::Handle,
     shared: Arc<SpoolShared>,
     vault: Option<VaultTarget>,
     /// Secondary ranged HTTP buffer used when seeking far ahead of `downloaded`.
     range_buf: Option<RangeCursor>,
+    /// Async prefetch of the next 512 KiB range chunk while consuming `range_buf`.
+    prefetch_range: Option<(u64, tokio::task::JoinHandle<io::Result<Bytes>>)>,
 }
 
 struct RangeCursor {
     start_offset: u64,
-    pos: u64,
-    bytes: Vec<u8>,
+    bytes: Bytes,
+}
+
+async fn fetch_range_bytes(
+    client: reqwest::Client,
+    url: Arc<str>,
+    offset: u64,
+    total_len: Option<u64>,
+) -> io::Result<Bytes> {
+    if let Some(total) = total_len
+        && offset >= total
+    {
+        return Ok(Bytes::new());
+    }
+    let end = match total_len {
+        Some(total) if total > 0 => (offset + RANGE_CHUNK_SIZE - 1).min(total - 1),
+        _ => offset + RANGE_CHUNK_SIZE - 1,
+    };
+    let range_header = format!("bytes={offset}-{end}");
+    let resp = tokio::time::timeout(
+        Duration::from_secs(12),
+        client
+            .get(url.as_ref())
+            .header(USER_AGENT, BROWSER_USER_AGENT)
+            .header(RANGE, range_header)
+            .send(),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "range request timed out"))?
+    .map_err(|e| io::Error::other(e.to_string()))?;
+
+    let code = resp.status().as_u16();
+    if code == 403 || code == 410 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("range HTTP {code}"),
+        ));
+    }
+    if !resp.status().is_success() {
+        return Err(io::Error::other(format!("range HTTP {code}")));
+    }
+    tokio::time::timeout(Duration::from_secs(12), resp.bytes())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "range read timed out"))?
+        .map_err(|e| io::Error::other(e.to_string()))
 }
 
 impl RemoteReader {
@@ -177,15 +242,17 @@ impl RemoteReader {
             .unwrap_or("stream");
         let part_path = dir.join(format!("{stem}.{}.{seq}.part", std::process::id()));
 
+        let url: Arc<str> = Arc::from(url);
+
         // Perform the initial HTTP GET synchronously via the runtime handle so
         // 403/410 expired URLs fail immediately at load time.
         let req_client = client.clone();
-        let req_url = url.clone();
+        let req_url = Arc::clone(&url);
         let response = rt.block_on(async move {
             tokio::time::timeout(
                 Duration::from_secs(15),
                 req_client
-                    .get(&req_url)
+                    .get(req_url.as_ref())
                     .header(USER_AGENT, BROWSER_USER_AGENT)
                     .send(),
             )
@@ -206,12 +273,7 @@ impl RemoteReader {
             return Err(StreamOpenError::Http(status.as_u16()));
         }
 
-        let total_len = response
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .or_else(|| response.content_length());
+        let total_len = response.content_length();
         let accept_ranges = response
             .headers()
             .get(ACCEPT_RANGES)
@@ -243,17 +305,22 @@ impl RemoteReader {
             }),
             condvar: Condvar::new(),
             cancelled: AtomicBool::new(false),
+            downloaded_atomic: AtomicU64::new(0),
+            reader_waiting: AtomicBool::new(false),
+            cancel_notify: Notify::new(),
         });
 
         let bg_shared = Arc::clone(&shared);
         let bg_client = client.clone();
-        let bg_url = url.clone();
+        let bg_url = Arc::clone(&url);
+        let bg_part_path = part_path.clone();
         rt.spawn(async move {
-            download_loop(bg_client, bg_url, response, writer, bg_shared).await;
+            download_loop(bg_client, bg_url, response, writer, bg_part_path, bg_shared).await;
         });
 
         Ok(Self {
             file: Some(reader),
+            file_pos: 0,
             part_path,
             pos: 0,
             total_len,
@@ -264,54 +331,73 @@ impl RemoteReader {
             shared,
             vault,
             range_buf: None,
+            prefetch_range: None,
         })
     }
 
-    /// Fetch a chunk directly via HTTP Range when seeking far past `downloaded`.
+    fn cancel_prefetch_range(&mut self) {
+        if let Some((_, handle)) = self.prefetch_range.take() {
+            handle.abort();
+        }
+    }
+
+    fn maybe_prefetch_next_range(&mut self, rc_start: u64, rc_len: u64) {
+        if self.prefetch_range.is_some() || rc_len == 0 {
+            return;
+        }
+        let next_offset = rc_start.saturating_add(rc_len);
+        if self.total_len.is_some_and(|t| next_offset >= t) {
+            return;
+        }
+        if self.pos >= rc_start.saturating_add(rc_len / 2) {
+            let client = self.client.clone();
+            let url = Arc::clone(&self.url);
+            let total_len = self.total_len;
+            let handle = self
+                .rt
+                .spawn(fetch_range_bytes(client, url, next_offset, total_len));
+            self.prefetch_range = Some((next_offset, handle));
+        }
+    }
+
+    /// Fetch a chunk directly via HTTP Range when seeking far past `downloaded`,
+    /// reusing an already-prefetched chunk when available.
     fn fetch_range_chunk(&mut self, offset: u64) -> io::Result<()> {
-        const CHUNK_SIZE: u64 = 512 * 1024;
-        let end = match self.total_len {
-            Some(total) if total > 0 => (offset + CHUNK_SIZE - 1).min(total - 1),
-            _ => offset + CHUNK_SIZE - 1,
-        };
         if let Some(total) = self.total_len
             && offset >= total
         {
             self.range_buf = None;
+            self.cancel_prefetch_range();
             return Ok(());
         }
-        let range_header = format!("bytes={offset}-{end}");
-        let client = self.client.clone();
-        let url = self.url.clone();
-        let bytes = self.rt.block_on(async move {
-            let resp = tokio::time::timeout(
-                Duration::from_secs(12),
-                client
-                    .get(&url)
-                    .header(USER_AGENT, BROWSER_USER_AGENT)
-                    .header(RANGE, range_header)
-                    .send(),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "range request timed out"))?
-            .map_err(|e| io::Error::other(e.to_string()))?;
 
-            if !resp.status().is_success() {
-                return Err(io::Error::other(format!(
-                    "range HTTP {}",
-                    resp.status().as_u16()
-                )));
+        if let Some((pref_offset, handle)) = self.prefetch_range.take() {
+            if pref_offset == offset {
+                match self.rt.block_on(handle) {
+                    Ok(Ok(bytes)) => {
+                        self.range_buf = Some(RangeCursor {
+                            start_offset: offset,
+                            bytes,
+                        });
+                        return Ok(());
+                    }
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
+                    _ => {}
+                }
+            } else {
+                handle.abort();
             }
-            let data = tokio::time::timeout(Duration::from_secs(12), resp.bytes())
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "range read timed out"))?
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            Ok::<Vec<u8>, io::Error>(data.to_vec())
-        })?;
+        }
+
+        let bytes = self.rt.block_on(fetch_range_bytes(
+            self.client.clone(),
+            Arc::clone(&self.url),
+            offset,
+            self.total_len,
+        ))?;
 
         self.range_buf = Some(RangeCursor {
             start_offset: offset,
-            pos: offset,
             bytes,
         });
         Ok(())
@@ -320,47 +406,89 @@ impl RemoteReader {
 
 async fn download_loop(
     client: reqwest::Client,
-    url: String,
+    url: Arc<str>,
     initial_response: reqwest::Response,
-    mut writer: File,
+    writer: File,
+    part_path: PathBuf,
     shared: Arc<SpoolShared>,
 ) {
+    let mut writer = BufWriter::with_capacity(64 * 1024, writer);
     let mut response = initial_response;
     let mut written: u64 = 0;
+    let mut flushed: u64 = 0;
+    let mut header_captured: usize = 0;
     let mut retries: u32 = 0;
     const MAX_RETRIES: u32 = 3;
+
+    let abort_and_cleanup =
+        |writer: BufWriter<File>, expired: bool, error: Option<String>, shared: &SpoolShared| {
+            drop(writer);
+            let _ = std::fs::remove_file(&part_path);
+            let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            if expired {
+                st.expired = true;
+            }
+            if error.is_some() {
+                st.error = error;
+            }
+            st.finished = true;
+            shared.condvar.notify_all();
+        };
 
     loop {
         if shared.cancelled.load(Ordering::Relaxed) {
             break;
         }
-        match tokio::time::timeout(Duration::from_secs(15), response.chunk()).await {
+        let chunk_res = tokio::select! {
+            biased;
+            _ = shared.cancel_notify.notified() => break,
+            res = tokio::time::timeout(Duration::from_secs(15), response.chunk()) => res,
+        };
+        match chunk_res {
             Ok(Ok(Some(chunk))) => {
                 if chunk.is_empty() {
                     continue;
                 }
                 if let Err(e) = writer.write_all(&chunk) {
-                    let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                    st.error = Some(e.to_string());
-                    st.finished = true;
-                    shared.condvar.notify_all();
+                    abort_and_cleanup(writer, false, Some(e.to_string()), &shared);
                     return;
                 }
                 written += chunk.len() as u64;
-                let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                if st.header_bytes.len() < 64 {
-                    let need = 64 - st.header_bytes.len();
+                if header_captured < 64 {
+                    let need = 64 - header_captured;
                     let take = need.min(chunk.len());
+                    let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
                     st.header_bytes.extend_from_slice(&chunk[..take]);
+                    header_captured = st.header_bytes.len();
                 }
-                st.downloaded = written;
-                shared.condvar.notify_all();
+
+                let should_flush = written - flushed >= WRITE_FLUSH_THRESHOLD
+                    || written <= INITIAL_PROBE_WINDOW
+                    || shared.reader_waiting.load(Ordering::Acquire);
+                if should_flush {
+                    if let Err(e) = writer.flush() {
+                        abort_and_cleanup(writer, false, Some(e.to_string()), &shared);
+                        return;
+                    }
+                    flushed = written;
+                    let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.downloaded = flushed;
+                    shared.downloaded_atomic.store(flushed, Ordering::Release);
+                    shared.condvar.notify_all();
+                }
                 retries = 0;
             }
             Ok(Ok(None)) => {
-                let _ = writer.flush();
+                if let Err(e) = writer.flush() {
+                    abort_and_cleanup(writer, false, Some(e.to_string()), &shared);
+                    return;
+                }
+                flushed = written;
                 let expected = {
-                    let st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.downloaded = flushed;
+                    shared.downloaded_atomic.store(flushed, Ordering::Release);
+                    shared.condvar.notify_all();
                     st.total_len
                 };
                 // If Content-Length was known and the connection closed early,
@@ -371,72 +499,77 @@ async fn download_loop(
                     && !shared.cancelled.load(Ordering::Relaxed)
                 {
                     retries += 1;
-                    if let Ok(resp) = resume_from(&client, &url, written).await {
+                    if let Ok(resp) = resume_from(&client, url.as_ref(), written).await {
                         response = resp;
                         continue;
                     }
-                    drop(writer);
-                    let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                    st.error = Some("connection closed early".into());
-                    st.finished = true;
-                    shared.condvar.notify_all();
+                    abort_and_cleanup(
+                        writer,
+                        false,
+                        Some("connection closed early".into()),
+                        &shared,
+                    );
                     return;
                 }
                 // Drop the writer handle BEFORE marking `finished = true` so Windows
                 // allows `RemoteReader::drop` to atomically rename `.part` into cache_dir.
                 drop(writer);
                 let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.downloaded = written;
                 st.total_len = Some(written);
                 st.finished = true;
+                shared.downloaded_atomic.store(written, Ordering::Release);
                 shared.condvar.notify_all();
                 return;
             }
             Ok(Err(e)) => {
+                let _ = writer.flush();
                 if retries < MAX_RETRIES && !shared.cancelled.load(Ordering::Relaxed) {
                     retries += 1;
-                    tokio::time::sleep(Duration::from_millis(250 * u64::from(retries))).await;
-                    match resume_from(&client, &url, written).await {
+                    tokio::select! {
+                        biased;
+                        _ = shared.cancel_notify.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(250 * u64::from(retries))) => {}
+                    }
+                    if shared.cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match resume_from(&client, url.as_ref(), written).await {
                         Ok(resp) => {
                             response = resp;
                             continue;
                         }
                         Err(StreamOpenError::Expired(_)) => {
-                            let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.expired = true;
-                            st.error = Some("stream URL expired".into());
-                            st.finished = true;
-                            shared.condvar.notify_all();
+                            abort_and_cleanup(
+                                writer,
+                                true,
+                                Some("stream URL expired".into()),
+                                &shared,
+                            );
                             return;
                         }
                         Err(_) => {}
                     }
                 }
-                let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                st.error = Some(e.to_string());
-                st.finished = true;
-                shared.condvar.notify_all();
+                abort_and_cleanup(writer, false, Some(e.to_string()), &shared);
                 return;
             }
             Err(_) => {
+                let _ = writer.flush();
                 if retries < MAX_RETRIES && !shared.cancelled.load(Ordering::Relaxed) {
                     retries += 1;
-                    if let Ok(resp) = resume_from(&client, &url, written).await {
+                    if let Ok(resp) = resume_from(&client, url.as_ref(), written).await {
                         response = resp;
                         continue;
                     }
                 }
-                let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                st.error = Some("stream stalled".into());
-                st.finished = true;
-                shared.condvar.notify_all();
+                abort_and_cleanup(writer, false, Some("stream stalled".into()), &shared);
                 return;
             }
         }
     }
 
-    let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-    st.finished = true;
-    shared.condvar.notify_all();
+    abort_and_cleanup(writer, false, None, &shared);
 }
 
 async fn resume_from(
@@ -472,11 +605,8 @@ impl Read for RemoteReader {
             return Ok(0);
         }
 
-        // Check if we can serve straight from the local progressive file.
-        let downloaded = {
-            let st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.downloaded
-        };
+        // Lock-free fast check against the flushed download frontier.
+        let downloaded = self.shared.downloaded_atomic.load(Ordering::Acquire);
 
         // If the reader jumped far ahead of the progressive download, serve
         // from a Range buffer until the progressive download catches up.
@@ -484,73 +614,95 @@ impl Read for RemoteReader {
             && self.accept_ranges
             && self.pos.saturating_sub(downloaded) > NEARBY_SEEK_BYTES
         {
-            if let Some(rc) = &mut self.range_buf {
-                let end = rc.start_offset + rc.bytes.len() as u64;
-                if self.pos >= rc.start_offset && self.pos < end {
-                    let rel = (self.pos - rc.start_offset) as usize;
+            if let Some(rc) = &self.range_buf {
+                let rc_start = rc.start_offset;
+                let rc_len = rc.bytes.len() as u64;
+                let end = rc_start + rc_len;
+                if self.pos >= rc_start && self.pos < end {
+                    let rel = (self.pos - rc_start) as usize;
                     let avail = &rc.bytes[rel..];
                     let n = avail.len().min(buf.len());
                     buf[..n].copy_from_slice(&avail[..n]);
                     self.pos += n as u64;
-                    rc.pos = self.pos;
+                    self.maybe_prefetch_next_range(rc_start, rc_len);
                     return Ok(n);
                 }
             }
-            if self.fetch_range_chunk(self.pos).is_ok()
-                && let Some(rc) = &mut self.range_buf
-                && !rc.bytes.is_empty()
-            {
-                let n = rc.bytes.len().min(buf.len());
-                buf[..n].copy_from_slice(&rc.bytes[..n]);
-                self.pos += n as u64;
-                rc.pos = self.pos;
-                return Ok(n);
+            match self.fetch_range_chunk(self.pos) {
+                Ok(()) => {
+                    if let Some(rc) = &self.range_buf
+                        && !rc.bytes.is_empty()
+                    {
+                        let rc_start = rc.start_offset;
+                        let rc_len = rc.bytes.len() as u64;
+                        let n = rc.bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&rc.bytes[..n]);
+                        self.pos += n as u64;
+                        self.maybe_prefetch_next_range(rc_start, rc_len);
+                        return Ok(n);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
+                Err(_) => {}
             }
         } else {
             self.range_buf = None;
+            self.cancel_prefetch_range();
         }
 
-        // Wait until the progressive downloader has bytes at `self.pos` or ends.
-        {
-            let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            let deadline = std::time::Instant::now() + READ_STALL_TIMEOUT;
-            while st.downloaded <= self.pos && !st.finished {
-                if self.shared.cancelled.load(Ordering::Relaxed) {
-                    return Ok(0);
+        // Only lock & wait when the reader actually overtakes the flushed frontier.
+        if self.pos >= downloaded {
+            self.shared.reader_waiting.store(true, Ordering::Release);
+            let wait_res = (|| -> io::Result<Option<usize>> {
+                let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                let deadline = std::time::Instant::now() + READ_STALL_TIMEOUT;
+                while st.downloaded <= self.pos && !st.finished {
+                    if self.shared.cancelled.load(Ordering::Relaxed) {
+                        return Ok(Some(0));
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "audio stream stalled",
+                        ));
+                    }
+                    let (guard, _) = self
+                        .shared
+                        .condvar
+                        .wait_timeout(st, remaining)
+                        .unwrap_or_else(|p| p.into_inner());
+                    st = guard;
                 }
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "audio stream stalled",
-                    ));
+                if st.downloaded <= self.pos {
+                    if let Some(err) = &st.error {
+                        let kind = if st.expired {
+                            io::ErrorKind::PermissionDenied
+                        } else {
+                            io::ErrorKind::Other
+                        };
+                        return Err(io::Error::new(kind, err.clone()));
+                    }
+                    return Ok(Some(0));
                 }
-                let (guard, _) = self
-                    .shared
-                    .condvar
-                    .wait_timeout(st, remaining)
-                    .unwrap_or_else(|p| p.into_inner());
-                st = guard;
-            }
-            if st.downloaded <= self.pos {
-                if let Some(err) = &st.error {
-                    let kind = if st.expired {
-                        io::ErrorKind::PermissionDenied
-                    } else {
-                        io::ErrorKind::Other
-                    };
-                    return Err(io::Error::new(kind, err.clone()));
-                }
-                return Ok(0);
+                Ok(None)
+            })();
+            self.shared.reader_waiting.store(false, Ordering::Release);
+            if let Some(early_n) = wait_res? {
+                return Ok(early_n);
             }
         }
 
         let Some(file) = self.file.as_mut() else {
             return Ok(0);
         };
-        file.seek(SeekFrom::Start(self.pos))?;
+        if self.file_pos != self.pos {
+            file.seek(SeekFrom::Start(self.pos))?;
+            self.file_pos = self.pos;
+        }
         let n = file.read(buf)?;
         self.pos += n as u64;
+        self.file_pos = self.pos;
         Ok(n)
     }
 }
@@ -580,6 +732,7 @@ impl Seek for RemoteReader {
 
 impl Drop for RemoteReader {
     fn drop(&mut self) {
+        self.cancel_prefetch_range();
         // Close our read handle FIRST so Windows allows renaming or deleting `.part`.
         self.file.take();
 
@@ -595,13 +748,17 @@ impl Drop for RemoteReader {
         };
 
         if commit_ready
-            && let Some(vault) = &self.vault
+            && let Some(vault) = self.vault.take()
             && let Some(stem) = crate::storage::safe_file_stem(&vault.video_id)
         {
             let final_path = vault.storage.cache_dir().join(format!("{stem}.{ext}"));
             if !final_path.exists() {
                 if std::fs::rename(&self.part_path, &final_path).is_ok() {
-                    let _ = vault.storage.prune_cache();
+                    // Offload directory scan + LRU unlink so dropping a finished
+                    // stream never stalls the audio decoder thread.
+                    self.rt.spawn_blocking(move || {
+                        let _ = vault.storage.prune_cache_except(Some(&vault.video_id));
+                    });
                     return;
                 }
             } else {
@@ -610,17 +767,12 @@ impl Drop for RemoteReader {
             }
         }
 
-        // Not complete (or skipped early): stop background download & delete `.part`.
-        self.shared.cancelled.store(true, Ordering::Relaxed);
+        // Not complete (or skipped early): wake `download_loop` immediately so
+        // it drops its writer and deletes `.part` without stalling this thread.
+        self.shared.cancelled.store(true, Ordering::Release);
+        self.shared.cancel_notify.notify_waiters();
         self.shared.condvar.notify_all();
-        // Best-effort cleanup; if the background writer still holds it on Windows,
-        // wait briefly for the writer to notice `cancelled` and drop.
-        for _ in 0..5 {
-            if std::fs::remove_file(&self.part_path).is_ok() || !self.part_path.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let _ = std::fs::remove_file(&self.part_path);
     }
 }
 
@@ -649,14 +801,6 @@ impl SpoolSource {
         Ok(Self(SpoolSourceInner::Remote(Box::new(
             RemoteReader::open(client, url, vault, rt)?,
         ))))
-    }
-
-    /// Signal an in-flight remote download to abort immediately (e.g., on Stop/Skip).
-    pub fn cancel(&self) {
-        if let SpoolSourceInner::Remote(r) = &self.0 {
-            r.shared.cancelled.store(true, Ordering::Relaxed);
-            r.shared.condvar.notify_all();
-        }
     }
 }
 

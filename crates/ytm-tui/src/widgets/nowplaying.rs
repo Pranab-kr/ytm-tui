@@ -52,11 +52,16 @@ fn chrome_parts(s: &AppState) -> (String, String, String) {
 /// Column the bar starts at, and how wide it is, inside a row of width `w`.
 pub fn bar_span(w: usize, s: &AppState) -> (usize, usize) {
     let (times, tail, flags) = chrome_parts(s);
+    bar_span_from_parts(w, &times, &tail, &flags)
+}
+
+fn bar_span_from_parts(w: usize, times: &str, tail: &str, flags: &str) -> (usize, usize) {
     // Columns, not bytes: the flag glyphs are multi-byte but one column wide.
-    let chrome = display_width(&times) + display_width(&tail) + display_width(&flags);
+    let times_w = display_width(times);
+    let chrome = times_w + display_width(tail) + display_width(flags);
     let extra = if w >= 100 { WIDE_EXTRA } else { 0 };
     (
-        display_width(&times) + if w >= 100 { 2 } else { 0 },
+        times_w + if w >= 100 { 2 } else { 0 },
         w.saturating_sub(chrome + extra),
     )
 }
@@ -159,22 +164,28 @@ pub fn draw(
 
     // Continue both pane dividers through the margin to the transport rule.
     let div = crate::render::sidebar_width_for(area.width);
-    let rule_style = Style::default().fg(t.divider());
+    let rule_fg = t.divider();
+    let rule_style = Style::default().fg(rule_fg);
     if area.height > RULE_ROW {
         let rule = rows[RULE_ROW as usize];
-        f.render_widget(Paragraph::new("─".repeat(w)).style(rule_style), rule);
         if div > 0 {
             f.render_widget(
                 Block::default().style(Style::default().bg(t.surface())),
                 Rect::new(area.x, area.y, div, 1),
             );
         }
+        let buf = f.buffer_mut();
+        for x in rule.x..rule.right() {
+            buf[(x, rule.y)].set_symbol("─").set_fg(rule_fg);
+        }
         for x in [(div > 0).then_some(area.x + div), right_divider]
             .into_iter()
             .flatten()
         {
-            f.render_widget(Span::styled("│", rule_style), Rect::new(x, area.y, 1, 1));
-            f.render_widget(Span::styled("┴", rule_style), Rect::new(x, rule.y, 1, 1));
+            if x < area.right() {
+                buf[(x, area.y)].set_symbol("│").set_fg(rule_fg);
+                buf[(x, rule.y)].set_symbol("┴").set_fg(rule_fg);
+            }
         }
     }
 
@@ -225,7 +236,7 @@ pub fn draw(
             };
             let sep = " \u{2014} ";
             let sep_w = display_width(sep);
-            let artist_raw = track.artist_display();
+            let artist_raw = track.artist_display_cow();
             let avail = usize::from(title_area.width).saturating_sub(prefix_w + sep_w);
             let title_budget =
                 (avail * 3 / 5).max(avail.saturating_sub(display_width(&artist_raw)));
@@ -257,8 +268,8 @@ pub fn draw(
         pos as f64 / dur as f64
     };
 
-    let (times, tail, _) = chrome_parts(s);
-    let (start, bar_w) = bar_span(w, s);
+    let (times, tail, flags) = chrome_parts(s);
+    let (start, bar_w) = bar_span_from_parts(w, &times, &tail, &flags);
     let mut spans = vec![
         Span::raw(if wide { "  " } else { "" }),
         Span::styled(times, Style::default().fg(t.accent)),

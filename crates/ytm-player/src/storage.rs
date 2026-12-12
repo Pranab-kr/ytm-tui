@@ -1,9 +1,11 @@
 //! Local audio storage management and lookahead cache.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use ytm_core::VideoId;
 
 /// Audio extensions probed in preference order.
@@ -18,6 +20,11 @@ pub const YTDLP_AUDIO_FORMAT: &str = "bestaudio[protocol^=http][protocol!*=m3u8]
 /// Global prune lock so concurrent prefetch/vault commits never race on
 /// reading metadata and unlinking files in the same cache directory.
 static PRUNE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serializes atomic writes to `loudness.json` so concurrent threads in the
+/// same process never collide on `.tmp` paths or reorder older snapshots.
+static LOUDNESS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static LOUDNESS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Validate a `VideoId` before interpolating it into a filesystem path.
 /// Rejects path separators, traversal segments, empty strings, and Windows
@@ -34,32 +41,15 @@ pub fn safe_file_stem(id: &VideoId) -> Option<&str> {
     {
         return None;
     }
-    let upper = s.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    ) {
+    if s.len() <= 4
+        && (s.eq_ignore_ascii_case("CON")
+            || s.eq_ignore_ascii_case("PRN")
+            || s.eq_ignore_ascii_case("AUX")
+            || s.eq_ignore_ascii_case("NUL")
+            || ((s.len() == 4)
+                && (s[..3].eq_ignore_ascii_case("COM") || s[..3].eq_ignore_ascii_case("LPT"))
+                && matches!(s.as_bytes()[3], b'1'..=b'9')))
+    {
         return None;
     }
     Some(s)
@@ -132,6 +122,9 @@ impl AudioStorageManager {
         if !loudness_lufs.is_finite() || !(-60.0..=10.0).contains(&loudness_lufs) {
             return;
         }
+        let _write_guard = LOUDNESS_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let snapshot = {
             let mut guard = self
                 .loudness_cache
@@ -159,9 +152,10 @@ impl AudioStorageManager {
             if let Some(parent) = self.loudness_cache_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            let seq = LOUDNESS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp = self
                 .loudness_cache_path
-                .with_extension(format!("json.{}.tmp", std::process::id()));
+                .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
             if std::fs::write(&tmp, &json).is_ok()
                 && std::fs::rename(&tmp, &self.loudness_cache_path).is_err()
             {
@@ -196,10 +190,8 @@ impl AudioStorageManager {
         self.cache_size_mb
     }
 
-    /// Look for a local audio file corresponding to `id`.
-    /// Checks `download_dir` first (permanent downloads), then `cache_dir` (lookahead/vault cache).
-    /// Bumps `mtime` on cache hits so LRU reflects actual playback recency (NTFS disables `atime`).
-    pub fn find_local_audio(&self, id: &VideoId) -> Option<PathBuf> {
+    /// Look for a permanent offline download in `download_dir`.
+    pub fn find_downloaded_audio(&self, id: &VideoId) -> Option<PathBuf> {
         let stem = safe_file_stem(id)?;
         for ext in AUDIO_EXTENSIONS {
             let p = self.download_dir.join(format!("{stem}{ext}"));
@@ -207,15 +199,115 @@ impl AudioStorageManager {
                 return Some(p);
             }
         }
+        None
+    }
+
+    /// Look for a cached audio file in `cache_dir` without modifying its `mtime`.
+    pub fn find_cached_audio(&self, id: &VideoId) -> Option<PathBuf> {
+        let stem = safe_file_stem(id)?;
         for ext in AUDIO_EXTENSIONS {
             let p = self.cache_dir.join(format!("{stem}{ext}"));
             if p.is_file() {
-                // Best-effort mtime bump so LRU eviction keeps recently replayed tracks.
-                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&p) {
-                    let _ = file.set_modified(std::time::SystemTime::now());
-                }
                 return Some(p);
             }
+        }
+        None
+    }
+
+    /// Remove any permanent downloaded audio files for `id` in `download_dir`.
+    /// Returns the number of files deleted.
+    pub fn delete_downloaded_audio(&self, id: &VideoId) -> usize {
+        let Some(stem) = safe_file_stem(id) else {
+            return 0;
+        };
+        let mut deleted = 0;
+        for ext in AUDIO_EXTENSIONS {
+            let p = self.download_dir.join(format!("{stem}{ext}"));
+            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                deleted += 1;
+            }
+        }
+        deleted
+    }
+
+    /// Sweep orphaned `.part`/`.tmp` spool files left in `cache_dir` by prior
+    /// runs, and stale derived cookie jars from dead PIDs in the system temp dir.
+    pub fn sweep_stale_temp_files(&self) -> usize {
+        let my_pid = std::process::id().to_string();
+        let now = SystemTime::now();
+        let mut removed = 0;
+
+        if let Ok(entries) = std::fs::read_dir(&self.cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_temp = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("part") || e.eq_ignore_ascii_case("tmp")
+                });
+                if !is_temp {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let belongs_to_self = name.split('.').any(|seg| seg == my_pid);
+                let is_old = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age > Duration::from_secs(600));
+                if (!belongs_to_self || is_old) && std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+
+        let cookie_prefix = "ytm-tui-cookies-";
+        let my_cookie_prefix = format!("{cookie_prefix}{my_pid}-");
+        if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with(cookie_prefix) || name.starts_with(&my_cookie_prefix) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let is_stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age > Duration::from_secs(3600));
+                if is_stale && std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+
+        removed
+    }
+
+    /// Look for a local audio file corresponding to `id`.
+    /// Checks `download_dir` first (permanent downloads), then `cache_dir` (lookahead/vault cache).
+    /// Bumps `mtime` on cache hits so LRU reflects actual playback recency (NTFS disables `atime`).
+    pub fn find_local_audio(&self, id: &VideoId) -> Option<PathBuf> {
+        if let Some(p) = self.find_downloaded_audio(id) {
+            return Some(p);
+        }
+        if let Some(p) = self.find_cached_audio(id) {
+            // Best-effort mtime bump so LRU eviction keeps recently replayed tracks.
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&p) {
+                let _ = file.set_modified(SystemTime::now());
+            }
+            return Some(p);
         }
         None
     }
@@ -281,7 +373,7 @@ impl AudioStorageManager {
         let mut pruned = 0;
 
         for (_time, size, path) in entries {
-            if total_size <= target_size && total_size <= max_bytes {
+            if total_size <= target_size {
                 break;
             }
             if std::fs::remove_file(&path).is_ok() {
@@ -326,6 +418,10 @@ impl AudioStorageManager {
         // Set `current_dir` and pass a bare relative template so `%` characters
         // in user directory paths (e.g. on Windows) are never interpreted by yt-dlp.
         cmd.current_dir(dir).args([
+            "--no-config",
+            "--no-progress",
+            "--socket-timeout",
+            "15",
             "-f",
             YTDLP_AUDIO_FORMAT,
             "--no-playlist",
@@ -399,7 +495,8 @@ impl AudioStorageManager {
     }
 }
 
-/// Run a `std::process::Command` with a hard timeout, killing the child if it hangs.
+/// Run a `std::process::Command` with a hard timeout, draining stdout/stderr
+/// concurrently so the child never deadlocks on a full OS pipe buffer.
 fn run_with_timeout(
     mut cmd: std::process::Command,
     timeout: Duration,
@@ -413,18 +510,33 @@ fn run_with_timeout(
         _ => crate::resolver::ResolveError::Failed(e.to_string()),
     })?;
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let start = std::time::Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| crate::resolver::ResolveError::Failed(e.to_string()));
-            }
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
                     return Err(crate::resolver::ResolveError::Failed(
                         "yt-dlp download timed out".to_owned(),
                     ));
@@ -433,10 +545,21 @@ fn run_with_timeout(
             }
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
                 return Err(crate::resolver::ResolveError::Failed(e.to_string()));
             }
         }
-    }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(test)]
@@ -574,6 +697,47 @@ mod tests {
         assert!((mgr2.cached_loudness(&id).unwrap() - (-7.16)).abs() < 1e-4);
         assert_eq!(mgr2.cached_loudness(&VideoId::from("bad_nan")), None);
         assert_eq!(mgr2.cached_loudness(&VideoId::from("bad_range")), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn delete_downloaded_audio_removes_exact_extension_and_sweep_cleans_stale_parts() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("ytm-storage-delete-{}", nanos));
+        let dl_dir = tmp.join("downloads");
+        let cache_dir = tmp.join("cache");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let id = VideoId::from("delTrack1");
+        let dl_file = dl_dir.join("delTrack1.webm");
+        std::fs::write(&dl_file, b"audio").unwrap();
+
+        // Stale .part from another PID must be swept; active .part for our PID stays.
+        let stale_part = cache_dir.join("oldTrack.99999999.0.part");
+        let own_part = cache_dir.join(format!("curTrack.{}.0.part", std::process::id()));
+        let valid_cache = cache_dir.join("cachedTrack.m4a");
+        std::fs::write(&stale_part, b"partial").unwrap();
+        std::fs::write(&own_part, b"active").unwrap();
+        std::fs::write(&valid_cache, b"complete").unwrap();
+
+        let mgr = AudioStorageManager::new(dl_dir, cache_dir, 1024);
+        assert_eq!(
+            mgr.find_cached_audio(&VideoId::from("cachedTrack")),
+            Some(valid_cache.clone())
+        );
+        assert_eq!(mgr.delete_downloaded_audio(&id), 1);
+        assert!(!dl_file.exists());
+
+        let swept = mgr.sweep_stale_temp_files();
+        assert!(swept >= 1);
+        assert!(!stale_part.exists(), "foreign PID .part must be swept");
+        assert!(own_part.exists(), "fresh own-PID .part must be preserved");
+        assert!(valid_cache.exists(), "complete cached audio must stay");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -6,7 +6,7 @@
 use crate::{
     app::{AppState, Modal},
     theme::Theme,
-    util::text::{tail_to_width, truncate_to_width},
+    util::text::{clamp_char_boundary, display_width, tail_slice, truncate_to_width},
     widgets::toast::centered_rect,
 };
 use ratatui::{
@@ -27,10 +27,6 @@ const HEIGHT_PCT: u16 = 20;
 pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     let Some(modal) = &s.modal else { return };
     if area.width == 0 || area.height == 0 {
-        return;
-    }
-
-    if matches!(modal, Modal::Help | Modal::Lyrics { .. }) {
         return;
     }
 
@@ -92,11 +88,22 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
                 truncate_to_width(title, inner_w),
                 Style::default().fg(t.fg_bright),
             )));
-            let val_with_cursor = format!("{value}{CURSOR}");
-            lines.push(Line::from(Span::styled(
-                tail_to_width(&val_with_cursor, inner_w),
-                Style::default().fg(t.fg),
-            )));
+            let cursor_at = match s.prompt_cursor {
+                Some(c) => clamp_char_boundary(value, c),
+                None => value.len(),
+            };
+            let (before, after) = value.split_at(cursor_at);
+            let left_budget = inner_w.saturating_sub(1);
+            let left = tail_slice(before, left_budget);
+            let right_budget = left_budget.saturating_sub(display_width(left));
+            lines.push(Line::from(vec![
+                Span::styled(left.to_owned(), Style::default().fg(t.fg)),
+                Span::styled(CURSOR, Style::default().fg(t.accent)),
+                Span::styled(
+                    truncate_to_width(after, right_budget),
+                    Style::default().fg(t.fg),
+                ),
+            ]));
             while lines.len() + 1 < inner_h {
                 lines.push(Line::from(""));
             }
@@ -121,7 +128,12 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
             };
 
             let mut lines = Vec::new();
-            let header = format!("Add {} track(s) to which playlist?", targets.len());
+            let noun = if targets.len() == 1 {
+                "track"
+            } else {
+                "tracks"
+            };
+            let header = format!("Add {} {noun} to which playlist?", targets.len());
             lines.push(Line::from(Span::styled(
                 truncate_to_width(&header, inner_w),
                 Style::default().fg(t.fg_bright),

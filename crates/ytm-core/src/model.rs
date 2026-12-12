@@ -1,6 +1,7 @@
 //! Domain model. Deliberately independent of ytmapi-rs so the API layer can be
 //! swapped without touching the UI.
 
+use std::borrow::Cow;
 use std::fmt;
 
 macro_rules! id_type {
@@ -65,16 +66,26 @@ id_type!(AlbumId, "A YouTube Music album/browse id.");
 impl PlaylistId {
     /// The `VL`-prefixed form, for `browse` endpoints.
     pub fn browse_form(&self) -> String {
+        self.browse_cow().into_owned()
+    }
+
+    /// Borrowing `VL`-prefixed form, avoiding allocation when already prefixed.
+    pub fn browse_cow(&self) -> Cow<'_, str> {
         if self.0.starts_with("VL") {
-            self.0.clone()
+            Cow::Borrowed(&self.0)
         } else {
-            format!("VL{}", self.0)
+            Cow::Owned(format!("VL{}", self.0))
         }
     }
 
     /// The bare form, for the mutation endpoints.
     pub fn mutation_form(&self) -> String {
-        self.0.strip_prefix("VL").unwrap_or(&self.0).to_owned()
+        self.mutation_str().to_owned()
+    }
+
+    /// Borrowing bare form, for the mutation endpoints.
+    pub fn mutation_str(&self) -> &str {
+        self.0.strip_prefix("VL").unwrap_or(&self.0)
     }
 }
 id_type!(ArtistId, "A YouTube Music artist/channel id.");
@@ -139,10 +150,15 @@ impl Track {
     }
 
     pub fn artist_display(&self) -> String {
-        if self.artists.is_empty() {
-            "Unknown artist".to_owned()
-        } else {
-            self.artists.join(", ")
+        self.artist_display_cow().into_owned()
+    }
+
+    /// Borrowing artist display string: zero allocations for 0 or 1 artist.
+    pub fn artist_display_cow(&self) -> Cow<'_, str> {
+        match self.artists.as_slice() {
+            [] => Cow::Borrowed("Unknown artist"),
+            [single] => Cow::Borrowed(single.as_str()),
+            many => Cow::Owned(many.join(", ")),
         }
     }
 
@@ -177,6 +193,26 @@ impl DownloadedTrack {
             thumbnail_url: self.thumbnail_url.clone(),
             is_explicit: false,
         }
+    }
+
+    /// Consume the downloaded record into a `Track` without cloning strings.
+    pub fn into_track(self) -> Track {
+        Track {
+            video_id: self.video_id,
+            set_video_id: None,
+            title: self.title,
+            artists: self.artists,
+            album: self.album,
+            duration: TrackDuration::from_secs(self.duration_secs),
+            thumbnail_url: self.thumbnail_url,
+            is_explicit: false,
+        }
+    }
+}
+
+impl From<DownloadedTrack> for Track {
+    fn from(dt: DownloadedTrack) -> Self {
+        dt.into_track()
     }
 }
 

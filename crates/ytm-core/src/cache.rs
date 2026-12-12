@@ -2,16 +2,22 @@
 //! anything wrong with it is fixed by deleting and rebuilding. No audio,
 //! no tokens, no secrets (NFR-6).
 
+use crate::lyrics::{LyricLine, Lyrics};
 use crate::model::*;
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
-use std::time::Duration;
+use std::borrow::Cow;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Artists are one column, joined by a byte that cannot occur in a name.
 const ARTIST_SEP: char = '\u{1}';
 const ARTIST_SEP_STR: &str = "\u{1}";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_ONLY_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+/// Negative lyrics cache TTL (7 days) so tracks without lyrics are not re-queried
+/// every replay while still allowing newly added LRCLIB entries to appear later.
+const NEGATIVE_LYRICS_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CacheError {
@@ -34,13 +40,19 @@ impl Cache {
 
     /// Opens an existing cache database in read-only mode without running
     /// migrations or write pragmas, preventing writer lock contention on both
-    /// Linux and Windows.
+    /// Linux and Windows. Uses a short busy timeout so best-effort UI preloads
+    /// never stall the terminal on transient locks.
     pub fn open_read_only(path: &std::path::Path) -> Result<Self, CacheError> {
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.busy_timeout(READ_ONLY_BUSY_TIMEOUT)?;
+        let _ = conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -2000;",
+        );
         Ok(Self { conn })
     }
 
@@ -74,9 +86,23 @@ impl Cache {
     }
 
     fn migrate(&self) -> Result<(), CacheError> {
+        // Non-writing connection pragmas first.
+        self.conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -2000;",
+        )?;
+
+        let current_version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if current_version == SCHEMA_VERSION {
+            return Ok(());
+        }
+
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             BEGIN IMMEDIATE;
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS playlists (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
@@ -98,12 +124,21 @@ impl Cache {
                 file_path TEXT NOT NULL,
                 file_size_bytes INTEGER NOT NULL,
                 downloaded_at INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS idx_downloaded_at ON downloaded_tracks (downloaded_at DESC);",
+             CREATE INDEX IF NOT EXISTS idx_downloaded_at ON downloaded_tracks (downloaded_at DESC);
+             CREATE TABLE IF NOT EXISTS lyrics (
+                video_id TEXT PRIMARY KEY,
+                synced INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                content TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL);
+             COMMIT;",
         )?;
         self.conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema', ?1)",
             params![SCHEMA_VERSION.to_string()],
         )?;
+        self.conn
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(())
     }
 
@@ -111,7 +146,7 @@ impl Cache {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM playlists", [])?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO playlists
                  (id, title, description, track_count, privacy, thumbnail_url, is_system, sort)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -135,7 +170,7 @@ impl Cache {
         tx.execute(
             "DELETE FROM tracks
              WHERE playlist_id IS NOT NULL
-               AND playlist_id NOT IN (SELECT id FROM playlists)",
+               AND NOT EXISTS (SELECT 1 FROM playlists WHERE playlists.id = tracks.playlist_id)",
             [],
         )?;
         tx.commit()?;
@@ -143,17 +178,18 @@ impl Cache {
     }
 
     pub fn load_playlists(&self) -> Result<Vec<Playlist>, CacheError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, title, description, track_count, privacy, thumbnail_url, is_system
              FROM playlists ORDER BY sort",
         )?;
         let rows = stmt.query_map([], |r| {
+            let privacy_str = r.get_ref(4)?.as_str().unwrap_or("");
             Ok(Playlist {
                 id: PlaylistId::from(r.get::<_, String>(0)?),
                 title: r.get(1)?,
                 description: r.get(2)?,
                 track_count: r.get(3)?,
-                privacy: privacy_from_str(&r.get::<_, String>(4)?),
+                privacy: privacy_from_str(privacy_str),
                 thumbnail_url: r.get(5)?,
                 is_system: r.get::<_, i64>(6)? != 0,
             })
@@ -172,7 +208,7 @@ impl Cache {
     }
 
     pub fn load_playlist_tracks(&self, playlist_id: &PlaylistId) -> Result<Vec<Track>, CacheError> {
-        self.select_tracks("playlist_id = ?1", params![playlist_id.as_str()])
+        self.select_tracks(Some(playlist_id.as_str()))
     }
 
     /// Library songs are the rows with no playlist.
@@ -181,48 +217,49 @@ impl Cache {
     }
 
     pub fn load_library_songs(&self) -> Result<Vec<Track>, CacheError> {
-        self.select_tracks("playlist_id IS NULL", params![])
+        self.select_tracks(None)
     }
 
     pub fn save_downloaded_track(&self, track: &DownloadedTrack) -> Result<(), CacheError> {
-        self.conn.execute(
+        let artists = join_artists(&track.artists);
+        let mut stmt = self.conn.prepare_cached(
             "INSERT OR REPLACE INTO downloaded_tracks
              (video_id, title, artists, album, duration_secs, thumbnail_url, file_path, file_size_bytes, downloaded_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                track.video_id.as_str(),
-                track.title,
-                track.artists.join(ARTIST_SEP_STR),
-                track.album,
-                track.duration_secs as i64,
-                track.thumbnail_url,
-                track.file_path,
-                track.file_size_bytes as i64,
-                track.downloaded_at as i64,
-            ],
         )?;
+        stmt.execute(params![
+            track.video_id.as_str(),
+            track.title,
+            artists.as_ref(),
+            track.album,
+            track.duration_secs as i64,
+            track.thumbnail_url,
+            track.file_path,
+            track.file_size_bytes as i64,
+            track.downloaded_at as i64,
+        ])?;
         Ok(())
     }
 
     pub fn remove_downloaded_track(&self, video_id: &VideoId) -> Result<(), CacheError> {
-        self.conn.execute(
-            "DELETE FROM downloaded_tracks WHERE video_id = ?1",
-            params![video_id.as_str()],
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("DELETE FROM downloaded_tracks WHERE video_id = ?1")?;
+        stmt.execute(params![video_id.as_str()])?;
         Ok(())
     }
 
     pub fn get_downloaded_tracks(&self) -> Result<Vec<DownloadedTrack>, CacheError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT video_id, title, artists, album, duration_secs, thumbnail_url, file_path, file_size_bytes, downloaded_at
-             FROM downloaded_tracks ORDER BY downloaded_at DESC"
+             FROM downloaded_tracks ORDER BY downloaded_at DESC",
         )?;
         let rows = stmt.query_map([], |r| {
-            let artists: String = r.get(2)?;
+            let artists = r.get_ref(2)?.as_str().unwrap_or("");
             Ok(DownloadedTrack {
                 video_id: VideoId::from(r.get::<_, String>(0)?),
                 title: r.get(1)?,
-                artists: split_artists(&artists),
+                artists: split_artists(artists),
                 album: r.get(3)?,
                 duration_secs: r.get::<_, i64>(4)?.max(0) as u64,
                 thumbnail_url: r.get(5)?,
@@ -237,14 +274,98 @@ impl Cache {
     pub fn is_track_downloaded(&self, video_id: &VideoId) -> Result<bool, CacheError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT EXISTS(SELECT 1 FROM downloaded_tracks WHERE video_id = ?1)")?;
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM downloaded_tracks WHERE video_id = ?1)")?;
         let exists: i64 = stmt.query_row(params![video_id.as_str()], |r| r.get(0))?;
         Ok(exists != 0)
     }
 
+    /// Persist lyrics (including precomputed romanized readings) or a negative
+    /// miss marker so offline playback and replays show lyrics instantly.
+    pub fn save_lyrics(
+        &self,
+        video_id: &VideoId,
+        lyrics: Option<&Lyrics>,
+    ) -> Result<(), CacheError> {
+        let now = unix_now_secs() as i64;
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT OR REPLACE INTO lyrics (video_id, synced, source, content, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        match lyrics {
+            Some(l) => {
+                let encoded: Vec<(Option<u64>, &str, Option<&str>)> = l
+                    .lines
+                    .iter()
+                    .map(|line| (line.time_ms, line.text.as_str(), line.reading()))
+                    .collect();
+                let content = serde_json::to_string(&encoded).unwrap_or_default();
+                stmt.execute(params![
+                    video_id.as_str(),
+                    i64::from(l.synced),
+                    l.source,
+                    content,
+                    now,
+                ])?;
+            }
+            None => {
+                stmt.execute(params![video_id.as_str(), -1i64, "", "", now])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load cached lyrics for `video_id`.
+    /// - `Ok(None)`: cache miss (or expired negative cache entry).
+    /// - `Ok(Some(None))`: fresh negative cache hit (no lyrics available).
+    /// - `Ok(Some(Some(lyrics)))`: cached lyrics ready for instant display.
+    pub fn load_lyrics(&self, video_id: &VideoId) -> Result<Option<Option<Lyrics>>, CacheError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT synced, source, content, fetched_at FROM lyrics WHERE video_id = ?1",
+        )?;
+        let row: Option<(i64, String, String, i64)> = match stmt
+            .query_row(params![video_id.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            }) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let Some((synced, source, content, fetched_at)) = row else {
+            return Ok(None);
+        };
+        if synced < 0 {
+            let age = unix_now_secs().saturating_sub(fetched_at.max(0) as u64);
+            return if age < NEGATIVE_LYRICS_TTL_SECS {
+                Ok(Some(None))
+            } else {
+                Ok(None)
+            };
+        }
+        let Ok(decoded) =
+            serde_json::from_str::<Vec<(Option<u64>, String, Option<String>)>>(&content)
+        else {
+            return Ok(None);
+        };
+        let lines = decoded
+            .into_iter()
+            .map(|(time_ms, text, reading)| LyricLine::from_parts(time_ms, text, reading))
+            .collect();
+        Ok(Some(Some(Lyrics {
+            lines,
+            synced: synced != 0,
+            source,
+        })))
+    }
+
     pub fn clear(&self) -> Result<(), CacheError> {
-        self.conn
-            .execute_batch("DELETE FROM playlists; DELETE FROM tracks;")?;
+        self.conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             DELETE FROM playlists;
+             DELETE FROM tracks;
+             DELETE FROM lyrics;
+             COMMIT;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
         Ok(())
     }
 
@@ -259,18 +380,19 @@ impl Cache {
             None => tx.execute("DELETE FROM tracks WHERE playlist_id IS NULL", [])?,
         };
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO tracks
                  (video_id, set_video_id, title, artists, album, duration,
                   thumbnail_url, is_explicit, playlist_id, sort)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             for (i, t) in tracks.iter().enumerate() {
+                let artists = join_artists(&t.artists);
                 stmt.execute(params![
                     t.video_id.as_str(),
                     t.set_video_id.as_ref().map(|s| s.as_str()),
                     t.title,
-                    t.artists.join(ARTIST_SEP_STR),
+                    artists.as_ref(),
                     t.album,
                     t.duration.as_secs() as i64,
                     t.thumbnail_url,
@@ -284,31 +406,55 @@ impl Cache {
         Ok(())
     }
 
-    fn select_tracks(
-        &self,
-        where_clause: &str,
-        args: impl rusqlite::Params,
-    ) -> Result<Vec<Track>, CacheError> {
-        let sql = format!(
+    fn select_tracks(&self, playlist_id: Option<&str>) -> Result<Vec<Track>, CacheError> {
+        const BY_PLAYLIST: &str = "SELECT video_id, set_video_id, title, artists, album, duration,
+                    thumbnail_url, is_explicit
+             FROM tracks WHERE playlist_id = ?1 ORDER BY sort";
+        const LIBRARY_SONGS: &str =
             "SELECT video_id, set_video_id, title, artists, album, duration,
                     thumbnail_url, is_explicit
-             FROM tracks WHERE {where_clause} ORDER BY sort"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(args, |r| {
-            let artists: String = r.get(3)?;
+             FROM tracks WHERE playlist_id IS NULL ORDER BY sort";
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Track> {
+            let artists = r.get_ref(3)?.as_str().unwrap_or("");
             Ok(Track {
                 video_id: VideoId::from(r.get::<_, String>(0)?),
                 set_video_id: r.get::<_, Option<String>>(1)?.map(SetVideoId::from),
                 title: r.get(2)?,
-                artists: split_artists(&artists),
+                artists: split_artists(artists),
                 album: r.get(4)?,
                 duration: TrackDuration::from_secs(r.get::<_, i64>(5)?.max(0) as u64),
                 thumbnail_url: r.get(6)?,
                 is_explicit: r.get::<_, i64>(7)? != 0,
             })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        };
+        let rows = match playlist_id {
+            Some(id) => {
+                let mut stmt = self.conn.prepare_cached(BY_PLAYLIST)?;
+                let mapped = stmt.query_map(params![id], map_row)?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut stmt = self.conn.prepare_cached(LIBRARY_SONGS)?;
+                let mapped = stmt.query_map([], map_row)?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        Ok(rows)
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn join_artists(artists: &[String]) -> Cow<'_, str> {
+    match artists {
+        [] => Cow::Borrowed(""),
+        [single] => Cow::Borrowed(single.as_str()),
+        many => Cow::Owned(many.join(ARTIST_SEP_STR)),
     }
 }
 
@@ -572,5 +718,27 @@ mod tests {
             None,
         ));
         assert!(is_corrupt_error(&corrupt));
+    }
+
+    #[test]
+    fn lyrics_round_trip_preserves_timestamps_and_romanization() {
+        let cache = Cache::open_in_memory().unwrap();
+        let vid = VideoId::from("vid_lyr");
+        assert!(cache.load_lyrics(&vid).unwrap().is_none());
+
+        let original = Lyrics {
+            lines: vec![
+                LyricLine::from_parts(Some(5_000), "사랑해".into(), Some("saranghae".into())),
+                LyricLine::from_parts(Some(10_500), "Hello".into(), None),
+            ],
+            synced: true,
+            source: "LRCLIB".into(),
+        };
+        cache.save_lyrics(&vid, Some(&original)).unwrap();
+        assert_eq!(cache.load_lyrics(&vid).unwrap(), Some(Some(original)));
+
+        let miss_id = VideoId::from("vid_none");
+        cache.save_lyrics(&miss_id, None).unwrap();
+        assert_eq!(cache.load_lyrics(&miss_id).unwrap(), Some(None));
     }
 }

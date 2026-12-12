@@ -69,6 +69,7 @@ fn restore_terminal() {
     let _ = execute!(
         io::stdout(),
         DisableMouseCapture,
+        crossterm::terminal::SetTitle(""),
         LeaveAlternateScreen,
         crossterm::cursor::Show
     );
@@ -90,6 +91,7 @@ fn install_panic_hook() {
 /// stopped honouring those tokens on InnerTube); `AuthKind::OAuth` still parses.
 async fn build_authenticated_source(
     cfg: &config::Config,
+    http_client: reqwest::Client,
 ) -> color_eyre::Result<Arc<dyn MusicSource>> {
     use ytm_core::ytmusic::YtMusicSource;
 
@@ -114,7 +116,7 @@ async fn build_authenticated_source(
                 config::Config::default_path().display()
             )
         })?;
-    let source = YtMusicSource::from_cookie_file(&path)
+    let source = YtMusicSource::from_cookie_file_with_client(&path, http_client)
         .await
         .with_context(|| {
             format!(
@@ -128,17 +130,25 @@ async fn build_authenticated_source(
 /// The TUI's source: cookies when they work, otherwise a guest session. A missing
 /// or stale cookie is no longer fatal — search, queue, and playback work without
 /// auth; `auth.kind = "oauth"` remains an error because that path cannot work.
-async fn build_source_or_guest(cfg: &config::Config) -> color_eyre::Result<Arc<dyn MusicSource>> {
+pub(crate) async fn build_source_or_guest(
+    cfg: &config::Config,
+    http_client: reqwest::Client,
+) -> color_eyre::Result<Arc<dyn MusicSource>> {
     if cfg.auth.kind == config::AuthKind::OAuth {
-        return build_authenticated_source(cfg).await;
+        return build_authenticated_source(cfg, http_client).await;
     }
-    match build_authenticated_source(cfg).await {
+    if guest_startup(cfg) {
+        return Ok(Arc::new(
+            ytm_core::ytmusic::YtMusicSource::unauthenticated_with_client(http_client).await?,
+        ));
+    }
+    match build_authenticated_source(cfg, http_client.clone()).await {
         Ok(source) => Ok(source),
         Err(error) => {
             // The error itself, not the cookie contents.
             tracing::warn!(error = %error, "cookie auth unavailable; starting guest mode");
             Ok(Arc::new(
-                ytm_core::ytmusic::YtMusicSource::unauthenticated().await?,
+                ytm_core::ytmusic::YtMusicSource::unauthenticated_with_client(http_client).await?,
             ))
         }
     }
@@ -205,7 +215,8 @@ pub enum CacheAction {
 
 /// One playlist title per line — the fastest auth check there is, and scriptable.
 async fn run_playlists(cfg: &config::Config) -> color_eyre::Result<()> {
-    let source = build_authenticated_source(cfg).await?;
+    let http_client = ytm_core::ytmusic::build_reqwest_client()?;
+    let source = build_authenticated_source(cfg, http_client).await?;
     let playlists = source.library_playlists().await?;
     if playlists.is_empty() {
         // Same trap as the TUI's empty-library hint: an expired cookie answers
@@ -421,10 +432,22 @@ fn gaps(text: &str) -> Option<Gaps> {
 /// append absent sections verbatim, and add missing settings as comments under
 /// their existing headers. Parse the result before writing it.
 fn top_up(path: &std::path::Path) -> color_eyre::Result<()> {
+    top_up_inner(path, true)
+}
+
+/// Silent variant of [`top_up`] used before opening `$EDITOR` from inside the
+/// TUI (`,`), so nothing prints while switching screens.
+pub(crate) fn top_up_silent(path: &std::path::Path) -> color_eyre::Result<()> {
+    top_up_inner(path, false)
+}
+
+fn top_up_inner(path: &std::path::Path, print: bool) -> color_eyre::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let Some(g) = gaps(&text) else {
-        println!("\nThis file is not valid TOML, so the app is running entirely on");
-        println!("defaults. Repairing it is what this command is for.");
+        if print {
+            println!("\nThis file is not valid TOML, so the app is running entirely on");
+            println!("defaults. Repairing it is what this command is for.");
+        }
         return Ok(());
     };
     if g.absent.is_empty() && g.partial.is_empty() {
@@ -452,8 +475,10 @@ fn top_up(path: &std::path::Path) -> color_eyre::Result<()> {
     // Should not fail — the example parses and these were the parts missing from
     // it — so say so rather than writing a file that will not load.
     if config::Config::from_toml_str(&topped).is_err() {
-        println!("\nsome settings are missing from this file, but adding them would not");
-        println!("parse. config.example.toml in the repo lists them all.");
+        if print {
+            println!("\nsome settings are missing from this file, but adding them would not");
+            println!("parse. config.example.toml in the repo lists them all.");
+        }
         return Ok(());
     }
     if uses_crlf {
@@ -461,16 +486,18 @@ fn top_up(path: &std::path::Path) -> color_eyre::Result<()> {
     }
     std::fs::write(path, &topped)?;
 
-    if !g.absent.is_empty() {
-        let names: Vec<&str> = g.absent.iter().map(|s| s.name.as_str()).collect();
-        println!(
-            "\nadded at their documented defaults: [{}]",
-            names.join("], [")
-        );
-    }
-    for (name, entries) in &g.partial {
-        let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
-        println!("\nadded to [{name}], commented out: {}", keys.join(", "));
+    if print {
+        if !g.absent.is_empty() {
+            let names: Vec<&str> = g.absent.iter().map(|s| s.name.as_str()).collect();
+            println!(
+                "\nadded at their documented defaults: [{}]",
+                names.join("], [")
+            );
+        }
+        for (name, entries) in &g.partial {
+            let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+            println!("\nadded to [{name}], commented out: {}", keys.join(", "));
+        }
     }
     Ok(())
 }
@@ -570,9 +597,8 @@ fn launched_from_explorer() -> bool {
     count == 1
 }
 
-#[tokio::main]
-async fn main() -> color_eyre::Result<()> {
-    let res = run_main().await;
+fn main() -> color_eyre::Result<()> {
+    let res = run_main();
     #[cfg(windows)]
     if let Err(ref e) = res
         && launched_from_explorer()
@@ -586,11 +612,12 @@ async fn main() -> color_eyre::Result<()> {
     res
 }
 
-async fn run_main() -> color_eyre::Result<()> {
+fn run_main() -> color_eyre::Result<()> {
     use clap::Parser;
     color_eyre::install()?;
-    // Held for the process lifetime; dropping it loses buffered log lines.
-    let _log_guard = logging::init(&config::paths::log_dir())?;
+    // Parse CLI synchronously before initializing logging or spawning Tokio
+    // worker threads so `--version`, `--help`, `config`, and `cache clear`
+    // return instantaneously with zero background threads.
     let cli = Cli::parse();
 
     // `config` is dispatched before the file is read, deliberately. It is the
@@ -602,19 +629,31 @@ async fn run_main() -> color_eyre::Result<()> {
 
     let cfg = config::Config::load(cli.config.as_deref())?;
 
+    if let Some(Command::Cache { action }) = &cli.command {
+        return match action {
+            CacheAction::Clear => run_cache_clear(),
+        };
+    }
+
+    // Held for the process lifetime; dropping it loses buffered log lines.
+    let _log_guard = logging::init(&config::paths::log_dir())?;
+
+    // Cap Tokio to 2 async workers + 8 blocking threads: this is an I/O-bound
+    // terminal UI, not a web server, so 12+ default workers just waste RAM and
+    // OS thread handles.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()?;
+
     // Every subcommand returns an Err on failure, which `main` turns into a
     // non-zero exit — that is what makes these usable from a script.
     match &cli.command {
-        Some(Command::Playlists) => return run_playlists(&cfg).await,
-        Some(Command::Config { .. }) => unreachable!("handled above"),
-        Some(Command::Cache { action }) => {
-            return match action {
-                CacheAction::Clear => run_cache_clear(),
-            };
-        }
-        None => {}
+        Some(Command::Playlists) => rt.block_on(run_playlists(&cfg)),
+        Some(Command::Config { .. } | Command::Cache { .. }) => unreachable!("handled above"),
+        None => rt.block_on(run_tui(cfg)),
     }
-    run_tui(cfg).await
 }
 
 /// The default path: the full terminal UI.
@@ -625,6 +664,70 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
         vim_keys = cfg.ui.vim_keys,
         "config loaded"
     );
+
+    // One shared HTTP/TLS connection pool reused across InnerTube, stream
+    // resolution/spooling, cover art, and LRCLIB lyrics.
+    let http_client = ytm_core::ytmusic::build_reqwest_client()?;
+
+    // Decided before the first frame: the start pane, the cache preload, and
+    // whether yt-dlp gets cookies all depend on it, and all three happen before
+    // the source's handshake returns.
+    let guest = guest_startup(&cfg);
+
+    // Start the network handshake immediately in the background so it overlaps
+    // with SQLite cache loading, audio engine init, and terminal capability probing.
+    let source_cfg = cfg.clone();
+    let source_client = http_client.clone();
+    let source_task =
+        tokio::spawn(async move { build_source_or_guest(&source_cfg, source_client).await });
+
+    // `state.toml` wins over `playback.volume`: the config value is the starting
+    // point for a fresh install, and after that the last session's level is what
+    // "remembered across runs" means.
+    let state_path = state_file::default_path();
+    let initial_saved_state = state_file::load(&state_path);
+    let volume = initial_saved_state
+        .volume
+        .unwrap_or_else(|| cfg.playback.volume.min(100) as u8);
+    let (theme, theme_name) = config::resolve_theme(&cfg)?;
+
+    let cookie_path = if guest {
+        None
+    } else {
+        cfg.auth.cookie_file.as_deref().map(config::expand_tilde)
+    };
+    let audio_storage = ytm_player::storage::AudioStorageManager::new(
+        cfg.storage.download_dir(),
+        config::paths::cache_dir().join("audio"),
+        cfg.storage.cache_size_mb,
+    )
+    .with_prefetch_count(cfg.storage.prefetch_count);
+
+    // Pure-Rust audio engine (symphonia + cpal): spawn initialization on a helper
+    // thread so WASAPI/ALSA device probing overlaps with SQLite & terminal setup.
+    let player_opts = ytm_player::actor::PlayerOptions {
+        volume,
+        normalize: cfg.playback.normalize,
+        gapless: cfg.playback.gapless,
+        cookie_header_file: cookie_path.clone(),
+        storage: Some(audio_storage.clone()),
+        http_client: Some(http_client.clone()),
+    };
+    let player_init = std::thread::Builder::new()
+        .name("ytm-audio-init".into())
+        .spawn(move || ytm_player::actor::spawn_player_with_options(player_opts))?;
+
+    // Optional OS media controls (SMTC / MPRIS / NowPlaying): attach off the
+    // critical startup path and hand the handle into the event loop once ready.
+    let seek_step_atomic = Arc::new(std::sync::atomic::AtomicI64::new(
+        cfg.behaviour.seek_step_secs,
+    ));
+    let (media_tx, media_keys) = tokio::sync::mpsc::unbounded_channel();
+    let (mpris_tx, mpris_rx) = tokio::sync::oneshot::channel();
+    let mpris_seek = Arc::clone(&seek_step_atomic);
+    tokio::task::spawn_blocking(move || {
+        let _ = mpris_tx.send(mpris::attach_with_seek_step(media_tx, mpris_seek));
+    });
 
     // Opened before the source so the first frame can be drawn from it. A
     // corrupt file rebuilds itself; an unopenable one degrades to no cache
@@ -637,44 +740,6 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
             None
         }
     };
-
-    // `state.toml` wins over `playback.volume`: the config value is the starting
-    // point for a fresh install, and after that the last session's level is what
-    // "remembered across runs" means.
-    let state_path = state_file::default_path();
-    let volume = state_file::load(&state_path)
-        .volume
-        .unwrap_or_else(|| cfg.playback.volume.min(100) as u8);
-    let (theme, theme_name) = config::resolve_theme(&cfg)?;
-
-    // Decided before the first frame: the start pane, the cache preload, and
-    // whether yt-dlp gets cookies all depend on it, and all three happen before
-    // the source's handshake returns.
-    let guest = guest_startup(&cfg);
-
-    // Pure-Rust audio engine (symphonia + cpal): no external mpv library needed.
-    // yt-dlp gets the same cookie file the API uses, or YouTube bot-checks every
-    // stream request. A guest has none to give and runs bare.
-    let cookie_path = if guest {
-        None
-    } else {
-        cfg.auth.cookie_file.as_deref().map(config::expand_tilde)
-    };
-    let audio_storage = ytm_player::storage::AudioStorageManager::new(
-        cfg.storage.download_dir(),
-        config::paths::cache_dir().join("audio"),
-        cfg.storage.cache_size_mb,
-    )
-    .with_prefetch_count(cfg.storage.prefetch_count);
-    let (player, player_events) =
-        ytm_player::actor::spawn_player_with_options(ytm_player::actor::PlayerOptions {
-            volume,
-            normalize: cfg.playback.normalize,
-            gapless: cfg.playback.gapless,
-            cookie_header_file: cookie_path.clone(),
-            storage: Some(audio_storage.clone()),
-        })?;
-    apply_startup_shuffle(&player, cfg.playback.shuffle);
 
     // Guests can start on public artists, local panes or song search.
     let requested = cfg.ui.start_pane.pane();
@@ -709,7 +774,15 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
         if !guest {
             app_loop::preload_from_cache(c, &mut state);
         } else if let Ok(v) = c.get_downloaded_tracks() {
-            state.downloaded_tracks = v.into_iter().map(|dt| dt.to_track()).collect();
+            state.downloaded_tracks = v
+                .into_iter()
+                .map(ytm_core::DownloadedTrack::into_track)
+                .collect();
+            state.downloaded_ids = state
+                .downloaded_tracks
+                .iter()
+                .map(|t| t.video_id.clone())
+                .collect();
         }
     }
     if guest {
@@ -751,6 +824,16 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
     } else {
         KeyMap::from_toml_str_with(&toml::to_string(&cfg.keys)?, cfg.ui.vim_keys)?
     };
+    // Compute viewport geometry before the first draw so the cached frame renders
+    // cleanly without needing a second immediate redraw in `app_loop::run`.
+    let initial_area: ratatui::layout::Rect = guard.terminal.size()?.into();
+    state.viewport_rows = ytm_tui::render::list_rows_for(
+        initial_area,
+        state.search_row_visible(),
+        state.filter_row_visible(),
+        state.column_header_visible(),
+    );
+    state.begin_load();
     // The pre-probe frame cannot draw art: the picker does not exist yet.
     let mut art_probe = ytm_tui::widgets::art::ArtCache::disabled();
     guard
@@ -774,12 +857,18 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
         guard.enable_mouse()?;
     }
 
-    // Optional by design: no bus means no media keys and nothing else changes.
-    let (media_tx, media_keys) = tokio::sync::mpsc::unbounded_channel();
-    let media = mpris::attach(media_tx);
+    // Collect the background audio engine initialization (already overlapped with
+    // cache load, first frame, and terminal probe).
+    let (player, player_events) = player_init
+        .join()
+        .map_err(|_| eyre!("audio engine init thread panicked"))??;
+    apply_startup_shuffle(&player, cfg.playback.shuffle);
 
-    // NOT awaited here — see `app_loop::run`'s `source_fut` parameter.
-    let source_fut = build_source_or_guest(&cfg);
+    let source_fut = async move {
+        source_task
+            .await
+            .map_err(|e| eyre!("source task failed: {e}"))?
+    };
     let theme_file = cfg.ui.theme_file.as_deref().map(config::expand_tilde);
     let custom_theme = (theme_name == "custom").then_some(theme);
     let auto_reload_theme = cfg.ui.auto_reload_theme;
@@ -805,7 +894,7 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
         cache_writer,
         art,
         disk_art,
-        media,
+        None,
         media_keys,
         app_loop::RunOptions {
             tick_ms: cfg.ui.tick_ms,
@@ -822,6 +911,12 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
             auto_reload_theme,
             storage: Some(audio_storage),
             cookie_file: cookie_path,
+            http_client,
+            state_path: Some(state_path.clone()),
+            initial_saved_volume: initial_saved_state.volume,
+            seek_step_atomic,
+            mpris_rx: Some(mpris_rx),
+            auth_config: cfg.auth.clone(),
         },
     )
     .await;
@@ -830,9 +925,9 @@ async fn run_tui(cfg: config::Config) -> color_eyre::Result<()> {
     // terminal rather than into the alternate screen.
     drop(guard);
 
-    // Best-effort: a cache dir we cannot write is not worth failing a clean exit
-    // over, and the next run just starts from `playback.volume`.
-    if let Ok(volume) = &result
+    // Best-effort final persist only when volume differs from the last saved value.
+    if let Ok((volume, last_saved_volume)) = &result
+        && *last_saved_volume != Some(*volume)
         && let Err(e) = state_file::save(
             &state_path,
             &state_file::RuntimeState {

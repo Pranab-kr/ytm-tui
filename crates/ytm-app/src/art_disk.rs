@@ -5,77 +5,122 @@
 //! under a hashed filename, bounded by a hard cap with LRU eviction. It is a
 //! pure cache: every failure is a miss, never an error the UI has to handle.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone)]
 pub struct DiskArtCache {
-    state: Arc<Mutex<State>>,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    dir: PathBuf,
+    max_bytes: u64,
+    dir_ready: AtomicBool,
+    indexed: OnceLock<()>,
+    state: Mutex<State>,
 }
 
 struct State {
-    dir: PathBuf,
-    max_bytes: u64,
-    indexed: bool,
-    /// Least recently used first. Keys are file stems (the URL hash).
-    order: VecDeque<String>,
-    sizes: HashMap<String, u64>,
+    /// Keyed by 128-bit FNV-1a URL hash -> `(file_size_bytes, last_used_stamp)`.
+    /// Storing the raw `u128` hash instead of duplicate 32-char hex `String`s
+    /// cuts per-entry memory by >3x and gives O(1) LRU touches on every `get`.
+    entries: HashMap<u128, (u64, u64)>,
     total: u64,
+    tick: u64,
+}
+
+impl State {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
 }
 
 impl DiskArtCache {
     pub fn with_limit(dir: PathBuf, max_bytes: u64) -> Self {
         Self {
-            state: Arc::new(Mutex::new(State {
+            inner: Arc::new(Inner {
                 dir,
                 max_bytes,
-                indexed: false,
-                order: VecDeque::new(),
-                sizes: HashMap::new(),
-                total: 0,
-            })),
+                dir_ready: AtomicBool::new(false),
+                indexed: OnceLock::new(),
+                state: Mutex::new(State {
+                    entries: HashMap::new(),
+                    total: 0,
+                    tick: 0,
+                }),
+            }),
         }
     }
 
+    fn ensure_indexed(&self) {
+        self.inner.indexed.get_or_init(|| {
+            // Directory scanning and stale-temp unlinking happen completely
+            // outside the index mutex.
+            let found = scan_dir_and_sweep_tmp(&self.inner.dir);
+            if found.is_empty() {
+                return;
+            }
+            let dead = {
+                let Ok(mut state) = self.inner.state.lock() else {
+                    return;
+                };
+                for (hash, size) in found {
+                    let stamp = state.next_tick();
+                    if state.entries.insert(hash, (size, stamp)).is_none() {
+                        state.total = state.total.saturating_add(size);
+                    }
+                }
+                collect_evictions(&mut state, &self.inner.dir, self.inner.max_bytes)
+            };
+            for path in dead {
+                let _ = std::fs::remove_file(path);
+            }
+        });
+    }
+
     pub fn get(&self, url: &str) -> Option<Vec<u8>> {
-        let stem = file_stem(url);
-        let (path, indexed_size) = {
-            let mut state = self.state.lock().ok()?;
-            ensure_indexed(&mut state);
-            let size = *state.sizes.get(&stem)?;
-            (state.dir.join(format!("{stem}.img")), size)
+        self.ensure_indexed();
+        let hash = url_hash(url);
+        let indexed_size = {
+            let state = self.inner.state.lock().ok()?;
+            state.entries.get(&hash)?.0
         };
+        let path = self.inner.dir.join(format!("{hash:032x}.img"));
 
         // Perform file I/O without holding the index mutex so concurrent cover
         // fetches never serialize on disk reads.
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(_) => {
-                if let Ok(mut state) = self.state.lock() {
-                    if let Some(old) = state.sizes.remove(&stem) {
-                        state.total = state.total.saturating_sub(old);
-                    }
-                    state.order.retain(|key| key != &stem);
+                if let Ok(mut state) = self.inner.state.lock()
+                    && let Some((old, _)) = state.entries.remove(&hash)
+                {
+                    state.total = state.total.saturating_sub(old);
                 }
                 return None;
             }
         };
 
         let actual = bytes.len() as u64;
-        if let Ok(mut state) = self.state.lock() {
-            if actual != indexed_size && state.sizes.contains_key(&stem) {
-                state.total = state
-                    .total
-                    .saturating_sub(indexed_size)
-                    .saturating_add(actual);
-                state.sizes.insert(stem.clone(), actual);
-            }
-            if state.order.back().is_none_or(|b| b != &stem) {
-                state.order.retain(|key| key != &stem);
-                state.order.push_back(stem);
+        if let Ok(mut state) = self.inner.state.lock() {
+            let stamp = state.next_tick();
+            let old_size = if let Some(entry) = state.entries.get_mut(&hash) {
+                let prev = entry.0;
+                if actual != indexed_size {
+                    entry.0 = actual;
+                }
+                entry.1 = stamp;
+                (actual != indexed_size).then_some(prev)
+            } else {
+                None
+            };
+            if let Some(prev) = old_size {
+                state.total = state.total.saturating_sub(prev).saturating_add(actual);
             }
         }
 
@@ -83,34 +128,40 @@ impl DiskArtCache {
     }
 
     pub fn put(&self, url: &str, bytes: &[u8]) -> io::Result<()> {
-        let stem = file_stem(url);
         let size = bytes.len() as u64;
-        let dir = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| io::Error::other("art cache lock poisoned"))?;
-            // A single image that cannot fit is skipped rather than evicting
-            // everything else to make room for something the cap cannot hold.
-            if size > state.max_bytes {
-                return Ok(());
-            }
-            ensure_indexed(&mut state);
-            state.dir.clone()
-        };
+        // A single image that cannot fit is skipped rather than evicting
+        // everything else to make room for something the cap cannot hold.
+        if size > self.inner.max_bytes {
+            return Ok(());
+        }
+        self.ensure_indexed();
+        let hash = url_hash(url);
 
         // Do directory creation, write, and atomic rename outside the mutex.
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!(
-            "{stem}.{}.{}.tmp",
+        if !self.inner.dir_ready.load(Ordering::Relaxed) {
+            std::fs::create_dir_all(&self.inner.dir)?;
+            self.inner.dir_ready.store(true, Ordering::Relaxed);
+        }
+        let tmp = self.inner.dir.join(format!(
+            "{hash:032x}.{}.{}.tmp",
             std::process::id(),
             NEXT_TMP.fetch_add(1, Ordering::Relaxed)
         ));
         if let Err(e) = std::fs::write(&tmp, bytes) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+            // If the cache directory was externally removed (e.g., `cache clear`),
+            // recreate it once and retry before surfacing the error.
+            if e.kind() == io::ErrorKind::NotFound {
+                std::fs::create_dir_all(&self.inner.dir)?;
+                if let Err(e2) = std::fs::write(&tmp, bytes) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e2);
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
-        let path = dir.join(format!("{stem}.img"));
+        let path = self.inner.dir.join(format!("{hash:032x}.img"));
         if let Err(e) = rename_replacing(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
@@ -118,18 +169,17 @@ impl DiskArtCache {
 
         let to_evict = {
             let mut state = self
+                .inner
                 .state
                 .lock()
                 .map_err(|_| io::Error::other("art cache lock poisoned"))?;
-            // Replace rather than add: re-fetching a URL must not count its bytes
-            // twice or leave two slots in the queue for one file.
-            if let Some(old) = state.sizes.insert(stem.clone(), size) {
+            let stamp = state.next_tick();
+            // Replace rather than add: re-fetching a URL must not count its bytes twice.
+            if let Some((old, _)) = state.entries.insert(hash, (size, stamp)) {
                 state.total = state.total.saturating_sub(old);
-                state.order.retain(|key| key != &stem);
             }
             state.total = state.total.saturating_add(size);
-            state.order.push_back(stem);
-            collect_evictions(&mut state)
+            collect_evictions(&mut state, &self.inner.dir, self.inner.max_bytes)
         };
         for dead in to_evict {
             let _ = std::fs::remove_file(dead);
@@ -138,18 +188,14 @@ impl DiskArtCache {
     }
 
     pub fn remove(&self, url: &str) {
-        let stem = file_stem(url);
-        let path = {
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
-            ensure_indexed(&mut state);
-            if let Some(size) = state.sizes.remove(&stem) {
-                state.total = state.total.saturating_sub(size);
-            }
-            state.order.retain(|key| key != &stem);
-            state.dir.join(format!("{stem}.img"))
-        };
+        self.ensure_indexed();
+        let hash = url_hash(url);
+        if let Ok(mut state) = self.inner.state.lock()
+            && let Some((size, _)) = state.entries.remove(&hash)
+        {
+            state.total = state.total.saturating_sub(size);
+        }
+        let path = self.inner.dir.join(format!("{hash:032x}.img"));
         let _ = std::fs::remove_file(path);
     }
 }
@@ -158,20 +204,14 @@ impl DiskArtCache {
 /// counter are enough, and neither can collide with a `.img` index entry.
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
-/// Build the on-disk index once per cache instance. Files are ordered by mtime,
-/// oldest first, so the LRU order survives a restart. Only top-level `.img`
-/// files whose stem looks like ours count; temp files and subdirectories are
-/// ignored.
-fn ensure_indexed(state: &mut State) {
-    if state.indexed {
-        return;
-    }
-    state.indexed = true;
-
-    let Ok(entries) = std::fs::read_dir(&state.dir) else {
-        return;
+/// Scan the cache directory once per instance, sweeping stale `.tmp` files and
+/// returning `(url_hash, size)` ordered oldest-mtime first so LRU order survives
+/// restarts.
+fn scan_dir_and_sweep_tmp(dir: &std::path::Path) -> Vec<(u128, u64)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
     };
-    let mut found: Vec<(String, u64, std::time::SystemTime)> = Vec::new();
+    let mut found: Vec<(u128, u64, std::time::SystemTime)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         // A crash between `write` and `rename` leaves a temp file that is not
@@ -200,15 +240,18 @@ fn ensure_indexed(state: &mut State) {
             }
             continue;
         }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
         if path.extension().and_then(|e| e.to_str()) != Some("img") {
             continue;
         }
-        if stem.len() != 32 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.len() != 32 {
             continue;
         }
+        let Ok(hash) = u128::from_str_radix(stem, 16) else {
+            continue;
+        };
         let Ok(meta) = entry.metadata() else {
             continue;
         };
@@ -218,44 +261,51 @@ fn ensure_indexed(state: &mut State) {
             continue;
         }
         let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        found.push((stem.to_owned(), meta.len(), mtime));
+        found.push((hash, meta.len(), mtime));
     }
-    found.sort_by_key(|entry| entry.2);
-
-    for (stem, size, _) in found {
-        if state.sizes.insert(stem.clone(), size).is_none() {
-            state.total = state.total.saturating_add(size);
-            state.order.push_back(stem);
-        }
-    }
-
-    // The cap can have been lowered since the files were written, or another
-    // process may have exceeded it. Trim on first use so the guarantee holds
-    // from the start of the session, not only after the first put.
-    evict_to_limit(state);
+    found.sort_unstable_by_key(|entry| entry.2);
+    found
+        .into_iter()
+        .map(|(hash, size, _)| (hash, size))
+        .collect()
 }
 
 /// Drop the oldest entries until the directory fits, returning paths to unlink
 /// outside the index mutex.
-fn collect_evictions(state: &mut State) -> Vec<PathBuf> {
+fn collect_evictions(state: &mut State, dir: &std::path::Path, max_bytes: u64) -> Vec<PathBuf> {
+    if state.total <= max_bytes {
+        return Vec::new();
+    }
     let mut dead = Vec::new();
-    while state.total > state.max_bytes {
-        let Some(stem) = state.order.pop_front() else {
+    // Fast path for the common case where dropping the single oldest entry
+    // brings total back within the cap without allocating a sort buffer.
+    if let Some((&oldest_hash, &(oldest_size, _))) =
+        state.entries.iter().min_by_key(|(_, (_, stamp))| *stamp)
+    {
+        state.entries.remove(&oldest_hash);
+        state.total = state.total.saturating_sub(oldest_size);
+        dead.push(dir.join(format!("{oldest_hash:032x}.img")));
+        if state.total <= max_bytes {
+            return dead;
+        }
+    }
+    // Multi-eviction path (e.g. startup after cap shrank, or a large cover).
+    let mut by_age: Vec<(u64, u128, u64)> = state
+        .entries
+        .iter()
+        .map(|(&h, &(sz, stamp))| (stamp, h, sz))
+        .collect();
+    by_age.sort_unstable_by_key(|e| e.0);
+    for (_, hash, size) in by_age {
+        if state.total <= max_bytes {
             break;
-        };
-        let Some(size) = state.sizes.remove(&stem) else {
-            continue;
-        };
-        state.total = state.total.saturating_sub(size);
-        dead.push(state.dir.join(format!("{stem}.img")));
+        }
+        if state.entries.remove(&hash).is_some() {
+            state.total = state.total.saturating_sub(size);
+            dead.push(dir.join(format!("{hash:032x}.img")));
+        }
     }
     dead
-}
-
-fn evict_to_limit(state: &mut State) {
-    for dead in collect_evictions(state) {
-        let _ = std::fs::remove_file(dead);
-    }
 }
 
 /// Rename `src` onto `dst`, retrying after removing `dst` if Windows rejects an
@@ -277,10 +327,8 @@ fn rename_replacing(src: &std::path::Path, dst: &std::path::Path) -> io::Result<
     }
 }
 
-/// A 128-bit FNV-1a hash of the URL, as 32 lowercase hex digits. The filename
-/// never contains the URL itself — no separators, no query strings, and no
-/// accidental account identifiers on disk.
-fn file_stem(url: &str) -> String {
+/// A 128-bit FNV-1a hash of the URL.
+fn url_hash(url: &str) -> u128 {
     const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
@@ -289,7 +337,15 @@ fn file_stem(url: &str) -> String {
         hash ^= u128::from(*byte);
         hash = hash.wrapping_mul(PRIME);
     }
-    format!("{hash:032x}")
+    hash
+}
+
+/// 32 lowercase hex digits of [`url_hash`]. The filename never contains the URL
+/// itself — no separators, no query strings, and no accidental account
+/// identifiers on disk.
+#[cfg(test)]
+fn file_stem(url: &str) -> String {
+    format!("{:032x}", url_hash(url))
 }
 
 #[cfg(test)]
@@ -379,8 +435,8 @@ mod tests {
         cache.put("u", b"bb").unwrap();
 
         assert_eq!(cache.get("u").unwrap(), b"bb");
-        let state = cache.state.lock().unwrap();
-        assert_eq!(state.sizes.len(), 1, "one URL is one index entry");
+        let state = cache.inner.state.lock().unwrap();
+        assert_eq!(state.entries.len(), 1, "one URL is one index entry");
         assert_eq!(state.total, 2, "the old size must not still be counted");
     }
 
@@ -397,7 +453,7 @@ mod tests {
         assert_eq!(cache.get("a").unwrap(), b"aaaa", "a was just used");
         assert!(cache.get("b").is_none(), "b is the least recently used");
         assert_eq!(cache.get("c").unwrap(), b"cccc");
-        assert_eq!(cache.state.lock().unwrap().total, 8);
+        assert_eq!(cache.inner.state.lock().unwrap().total, 8);
     }
 
     #[test]
@@ -408,7 +464,7 @@ mod tests {
 
         assert!(cache.get("huge").is_none());
         assert!(img_files(&dir.path()).is_empty(), "nothing may be written");
-        assert_eq!(cache.state.lock().unwrap().total, 0);
+        assert_eq!(cache.inner.state.lock().unwrap().total, 0);
     }
 
     #[test]
@@ -481,9 +537,9 @@ mod tests {
             !dir.path().join("leftover.tmp").exists(),
             "a crash-orphaned temp file must not escape the cap forever"
         );
-        let state = cache.state.lock().unwrap();
+        let state = cache.inner.state.lock().unwrap();
         assert_eq!(state.total, 0, "only top-level .img files are ours");
-        assert!(state.sizes.is_empty());
+        assert!(state.entries.is_empty());
     }
 
     #[test]
@@ -497,7 +553,7 @@ mod tests {
 
         assert!(cache.get("u").is_none());
         assert!(img_files(&dir.path()).is_empty());
-        assert_eq!(cache.state.lock().unwrap().total, 0);
+        assert_eq!(cache.inner.state.lock().unwrap().total, 0);
     }
 
     #[test]

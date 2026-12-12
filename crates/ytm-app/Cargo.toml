@@ -28,7 +28,6 @@ serde.workspace = true
 ratatui.workspace = true
 image.workspace = true
 reqwest.workspace = true
-bytes.workspace = true
 crossterm.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

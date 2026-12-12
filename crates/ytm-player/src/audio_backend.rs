@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc as std_mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
@@ -33,6 +33,10 @@ use symphonia_opus::OpusDecoder;
 
 use crate::player::PlayerError;
 use crate::stream_spool::{SpoolSource, StreamOpenError, VaultTarget};
+
+/// Delay before calling `cpal::Stream::pause()` after user pause so the audio
+/// callback completes its ~5 ms smooth fade-out ramp without clicking.
+const PAUSE_FADE_GRACE: Duration = Duration::from_millis(30);
 
 /// Build the shared codec registry once: all enabled Symphonia codecs plus pure-Rust Opus.
 pub fn codec_registry() -> &'static CodecRegistry {
@@ -69,6 +73,7 @@ pub enum AudioEvent {
     Loaded {
         gen_id: u64,
         duration_secs: Option<u64>,
+        extracted_loudness_db: Option<f32>,
     },
     Ended {
         gen_id: u64,
@@ -78,6 +83,11 @@ pub enum AudioEvent {
         from_gen: u64,
         to_gen: u64,
         duration_secs: Option<u64>,
+        extracted_loudness_db: Option<f32>,
+    },
+    /// Sent if `swap_to_preloaded` was requested before the preloaded track finished opening.
+    PreloadMiss {
+        gen_id: u64,
     },
 }
 
@@ -87,16 +97,29 @@ enum EngineCmd {
         source: AudioSourceSpec,
         loudness_db: Option<f32>,
     },
+    TrackReady {
+        gen_id: u64,
+        result: Result<Box<DecodedTrack>, EndReason>,
+    },
     PreloadNext {
         gen_id: u64,
         source: AudioSourceSpec,
         loudness_db: Option<f32>,
     },
-    ClearPreload,
-    SeekAbsolute {
+    PreloadReady {
         gen_id: u64,
-        secs: u64,
+        result: Result<Box<DecodedTrack>, EndReason>,
     },
+    SwapToPreloaded {
+        expected_gen: u64,
+    },
+    ClearPreload,
+    SetPaused(bool),
+    SeekAbsoluteMs {
+        gen_id: u64,
+        ms: u64,
+    },
+    RebuildStream,
     Stop,
     Shutdown,
 }
@@ -108,8 +131,6 @@ struct SharedAudioState {
     /// Precomputed cubic linear gain (f32 bits) from 0..=100 volume.
     volume_gain_bits: AtomicU32,
     normalize: AtomicBool,
-    /// Current playback position in milliseconds (updated from decoder / callback).
-    position_ms: AtomicU64,
     /// Track duration in seconds (0 = unknown).
     duration_secs: AtomicU64,
     /// Output frames actually consumed by the audio callback since last track start / seek.
@@ -128,7 +149,6 @@ impl SharedAudioState {
             paused: AtomicBool::new(false),
             volume_gain_bits: AtomicU32::new(perceptual_gain(70).to_bits()),
             normalize: AtomicBool::new(true),
-            position_ms: AtomicU64::new(0),
             duration_secs: AtomicU64::new(0),
             played_frames: AtomicU64::new(0),
             base_pos_ms: AtomicU64::new(0),
@@ -139,11 +159,9 @@ impl SharedAudioState {
 
     fn current_position_ms(&self) -> u64 {
         let rate = u64::from(self.output_rate.load(Ordering::Relaxed)).max(1);
-        let frames = self.played_frames.load(Ordering::Relaxed);
-        let base_ms = self.base_pos_ms.load(Ordering::Relaxed);
-        let elapsed_ms = base_ms.saturating_add(frames.saturating_mul(1000) / rate);
-        self.position_ms.store(elapsed_ms, Ordering::Relaxed);
-        elapsed_ms
+        let base_ms = self.base_pos_ms.load(Ordering::Acquire);
+        let frames = self.played_frames.load(Ordering::Acquire);
+        base_ms.saturating_add(frames.saturating_mul(1000) / rate)
     }
 
     fn current_position_secs(&self) -> u64 {
@@ -166,10 +184,11 @@ impl AudioEngine {
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<EngineCmd>();
         let (init_tx, init_rx) =
             std_mpsc::sync_channel::<Result<Arc<SharedAudioState>, PlayerError>>(1);
+        let host_cmd_tx = cmd_tx.clone();
 
         std::thread::Builder::new()
             .name("ytm-audio-engine".into())
-            .spawn(move || run_audio_host_thread(cmd_rx, event_tx, init_tx))
+            .spawn(move || run_audio_host_thread(host_cmd_tx, cmd_rx, event_tx, init_tx))
             .map_err(|e| PlayerError::AudioUnavailable(e.to_string()))?;
 
         let shared = init_rx.recv().map_err(|_| {
@@ -209,12 +228,19 @@ impl AudioEngine {
             .map_err(|_| PlayerError::ActorGone)
     }
 
+    pub fn swap_to_preloaded(&self, expected_gen: u64) -> Result<(), PlayerError> {
+        self.cmd_tx
+            .send(EngineCmd::SwapToPreloaded { expected_gen })
+            .map_err(|_| PlayerError::ActorGone)
+    }
+
     pub fn clear_preload(&self) {
         let _ = self.cmd_tx.send(EngineCmd::ClearPreload);
     }
 
     pub fn set_pause(&self, paused: bool) {
-        self.shared.paused.store(paused, Ordering::Relaxed);
+        self.shared.paused.store(paused, Ordering::Release);
+        let _ = self.cmd_tx.send(EngineCmd::SetPaused(paused));
     }
 
     pub fn set_volume(&self, v: u8) {
@@ -229,8 +255,12 @@ impl AudioEngine {
     }
 
     pub fn seek_absolute(&self, gen_id: u64, secs: u64) -> Result<(), PlayerError> {
+        self.seek_absolute_ms(gen_id, secs.saturating_mul(1000))
+    }
+
+    pub fn seek_absolute_ms(&self, gen_id: u64, ms: u64) -> Result<(), PlayerError> {
         self.cmd_tx
-            .send(EngineCmd::SeekAbsolute { gen_id, secs })
+            .send(EngineCmd::SeekAbsoluteMs { gen_id, ms })
             .map_err(|_| PlayerError::ActorGone)
     }
 
@@ -469,14 +499,23 @@ pub fn mix_to_stereo(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
     }
 }
 
-/// Linear stereo resampler carrying fractional phase & previous frame across
-/// packet boundaries for click-free rate conversion.
+/// 4-point Catmull-Rom cubic Hermite stereo resampler carrying fractional phase
+/// and boundary history across packet edges for clean, artifact-free rate conversion.
 pub struct LinearResampler {
     in_rate: u32,
     out_rate: u32,
     phase: f64,
-    prev: [f32; 2],
-    has_prev: bool,
+    /// Last 3 input stereo frames from previous packets: `[x[n-3], x[n-2], x[n-1]]`.
+    hist: [[f32; 2]; 3],
+    hist_len: usize,
+}
+
+#[inline]
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let a0 = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    let a1 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    let a2 = -0.5 * p0 + 0.5 * p2;
+    ((a0 * t + a1) * t + a2) * t + p1
 }
 
 impl LinearResampler {
@@ -485,15 +524,64 @@ impl LinearResampler {
             in_rate: in_rate.max(1),
             out_rate: out_rate.max(1),
             phase: 0.0,
-            prev: [0.0, 0.0],
-            has_prev: false,
+            hist: [[0.0, 0.0]; 3],
+            hist_len: 0,
+        }
+    }
+
+    pub fn set_out_rate(&mut self, out_rate: u32) {
+        let rate = out_rate.max(1);
+        if self.out_rate != rate {
+            self.out_rate = rate;
+            self.reset();
         }
     }
 
     pub fn reset(&mut self) {
         self.phase = 0.0;
-        self.prev = [0.0, 0.0];
-        self.has_prev = false;
+        self.hist = [[0.0, 0.0]; 3];
+        self.hist_len = 0;
+    }
+
+    #[inline]
+    fn sample_at(&self, input: &[f32], in_frames: usize, idx: isize) -> [f32; 2] {
+        if idx >= 0 {
+            let i = (idx as usize).min(in_frames - 1) * 2;
+            [input[i], input[i + 1]]
+        } else {
+            // `idx == -1` -> `hist[2]`, `-2` -> `hist[1]`, `-3` -> `hist[0]`.
+            let back = (-idx) as usize;
+            if back <= self.hist_len {
+                self.hist[3 - back]
+            } else if in_frames >= 2 {
+                // Linear boundary extrapolation at stream start preserves linear ramps exactly.
+                let f = idx as f32;
+                let l0 = input[0];
+                let r0 = input[1];
+                let l1 = input[2];
+                let r1 = input[3];
+                [l0 + (l1 - l0) * f, r0 + (r1 - r0) * f]
+            } else {
+                [input[0], input[1]]
+            }
+        }
+    }
+
+    fn push_history(&mut self, input: &[f32], in_frames: usize) {
+        if in_frames >= 3 {
+            let base = (in_frames - 3) * 2;
+            self.hist[0] = [input[base], input[base + 1]];
+            self.hist[1] = [input[base + 2], input[base + 3]];
+            self.hist[2] = [input[base + 4], input[base + 5]];
+            self.hist_len = 3;
+        } else {
+            for k in 0..in_frames {
+                self.hist[0] = self.hist[1];
+                self.hist[1] = self.hist[2];
+                self.hist[2] = [input[k * 2], input[k * 2 + 1]];
+                self.hist_len = (self.hist_len + 1).min(3);
+            }
+        }
     }
 
     pub fn resample_stereo(&mut self, input: &[f32], out: &mut Vec<f32>) {
@@ -504,48 +592,39 @@ impl LinearResampler {
         }
         if self.in_rate == self.out_rate {
             out.extend_from_slice(input);
-            let last = (in_frames - 1) * 2;
-            self.prev = [input[last], input[last + 1]];
-            self.has_prev = true;
+            self.push_history(input, in_frames);
+            return;
+        }
+        if in_frames < 2 {
+            self.phase -= in_frames as f64;
+            self.push_history(input, in_frames);
             return;
         }
 
         let ratio = f64::from(self.in_rate) / f64::from(self.out_rate);
-        let est_frames = ((in_frames as f64) / ratio).ceil() as usize + 2;
+        let est_frames = ((in_frames as f64) / ratio).ceil() as usize + 4;
         out.reserve(est_frames * 2);
 
         let mut pos = self.phase;
-        // Stop before `in_frames - 1` so fractional positions spanning the packet
-        // boundary carry over into `self.phase < 0.0` and interpolate cleanly between
-        // `self.prev` (this packet's last frame) and the next packet's frame 0.
-        let limit = (in_frames - 1) as f64;
+        // Stop once `idx + 2 >= in_frames` so every 4-point stencil stays exact
+        // across arbitrary packet boundaries.
+        let limit = (in_frames - 2) as f64;
         while pos < limit {
             let idx = pos.floor() as isize;
             let frac = (pos - idx as f64) as f32;
 
-            let s0 = if idx < 0 {
-                if self.has_prev {
-                    self.prev
-                } else {
-                    [input[0], input[1]]
-                }
-            } else {
-                let i = (idx as usize) * 2;
-                [input[i], input[i + 1]]
-            };
+            let p0 = self.sample_at(input, in_frames, idx - 1);
+            let p1 = self.sample_at(input, in_frames, idx);
+            let p2 = self.sample_at(input, in_frames, idx + 1);
+            let p3 = self.sample_at(input, in_frames, idx + 2);
 
-            let next_idx = ((idx + 1).max(0) as usize).min(in_frames - 1) * 2;
-            let s1 = [input[next_idx], input[next_idx + 1]];
-
-            out.push(s0[0] + (s1[0] - s0[0]) * frac);
-            out.push(s0[1] + (s1[1] - s0[1]) * frac);
+            out.push(catmull_rom(p0[0], p1[0], p2[0], p3[0], frac));
+            out.push(catmull_rom(p0[1], p1[1], p2[1], p3[1], frac));
             pos += ratio;
         }
 
         self.phase = pos - in_frames as f64;
-        let last = (in_frames - 1) * 2;
-        self.prev = [input[last], input[last + 1]];
-        self.has_prev = true;
+        self.push_history(input, in_frames);
     }
 }
 
@@ -556,6 +635,7 @@ struct DecodedTrack {
     track_id: u32,
     time_base: Option<TimeBase>,
     duration_secs: Option<u64>,
+    extracted_loudness_db: Option<f32>,
     resampler: LinearResampler,
     normalizer: LoudnessNormalizer,
 }
@@ -594,8 +674,12 @@ impl DecodedTrack {
             )
             .map_err(|e| EndReason::Error(format!("could not probe audio stream: {e}")))?;
 
-        let effective_loudness_db =
-            loudness_db.or_else(|| extract_track_loudness_lufs(&mut *format));
+        let extracted_loudness_db = if loudness_db.is_none() {
+            extract_track_loudness_lufs(&mut *format)
+        } else {
+            None
+        };
+        let effective_loudness_db = loudness_db.or(extracted_loudness_db);
 
         let track = format
             .default_track(TrackType::Audio)
@@ -632,6 +716,7 @@ impl DecodedTrack {
             track_id,
             time_base,
             duration_secs,
+            extracted_loudness_db,
             resampler: LinearResampler::new(in_rate, output_rate),
             normalizer: LoudnessNormalizer::new(effective_loudness_db),
         })
@@ -643,16 +728,21 @@ fn build_output_stream<T>(
     config: &StreamConfig,
     mut consumer: Consumer<f32>,
     shared: Arc<SharedAudioState>,
+    device_error: Arc<AtomicBool>,
+    err_cmd_tx: std_mpsc::Sender<EngineCmd>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample + FromSample<f32>,
 {
     let out_channels = usize::from(config.channels).max(1);
     let mut last_flush_epoch = shared.flush_epoch.load(Ordering::Acquire);
-    let mut smooth_gain = f32::from_bits(shared.volume_gain_bits.load(Ordering::Relaxed));
+    let mut smooth_gain = 0.0_f32;
 
-    let err_fn = |err| {
+    let err_fn = move |err| {
         tracing::warn!(error = %err, "cpal audio output stream error");
+        if !device_error.swap(true, Ordering::AcqRel) {
+            let _ = err_cmd_tx.send(EngineCmd::RebuildStream);
+        }
     };
 
     device.build_output_stream(
@@ -666,9 +756,11 @@ where
                 if let Ok(chunk) = consumer.read_chunk(avail) {
                     chunk.commit_all();
                 }
+                // Fade in smoothly (~5 ms) on new track or post-seek audio.
+                smooth_gain = 0.0;
             }
 
-            let paused = shared.paused.load(Ordering::Relaxed);
+            let paused = shared.paused.load(Ordering::Acquire);
             let target_gain = if paused {
                 0.0
             } else {
@@ -676,50 +768,64 @@ where
             };
 
             if paused && smooth_gain < 0.0005 {
-                for s in data.iter_mut() {
-                    *s = T::EQUILIBRIUM;
-                }
+                data.fill(T::EQUILIBRIUM);
                 return;
             }
 
-            let frames = data.len() / out_channels;
-            let mut frames_consumed: u64 = 0;
+            let total_frames = data.len() / out_channels;
+            let avail_frames = consumer.slots() / 2;
+            let to_read_frames = total_frames.min(avail_frames);
+            let mut frames_written: usize = 0;
 
-            for frame in data.chunks_exact_mut(out_channels) {
-                // Smooth volume ramping (~5ms at 48 kHz) eliminates clicks/pops.
+            if to_read_frames > 0
+                && let Ok(chunk) = consumer.read_chunk(to_read_frames * 2)
+            {
+                let (first, second) = chunk.as_slices();
+                let mut process_slice = |src: &[f32]| {
+                    for pair in src.chunks_exact(2) {
+                        let diff = target_gain - smooth_gain;
+                        if diff.abs() > 0.0001 {
+                            smooth_gain += diff * 0.01;
+                        } else {
+                            smooth_gain = target_gain;
+                        }
+
+                        let l = pair[0] * smooth_gain;
+                        let r = pair[1] * smooth_gain;
+                        let base = frames_written * out_channels;
+                        if out_channels == 1 {
+                            data[base] = T::from_sample((l + r) * 0.5);
+                        } else {
+                            data[base] = T::from_sample(l);
+                            data[base + 1] = T::from_sample(r);
+                            for extra in &mut data[base + 2..base + out_channels] {
+                                *extra = T::EQUILIBRIUM;
+                            }
+                        }
+                        frames_written += 1;
+                    }
+                };
+                process_slice(first);
+                process_slice(second);
+                chunk.commit_all();
+            }
+
+            // Fill remaining underrun frames with silence while continuing gain decay.
+            for frame_idx in frames_written..total_frames {
                 let diff = target_gain - smooth_gain;
                 if diff.abs() > 0.0001 {
                     smooth_gain += diff * 0.01;
                 } else {
                     smooth_gain = target_gain;
                 }
-
-                let (l, r) = if !paused && consumer.slots() >= 2 {
-                    let l = consumer.pop().unwrap_or(0.0);
-                    let r = consumer.pop().unwrap_or(0.0);
-                    frames_consumed += 1;
-                    (l * smooth_gain, r * smooth_gain)
-                } else {
-                    (0.0, 0.0)
-                };
-
-                if out_channels == 1 {
-                    frame[0] = T::from_sample((l + r) * 0.5);
-                } else {
-                    frame[0] = T::from_sample(l);
-                    frame[1] = T::from_sample(r);
-                    for extra in &mut frame[2..] {
-                        *extra = T::EQUILIBRIUM;
-                    }
-                }
+                let base = frame_idx * out_channels;
+                data[base..base + out_channels].fill(T::EQUILIBRIUM);
             }
 
-            if frames_consumed > 0 {
+            if frames_written > 0 {
                 shared
                     .played_frames
-                    .fetch_add(frames_consumed, Ordering::Relaxed);
-            } else if !paused && frames > 0 {
-                // Underrun / idle: do not advance played_frames.
+                    .fetch_add(frames_written as u64, Ordering::Relaxed);
             }
         },
         err_fn,
@@ -727,80 +833,191 @@ where
     )
 }
 
+fn open_cpal_output(
+    shared: &Arc<SharedAudioState>,
+    device_error: &Arc<AtomicBool>,
+    cmd_tx: &std_mpsc::Sender<EngineCmd>,
+) -> Result<(cpal::Stream, Producer<f32>, u32), PlayerError> {
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        return Err(PlayerError::AudioUnavailable(
+            "no audio output device found".into(),
+        ));
+    };
+    let default_config = device
+        .default_output_config()
+        .map_err(|e| PlayerError::AudioUnavailable(e.to_string()))?;
+
+    let sample_format = default_config.sample_format();
+    let stream_config: StreamConfig = default_config.into();
+    let output_rate = stream_config.sample_rate.max(1);
+
+    // 350 ms stereo ring buffer: snappy pause/seek while resilient against OS jitter.
+    let ring_samples = ((output_rate as usize) * 7 / 20).max(4096) * 2;
+    let (producer, consumer) = RingBuffer::<f32>::new(ring_samples);
+    shared.output_rate.store(output_rate, Ordering::Release);
+
+    let stream = match sample_format {
+        SampleFormat::F32 => build_output_stream::<f32>(
+            &device,
+            &stream_config,
+            consumer,
+            Arc::clone(shared),
+            Arc::clone(device_error),
+            cmd_tx.clone(),
+        ),
+        SampleFormat::I16 => build_output_stream::<i16>(
+            &device,
+            &stream_config,
+            consumer,
+            Arc::clone(shared),
+            Arc::clone(device_error),
+            cmd_tx.clone(),
+        ),
+        SampleFormat::I32 => build_output_stream::<i32>(
+            &device,
+            &stream_config,
+            consumer,
+            Arc::clone(shared),
+            Arc::clone(device_error),
+            cmd_tx.clone(),
+        ),
+        SampleFormat::U16 => build_output_stream::<u16>(
+            &device,
+            &stream_config,
+            consumer,
+            Arc::clone(shared),
+            Arc::clone(device_error),
+            cmd_tx.clone(),
+        ),
+        SampleFormat::F64 => build_output_stream::<f64>(
+            &device,
+            &stream_config,
+            consumer,
+            Arc::clone(shared),
+            Arc::clone(device_error),
+            cmd_tx.clone(),
+        ),
+        SampleFormat::I8 => build_output_stream::<i8>(
+            &device,
+            &stream_config,
+            consumer,
+            Arc::clone(shared),
+            Arc::clone(device_error),
+            cmd_tx.clone(),
+        ),
+        SampleFormat::U8 => build_output_stream::<u8>(
+            &device,
+            &stream_config,
+            consumer,
+            Arc::clone(shared),
+            Arc::clone(device_error),
+            cmd_tx.clone(),
+        ),
+        SampleFormat::I24 => build_output_stream::<cpal::I24>(
+            &device,
+            &stream_config,
+            consumer,
+            Arc::clone(shared),
+            Arc::clone(device_error),
+            cmd_tx.clone(),
+        ),
+        SampleFormat::U24 => build_output_stream::<cpal::U24>(
+            &device,
+            &stream_config,
+            consumer,
+            Arc::clone(shared),
+            Arc::clone(device_error),
+            cmd_tx.clone(),
+        ),
+        other => {
+            return Err(PlayerError::AudioUnavailable(format!(
+                "unsupported audio output sample format: {other:?}"
+            )));
+        }
+    }
+    .map_err(|e| PlayerError::AudioUnavailable(e.to_string()))?;
+
+    Ok((stream, producer, output_rate))
+}
+
+fn spawn_open_track(
+    gen_id: u64,
+    source: AudioSourceSpec,
+    output_rate: u32,
+    loudness_db: Option<f32>,
+    is_preload: bool,
+    cmd_tx: std_mpsc::Sender<EngineCmd>,
+) {
+    let run = move |source: AudioSourceSpec| {
+        let result = DecodedTrack::open(gen_id, source, output_rate, loudness_db).map(Box::new);
+        let cmd = if is_preload {
+            EngineCmd::PreloadReady { gen_id, result }
+        } else {
+            EngineCmd::TrackReady { gen_id, result }
+        };
+        let _ = cmd_tx.send(cmd);
+    };
+
+    match source {
+        AudioSourceSpec::RemoteUrl {
+            url,
+            client,
+            vault,
+            rt,
+        } => {
+            let spawn_rt = rt.clone();
+            spawn_rt.spawn_blocking(move || {
+                run(AudioSourceSpec::RemoteUrl {
+                    url,
+                    client,
+                    vault,
+                    rt,
+                });
+            });
+        }
+        local @ AudioSourceSpec::LocalFile(_) => {
+            let _ = std::thread::Builder::new()
+                .name("ytm-audio-open".into())
+                .spawn(move || run(local));
+        }
+    }
+}
+
 fn run_audio_host_thread(
+    cmd_tx: std_mpsc::Sender<EngineCmd>,
     cmd_rx: std_mpsc::Receiver<EngineCmd>,
     event_tx: tokio::sync::mpsc::UnboundedSender<AudioEvent>,
     init_tx: std_mpsc::SyncSender<Result<Arc<SharedAudioState>, PlayerError>>,
 ) {
-    let host = cpal::default_host();
-    let Some(device) = host.default_output_device() else {
-        let _ = init_tx.send(Err(PlayerError::AudioUnavailable(
-            "no audio output device found".into(),
-        )));
-        return;
-    };
-    let default_config = match device.default_output_config() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = init_tx.send(Err(PlayerError::AudioUnavailable(e.to_string())));
-            return;
-        }
-    };
+    let shared = Arc::new(SharedAudioState::new(48_000));
+    let device_error = Arc::new(AtomicBool::new(false));
 
-    let sample_format = default_config.sample_format();
-    let stream_config: StreamConfig = default_config.into();
-    let output_rate = stream_config.sample_rate;
+    let (mut stream, mut producer, mut output_rate) =
+        match open_cpal_output(&shared, &device_error, &cmd_tx) {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        };
 
-    // 250ms stereo ring buffer: snappy pause/seek while resilient against jitter.
-    let ring_samples = ((output_rate as usize) / 4).max(4096) * 2;
-    let (mut producer, consumer) = RingBuffer::<f32>::new(ring_samples);
-    let shared = Arc::new(SharedAudioState::new(output_rate));
-
-    let stream_res = match sample_format {
-        SampleFormat::F32 => {
-            build_output_stream::<f32>(&device, &stream_config, consumer, Arc::clone(&shared))
-        }
-        SampleFormat::I16 => {
-            build_output_stream::<i16>(&device, &stream_config, consumer, Arc::clone(&shared))
-        }
-        SampleFormat::I32 => {
-            build_output_stream::<i32>(&device, &stream_config, consumer, Arc::clone(&shared))
-        }
-        SampleFormat::U16 => {
-            build_output_stream::<u16>(&device, &stream_config, consumer, Arc::clone(&shared))
-        }
-        other => {
-            let _ = init_tx.send(Err(PlayerError::AudioUnavailable(format!(
-                "unsupported audio output sample format: {other:?}"
-            ))));
-            return;
-        }
-    };
-
-    let stream = match stream_res {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = init_tx.send(Err(PlayerError::AudioUnavailable(e.to_string())));
-            return;
-        }
-    };
-
-    if let Err(e) = stream.play() {
-        let _ = init_tx.send(Err(PlayerError::AudioUnavailable(e.to_string())));
-        return;
-    }
+    // Start with the hardware stream paused so idle startup uses 0 Hz WASAPI callbacks.
+    let mut stream_playing = false;
+    let mut pause_stream_at: Option<Instant> = None;
 
     let _ = init_tx.send(Ok(Arc::clone(&shared)));
 
-    // Decoder state loop. Keeps `_stream` alive until Shutdown.
-    let _stream = stream;
     let mut current: Option<DecodedTrack> = None;
     let mut preloaded: Option<DecodedTrack> = None;
     let mut draining_eof: Option<u64> = None;
+    let mut latest_load_gen: u64 = 0;
+    let mut latest_preload_gen: u64 = 0;
+    let mut pending_cmd: Option<EngineCmd> = None;
 
     let mut raw_pcm: Vec<f32> = Vec::with_capacity(8192);
-    let mut stereo_pcm: Vec<f32> = Vec::with_capacity(8192);
-    let mut resampled_pcm: Vec<f32> = Vec::with_capacity(8192);
+    let mut stereo_pcm: Vec<f32> = Vec::new();
+    let mut resampled_pcm: Vec<f32> = Vec::new();
     let mut pending_pcm: Vec<f32> = Vec::new();
     let mut pending_offset: usize = 0;
 
@@ -811,13 +1028,68 @@ fn run_audio_host_thread(
             shared.flush_epoch.fetch_add(1, Ordering::Release);
         };
 
+    let ensure_stream_playing =
+        |stream: &cpal::Stream,
+         stream_playing: &mut bool,
+         pause_stream_at: &mut Option<Instant>,
+         device_error: &AtomicBool,
+         cmd_tx: &std_mpsc::Sender<EngineCmd>| {
+            *pause_stream_at = None;
+            if !*stream_playing {
+                match stream.play() {
+                    Ok(()) => *stream_playing = true,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cpal stream.play() failed; scheduling rebuild");
+                        if !device_error.swap(true, Ordering::AcqRel) {
+                            let _ = cmd_tx.send(EngineCmd::RebuildStream);
+                        }
+                    }
+                }
+            }
+        };
+
+    let pause_stream_now = |stream: &cpal::Stream,
+                            stream_playing: &mut bool,
+                            pause_stream_at: &mut Option<Instant>| {
+        *pause_stream_at = None;
+        if *stream_playing {
+            let _ = stream.pause();
+            *stream_playing = false;
+        }
+    };
+
     loop {
-        // 1. Drain commands. If idle (nothing decoding and not draining), block
-        //    on `cmd_rx.recv()` so CPU usage is literally 0% when stopped!
-        let next_cmd = if current.is_none() && draining_eof.is_none() {
-            match cmd_rx.recv() {
-                Ok(cmd) => Some(cmd),
-                Err(_) => return,
+        // Check if the deferred pause-fade grace window expired.
+        if let Some(deadline) = pause_stream_at
+            && Instant::now() >= deadline
+        {
+            pause_stream_now(&stream, &mut stream_playing, &mut pause_stream_at);
+        }
+
+        // 1. Drain commands. Block cleanly (0 Hz CPU) when stopped or paused with buffer ready.
+        let is_paused = shared.paused.load(Ordering::Acquire);
+        let ring_ready_while_paused = is_paused
+            && (pending_offset < pending_pcm.len() || producer.slots() < 2048 || current.is_none());
+        let idle = (current.is_none() && draining_eof.is_none()) || ring_ready_while_paused;
+
+        let next_cmd = if let Some(cmd) = pending_cmd.take() {
+            Some(cmd)
+        } else if idle {
+            if let Some(deadline) = pause_stream_at {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match cmd_rx.recv_timeout(wait) {
+                    Ok(cmd) => Some(cmd),
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                        pause_stream_now(&stream, &mut stream_playing, &mut pause_stream_at);
+                        continue;
+                    }
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            } else {
+                match cmd_rx.recv() {
+                    Ok(cmd) => Some(cmd),
+                    Err(_) => return,
+                }
             }
         } else {
             match cmd_rx.try_recv() {
@@ -827,21 +1099,102 @@ fn run_audio_host_thread(
             }
         };
 
-        if let Some(cmd) = next_cmd {
+        if let Some(mut cmd) = next_cmd {
+            // Coalesce consecutive SeekAbsoluteMs commands for the same generation.
+            if let EngineCmd::SeekAbsoluteMs { gen_id, .. } = cmd {
+                while let Ok(peek) = cmd_rx.try_recv() {
+                    match peek {
+                        EngineCmd::SeekAbsoluteMs {
+                            gen_id: next_g,
+                            ms: next_ms,
+                        } if next_g == gen_id => {
+                            cmd = EngineCmd::SeekAbsoluteMs {
+                                gen_id: next_g,
+                                ms: next_ms,
+                            };
+                        }
+                        other => {
+                            pending_cmd = Some(other);
+                            break;
+                        }
+                    }
+                }
+            }
+
             match cmd {
-                EngineCmd::Shutdown => return,
+                EngineCmd::Shutdown => {
+                    pause_stream_now(&stream, &mut stream_playing, &mut pause_stream_at);
+                    return;
+                }
                 EngineCmd::Stop => {
+                    latest_load_gen = 0;
+                    latest_preload_gen = 0;
                     current = None;
                     preloaded = None;
                     draining_eof = None;
                     flush_ring(&shared, &mut pending_pcm, &mut pending_offset);
-                    shared.base_pos_ms.store(0, Ordering::Relaxed);
-                    shared.played_frames.store(0, Ordering::Relaxed);
+                    shared.played_frames.store(0, Ordering::Release);
+                    shared.base_pos_ms.store(0, Ordering::Release);
                     shared.duration_secs.store(0, Ordering::Relaxed);
+                    pause_stream_now(&stream, &mut stream_playing, &mut pause_stream_at);
                     continue;
                 }
                 EngineCmd::ClearPreload => {
+                    latest_preload_gen = 0;
                     preloaded = None;
+                    continue;
+                }
+                EngineCmd::SetPaused(paused) => {
+                    if paused {
+                        if stream_playing && pause_stream_at.is_none() {
+                            pause_stream_at = Some(Instant::now() + PAUSE_FADE_GRACE);
+                        }
+                    } else if current.is_some() || draining_eof.is_some() {
+                        ensure_stream_playing(
+                            &stream,
+                            &mut stream_playing,
+                            &mut pause_stream_at,
+                            &device_error,
+                            &cmd_tx,
+                        );
+                    }
+                    continue;
+                }
+                EngineCmd::RebuildStream => {
+                    device_error.store(false, Ordering::Release);
+                    pause_stream_now(&stream, &mut stream_playing, &mut pause_stream_at);
+                    // Wait briefly for OS audio routing to settle after plug/unplug.
+                    std::thread::sleep(Duration::from_millis(150));
+                    match open_cpal_output(&shared, &device_error, &cmd_tx) {
+                        Ok((new_stream, new_producer, new_rate)) => {
+                            stream = new_stream;
+                            producer = new_producer;
+                            output_rate = new_rate;
+                            pending_pcm.clear();
+                            pending_offset = 0;
+                            if let Some(t) = current.as_mut() {
+                                t.resampler.set_out_rate(output_rate);
+                            }
+                            if let Some(t) = preloaded.as_mut() {
+                                t.resampler.set_out_rate(output_rate);
+                            }
+                            if (current.is_some() || draining_eof.is_some())
+                                && !shared.paused.load(Ordering::Acquire)
+                            {
+                                ensure_stream_playing(
+                                    &stream,
+                                    &mut stream_playing,
+                                    &mut pause_stream_at,
+                                    &device_error,
+                                    &cmd_tx,
+                                );
+                            }
+                            tracing::info!(output_rate, "audio output stream rebuilt");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "failed to rebuild audio output stream");
+                        }
+                    }
                     continue;
                 }
                 EngineCmd::Load {
@@ -849,25 +1202,53 @@ fn run_audio_host_thread(
                     source,
                     loudness_db,
                 } => {
+                    latest_load_gen = gen_id;
+                    latest_preload_gen = 0;
                     current = None;
                     preloaded = None;
                     draining_eof = None;
                     flush_ring(&shared, &mut pending_pcm, &mut pending_offset);
-                    shared.base_pos_ms.store(0, Ordering::Relaxed);
-                    shared.played_frames.store(0, Ordering::Relaxed);
+                    shared.played_frames.store(0, Ordering::Release);
+                    shared.base_pos_ms.store(0, Ordering::Release);
                     shared.duration_secs.store(0, Ordering::Relaxed);
-
-                    match DecodedTrack::open(gen_id, source, output_rate, loudness_db) {
-                        Ok(track) => {
+                    spawn_open_track(
+                        gen_id,
+                        source,
+                        output_rate,
+                        loudness_db,
+                        false,
+                        cmd_tx.clone(),
+                    );
+                    continue;
+                }
+                EngineCmd::TrackReady { gen_id, result } => {
+                    if gen_id != latest_load_gen {
+                        // Track was skipped while opening; drop silently.
+                        continue;
+                    }
+                    match result {
+                        Ok(mut track) => {
+                            track.resampler.set_out_rate(output_rate);
                             let dur = track.duration_secs;
+                            let extracted_loudness_db = track.extracted_loudness_db;
                             shared
                                 .duration_secs
                                 .store(dur.unwrap_or(0), Ordering::Relaxed);
+                            current = Some(*track);
+                            if !shared.paused.load(Ordering::Acquire) {
+                                ensure_stream_playing(
+                                    &stream,
+                                    &mut stream_playing,
+                                    &mut pause_stream_at,
+                                    &device_error,
+                                    &cmd_tx,
+                                );
+                            }
                             let _ = event_tx.send(AudioEvent::Loaded {
                                 gen_id,
                                 duration_secs: dur,
+                                extracted_loudness_db,
                             });
-                            current = Some(track);
                         }
                         Err(reason) => {
                             let _ = event_tx.send(AudioEvent::Ended { gen_id, reason });
@@ -880,18 +1261,68 @@ fn run_audio_host_thread(
                     source,
                     loudness_db,
                 } => {
-                    // Best-effort preload for gapless transition: failure is silent
-                    // and falls back to normal loading on EOF.
-                    if let Ok(track) = DecodedTrack::open(gen_id, source, output_rate, loudness_db)
+                    latest_preload_gen = gen_id;
+                    spawn_open_track(
+                        gen_id,
+                        source,
+                        output_rate,
+                        loudness_db,
+                        true,
+                        cmd_tx.clone(),
+                    );
+                    continue;
+                }
+                EngineCmd::PreloadReady { gen_id, result } => {
+                    if gen_id == latest_preload_gen
+                        && let Ok(mut track) = result
                     {
-                        preloaded = Some(track);
+                        track.resampler.set_out_rate(output_rate);
+                        preloaded = Some(*track);
                     }
                     continue;
                 }
-                EngineCmd::SeekAbsolute { gen_id, secs } => {
+                EngineCmd::SwapToPreloaded { expected_gen } => {
+                    if preloaded.as_ref().is_some_and(|t| t.gen_id == expected_gen) {
+                        let mut track = preloaded.take().unwrap();
+                        track.resampler.set_out_rate(output_rate);
+                        latest_load_gen = expected_gen;
+                        latest_preload_gen = 0;
+                        draining_eof = None;
+                        flush_ring(&shared, &mut pending_pcm, &mut pending_offset);
+                        shared.played_frames.store(0, Ordering::Release);
+                        shared.base_pos_ms.store(0, Ordering::Release);
+                        let dur = track.duration_secs;
+                        let extracted_loudness_db = track.extracted_loudness_db;
+                        shared
+                            .duration_secs
+                            .store(dur.unwrap_or(0), Ordering::Relaxed);
+                        current = Some(track);
+                        if !shared.paused.load(Ordering::Acquire) {
+                            ensure_stream_playing(
+                                &stream,
+                                &mut stream_playing,
+                                &mut pause_stream_at,
+                                &device_error,
+                                &cmd_tx,
+                            );
+                        }
+                        let _ = event_tx.send(AudioEvent::Loaded {
+                            gen_id: expected_gen,
+                            duration_secs: dur,
+                            extracted_loudness_db,
+                        });
+                    } else {
+                        let _ = event_tx.send(AudioEvent::PreloadMiss {
+                            gen_id: expected_gen,
+                        });
+                    }
+                    continue;
+                }
+                EngineCmd::SeekAbsoluteMs { gen_id, ms } => {
                     if let Some(track) = current.as_mut()
                         && track.gen_id == gen_id
-                        && let Some(time) = Time::try_new(secs as i64, 0)
+                        && let Some(time) =
+                            Time::try_new((ms / 1000) as i64, ((ms % 1000) as u32) * 1_000_000)
                     {
                         match track.format.seek(
                             SeekMode::Coarse,
@@ -904,17 +1335,75 @@ fn run_audio_host_thread(
                                 track.decoder.reset();
                                 track.resampler.reset();
                                 flush_ring(&shared, &mut pending_pcm, &mut pending_offset);
+
+                                let mut actual_ts = seeked.actual_ts;
+                                let target_ts = seeked.required_ts;
+
+                                // Packet-accurate advance inside WebM/Opus coarse clusters:
+                                // skip packets before `target_ts`, priming the last 2 packets
+                                // into the decoder so Opus MDCT overlap starts click-free.
+                                if actual_ts < target_ts {
+                                    let mut skipped: usize = 0;
+                                    while skipped < 512 {
+                                        let Ok(Some(pkt)) = track.format.next_packet() else {
+                                            break;
+                                        };
+                                        if pkt.track_id != track.track_id {
+                                            continue;
+                                        }
+                                        skipped += 1;
+                                        let pkt_end = pkt.pts.saturating_add(pkt.dur);
+                                        if pkt_end < target_ts {
+                                            if pkt_end.saturating_add(pkt.dur.saturating_mul(2))
+                                                >= target_ts
+                                            {
+                                                let _ = track.decoder.decode(&pkt);
+                                            }
+                                            actual_ts = pkt_end;
+                                            continue;
+                                        }
+                                        actual_ts = pkt.pts;
+                                        if let Ok(buf) = track.decoder.decode(&pkt) {
+                                            let spec = buf.spec();
+                                            let in_rate = spec.rate();
+                                            let channels = spec.channels().count();
+                                            if in_rate > 0 && in_rate != track.resampler.in_rate {
+                                                track.resampler =
+                                                    LinearResampler::new(in_rate, output_rate);
+                                            }
+                                            raw_pcm.clear();
+                                            buf.copy_to_vec_interleaved::<f32>(&mut raw_pcm);
+                                            let norm = shared.normalize.load(Ordering::Relaxed);
+                                            let pcm = process_decoded_pcm(
+                                                &mut raw_pcm,
+                                                channels,
+                                                in_rate,
+                                                output_rate,
+                                                &mut stereo_pcm,
+                                                &mut resampled_pcm,
+                                                &mut track.resampler,
+                                                &mut track.normalizer,
+                                                norm,
+                                            );
+                                            pending_pcm.extend_from_slice(pcm);
+                                        }
+                                        break;
+                                    }
+                                }
+
                                 let actual_ms = track
                                     .time_base
-                                    .and_then(|tb| tb.calc_time(seeked.actual_ts))
+                                    .and_then(|tb| tb.calc_time(actual_ts))
                                     .map(|t| t.as_millis().max(0) as u64)
-                                    .unwrap_or(secs * 1000);
-                                shared.base_pos_ms.store(actual_ms, Ordering::Relaxed);
-                                shared.played_frames.store(0, Ordering::Relaxed);
+                                    .unwrap_or(ms);
+                                // Reset `played_frames` BEFORE updating `base_pos_ms` so readers
+                                // never momentarily add old frames to the new seek position.
+                                shared.played_frames.store(0, Ordering::Release);
+                                shared.base_pos_ms.store(actual_ms, Ordering::Release);
                                 draining_eof = None;
                             }
                             Err(e) => {
-                                tracing::debug!(error = %e, secs, "audio seek failed");
+                                tracing::debug!(error = %e, ms, "audio seek failed");
                             }
                         }
                     }
@@ -928,8 +1417,12 @@ fn run_audio_host_thread(
             let written = push_pcm(&mut producer, &pending_pcm[pending_offset..]);
             pending_offset += written;
             if pending_offset < pending_pcm.len() {
-                // Ring buffer full; sleep briefly while staying responsive to commands.
-                std::thread::sleep(Duration::from_millis(8));
+                // Ring buffer full; wait on `cmd_rx` so Pause/Seek/Skip wake immediately.
+                match cmd_rx.recv_timeout(Duration::from_millis(8)) {
+                    Ok(cmd) => pending_cmd = Some(cmd),
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
+                }
                 continue;
             }
             pending_pcm.clear();
@@ -941,12 +1434,17 @@ fn run_audio_host_thread(
             let ring_drained = producer.slots() >= producer.buffer().capacity();
             if ring_drained {
                 draining_eof = None;
+                pause_stream_now(&stream, &mut stream_playing, &mut pause_stream_at);
                 let _ = event_tx.send(AudioEvent::Ended {
                     gen_id: eof_gen,
                     reason: EndReason::Eof,
                 });
             } else {
-                std::thread::sleep(Duration::from_millis(10));
+                match cmd_rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(cmd) => pending_cmd = Some(cmd),
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
+                }
             }
             continue;
         }
@@ -956,11 +1454,44 @@ fn run_audio_host_thread(
             continue;
         };
 
-        // Keep ring buffer comfortably filled without busy-spinning when paused.
+        // Keep ring buffer comfortably filled while waking instantaneously on commands.
         if producer.slots() < 2048 {
-            std::thread::sleep(Duration::from_millis(8));
+            match cmd_rx.recv_timeout(Duration::from_millis(8)) {
+                Ok(cmd) => pending_cmd = Some(cmd),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
+            }
             continue;
         }
+
+        let handle_eof =
+            |finished_gen: u64,
+             current: &mut Option<DecodedTrack>,
+             preloaded: &mut Option<DecodedTrack>,
+             draining_eof: &mut Option<u64>,
+             shared: &SharedAudioState,
+             event_tx: &tokio::sync::mpsc::UnboundedSender<AudioEvent>| {
+                if let Some(next_track) = preloaded.take() {
+                    let to_gen = next_track.gen_id;
+                    let dur = next_track.duration_secs;
+                    let extracted_loudness_db = next_track.extracted_loudness_db;
+                    *current = Some(next_track);
+                    shared.played_frames.store(0, Ordering::Release);
+                    shared.base_pos_ms.store(0, Ordering::Release);
+                    shared
+                        .duration_secs
+                        .store(dur.unwrap_or(0), Ordering::Relaxed);
+                    let _ = event_tx.send(AudioEvent::GaplessTransition {
+                        from_gen: finished_gen,
+                        to_gen,
+                        duration_secs: dur,
+                        extracted_loudness_db,
+                    });
+                } else {
+                    *current = None;
+                    *draining_eof = Some(finished_gen);
+                }
+            };
 
         match track.format.next_packet() {
             Ok(Some(packet)) => {
@@ -977,17 +1508,23 @@ fn run_audio_host_thread(
                         }
                         raw_pcm.clear();
                         buf.copy_to_vec_interleaved::<f32>(&mut raw_pcm);
-                        mix_to_stereo(&raw_pcm, channels, &mut stereo_pcm);
-                        track
-                            .resampler
-                            .resample_stereo(&stereo_pcm, &mut resampled_pcm);
                         let norm = shared.normalize.load(Ordering::Relaxed);
-                        track.normalizer.process_stereo(&mut resampled_pcm, norm);
+                        let pcm = process_decoded_pcm(
+                            &mut raw_pcm,
+                            channels,
+                            in_rate,
+                            output_rate,
+                            &mut stereo_pcm,
+                            &mut resampled_pcm,
+                            &mut track.resampler,
+                            &mut track.normalizer,
+                            norm,
+                        );
 
-                        let written = push_pcm(&mut producer, &resampled_pcm);
-                        if written < resampled_pcm.len() {
+                        let written = push_pcm(&mut producer, pcm);
+                        if written < pcm.len() {
                             pending_pcm.clear();
-                            pending_pcm.extend_from_slice(&resampled_pcm[written..]);
+                            pending_pcm.extend_from_slice(&pcm[written..]);
                             pending_offset = 0;
                         }
                     }
@@ -997,6 +1534,7 @@ fn run_audio_host_thread(
                     Err(e) => {
                         let gen_id = track.gen_id;
                         current = None;
+                        pause_stream_now(&stream, &mut stream_playing, &mut pause_stream_at);
                         let _ = event_tx.send(AudioEvent::Ended {
                             gen_id,
                             reason: EndReason::Error(e.to_string()),
@@ -1005,55 +1543,35 @@ fn run_audio_host_thread(
                 }
             }
             Ok(None) => {
-                // Clean EOF! Check for a gaplessly preloaded next track.
                 let finished_gen = track.gen_id;
-                if let Some(next_track) = preloaded.take() {
-                    let to_gen = next_track.gen_id;
-                    let dur = next_track.duration_secs;
-                    current = Some(next_track);
-                    shared.base_pos_ms.store(0, Ordering::Relaxed);
-                    shared.played_frames.store(0, Ordering::Relaxed);
-                    shared
-                        .duration_secs
-                        .store(dur.unwrap_or(0), Ordering::Relaxed);
-                    let _ = event_tx.send(AudioEvent::GaplessTransition {
-                        from_gen: finished_gen,
-                        to_gen,
-                        duration_secs: dur,
-                    });
-                } else {
-                    current = None;
-                    draining_eof = Some(finished_gen);
-                }
+                handle_eof(
+                    finished_gen,
+                    &mut current,
+                    &mut preloaded,
+                    &mut draining_eof,
+                    &shared,
+                    &event_tx,
+                );
             }
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
                 let finished_gen = track.gen_id;
-                if let Some(next_track) = preloaded.take() {
-                    let to_gen = next_track.gen_id;
-                    let dur = next_track.duration_secs;
-                    current = Some(next_track);
-                    shared.base_pos_ms.store(0, Ordering::Relaxed);
-                    shared.played_frames.store(0, Ordering::Relaxed);
-                    shared
-                        .duration_secs
-                        .store(dur.unwrap_or(0), Ordering::Relaxed);
-                    let _ = event_tx.send(AudioEvent::GaplessTransition {
-                        from_gen: finished_gen,
-                        to_gen,
-                        duration_secs: dur,
-                    });
-                } else {
-                    current = None;
-                    draining_eof = Some(finished_gen);
-                }
+                handle_eof(
+                    finished_gen,
+                    &mut current,
+                    &mut preloaded,
+                    &mut draining_eof,
+                    &shared,
+                    &event_tx,
+                );
             }
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::PermissionDenied =>
             {
                 let gen_id = track.gen_id;
                 current = None;
+                pause_stream_now(&stream, &mut stream_playing, &mut pause_stream_at);
                 let _ = event_tx.send(AudioEvent::Ended {
                     gen_id,
                     reason: EndReason::Expired,
@@ -1062,12 +1580,48 @@ fn run_audio_host_thread(
             Err(e) => {
                 let gen_id = track.gen_id;
                 current = None;
+                pause_stream_now(&stream, &mut stream_playing, &mut pause_stream_at);
                 let _ = event_tx.send(AudioEvent::Ended {
                     gen_id,
                     reason: EndReason::Error(e.to_string()),
                 });
             }
         }
+    }
+}
+
+/// Mix to stereo, resample when rates differ, and normalize in place — skipping
+/// both redundant copies in the common 48 kHz stereo Opus path.
+#[allow(clippy::too_many_arguments)]
+fn process_decoded_pcm<'a>(
+    raw_pcm: &'a mut [f32],
+    channels: usize,
+    in_rate: u32,
+    output_rate: u32,
+    stereo_pcm: &'a mut Vec<f32>,
+    resampled_pcm: &'a mut Vec<f32>,
+    resampler: &mut LinearResampler,
+    normalizer: &mut LoudnessNormalizer,
+    normalize: bool,
+) -> &'a [f32] {
+    let same_rate = in_rate == 0 || in_rate == output_rate;
+    if channels == 2 && same_rate {
+        normalizer.process_stereo(raw_pcm, normalize);
+        return raw_pcm;
+    }
+    let stereo: &mut [f32] = if channels == 2 {
+        raw_pcm
+    } else {
+        mix_to_stereo(raw_pcm, channels, stereo_pcm);
+        stereo_pcm.as_mut_slice()
+    };
+    if same_rate {
+        normalizer.process_stereo(stereo, normalize);
+        stereo
+    } else {
+        resampler.resample_stereo(stereo, resampled_pcm);
+        normalizer.process_stereo(resampled_pcm, normalize);
+        resampled_pcm.as_slice()
     }
 }
 
@@ -1081,14 +1635,18 @@ fn push_pcm(producer: &mut Producer<f32>, samples: &[f32]) -> usize {
     if let Ok(mut chunk) = producer.write_chunk_uninit(pairs) {
         let (first, second) = chunk.as_mut_slices();
         let n1 = first.len();
-        for (dst, &src) in first.iter_mut().zip(&samples[..n1]) {
-            dst.write(src);
+        // SAFETY: `MaybeUninit<f32>` has identical layout to `f32`, and slices are non-overlapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(samples.as_ptr(), first.as_mut_ptr().cast::<f32>(), n1);
+            if !second.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    samples[n1..].as_ptr(),
+                    second.as_mut_ptr().cast::<f32>(),
+                    second.len(),
+                );
+            }
+            chunk.commit_all();
         }
-        for (dst, &src) in second.iter_mut().zip(&samples[n1..pairs]) {
-            dst.write(src);
-        }
-        // SAFETY: every slot in `first` and `second` (total `pairs`) was just initialized.
-        unsafe { chunk.commit_all() };
         pairs
     } else {
         0

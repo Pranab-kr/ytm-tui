@@ -4,10 +4,14 @@
 //! failure, and this is the only file that needs to change when it does.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+use serde::Deserialize;
+use tokio::sync::broadcast;
 use ytm_core::VideoId;
 
 use crate::storage::YTDLP_AUDIO_FORMAT;
@@ -35,19 +39,35 @@ pub struct ResolvedStream {
     pub loudness_db: Option<f32>,
 }
 
-fn loudness_http_client() -> reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .use_rustls_tls()
-                .connect_timeout(Duration::from_secs(3))
-                .timeout(LOUDNESS_TIMEOUT)
-                .pool_idle_timeout(Duration::from_secs(60))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
-        .clone()
+/// Minimal schema for `/youtubei/v1/player` — ignores the ~200 KB of formats,
+/// storyboards, and captions so loudness lookup parses in microseconds.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerLoudnessResp {
+    player_config: Option<PlayerConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerConfig {
+    audio_config: Option<AudioConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioConfig {
+    perceptual_loudness_db: Option<f64>,
+    loudness_db: Option<f64>,
+}
+
+impl AudioConfig {
+    fn into_lufs(self) -> Option<f32> {
+        let lufs = self
+            .perceptual_loudness_db
+            .map(|v| v as f32)
+            .or_else(|| self.loudness_db.map(|rel| -14.0 + rel as f32))?;
+        (lufs.is_finite() && (-60.0..=10.0).contains(&lufs)).then_some(lufs)
+    }
 }
 
 /// Extract absolute track integrated loudness (LUFS) from a YouTube InnerTube
@@ -75,7 +95,7 @@ pub fn parse_youtube_loudness_lufs(json: &serde_json::Value) -> Option<f32> {
 /// never collide on Windows or serve a half-written file to `yt-dlp`.
 static COOKIE_JAR_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ResolveError {
     #[error("yt-dlp is not installed or not on PATH — install it to play audio")]
     NotInstalled,
@@ -91,9 +111,29 @@ struct Entry {
     used_cookies: bool,
 }
 
+type InFlightMap = HashMap<VideoId, broadcast::Sender<Result<ResolvedStream, ResolveError>>>;
+
+struct InFlightGuard<'a> {
+    map: &'a Mutex<InFlightMap>,
+    id: VideoId,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.id);
+    }
+}
+
 pub struct StreamResolver {
+    http_client: reqwest::Client,
     cache: Mutex<HashMap<VideoId, Entry>>,
-    loudness_cache: Mutex<HashMap<VideoId, f32>>,
+    /// Maps `VideoId -> Some(lufs)` for known loudness or `None` for negative-cached misses.
+    loudness_cache: Mutex<HashMap<VideoId, Option<f32>>>,
+    /// Single-flight deduplication so concurrent primary + prefetch resolves share one `yt-dlp`.
+    in_flight: Mutex<InFlightMap>,
     /// A Netscape cookie jar for yt-dlp, if cookie auth is configured.
     cookie_jar: Mutex<Option<PathBuf>>,
     /// Tracks whether we created a temp jar file that must be deleted on `Drop`.
@@ -114,7 +154,8 @@ pub fn netscape_from_header(header: &str) -> Option<String> {
         .or_else(|| header.strip_prefix("cookie:"))
         .unwrap_or(header);
 
-    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    let mut out = String::with_capacity(header.len().saturating_add(128));
+    out.push_str("# Netscape HTTP Cookie File\n");
     let mut any = false;
     for pair in header.split(';') {
         let pair = pair.trim();
@@ -125,10 +166,11 @@ pub fn netscape_from_header(header: &str) -> Option<String> {
         if name.is_empty() {
             continue;
         }
-        out.push_str(&format!(
-            ".youtube.com\tTRUE\t/\tTRUE\t{EXPIRY}\t{name}\t{}\n",
+        let _ = writeln!(
+            out,
+            ".youtube.com\tTRUE\t/\tTRUE\t{EXPIRY}\t{name}\t{}",
             value.trim()
-        ));
+        );
         any = true;
     }
     any.then_some(out)
@@ -158,16 +200,7 @@ impl Drop for StreamResolver {
 /// If it's a raw `Cookie:` header, converts it atomically into a temp Netscape file.
 pub fn ensure_netscape_cookie_jar(path: &Path) -> Option<PathBuf> {
     let _guard = COOKIE_JAR_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return None;
-    };
-    let clean = content.trim_start_matches('\u{FEFF}');
-    if clean.starts_with("# Netscape") || clean.starts_with("# HTTP Cookie File") {
-        // If there was no BOM, reuse the file directly.
-        if clean.len() == content.len() {
-            return Some(path.to_path_buf());
-        }
-    }
+    let meta_in = path.metadata().ok()?;
 
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -179,8 +212,9 @@ pub fn ensure_netscape_cookie_jar(path: &Path) -> Option<PathBuf> {
         path_hash
     ));
 
-    let is_fresh = match (path.metadata(), out.metadata()) {
-        (Ok(meta_in), Ok(meta_out)) => match (meta_in.modified(), meta_out.modified()) {
+    // Check freshness before reading the source file on disk.
+    let is_fresh = match out.metadata() {
+        Ok(meta_out) => match (meta_in.modified(), meta_out.modified()) {
             (Ok(m_in), Ok(m_out)) => m_out >= m_in && meta_out.len() > 0,
             _ => false,
         },
@@ -188,6 +222,17 @@ pub fn ensure_netscape_cookie_jar(path: &Path) -> Option<PathBuf> {
     };
     if is_fresh {
         return Some(out);
+    }
+
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return None;
+    };
+    let clean = content.trim_start_matches('\u{FEFF}');
+    if clean.starts_with("# Netscape") || clean.starts_with("# HTTP Cookie File") {
+        // If there was no BOM, reuse the file directly.
+        if clean.len() == content.len() {
+            return Some(path.to_path_buf());
+        }
     }
 
     let jar = if clean.starts_with("# Netscape") || clean.starts_with("# HTTP Cookie File") {
@@ -221,9 +266,15 @@ pub fn ensure_netscape_cookie_jar(path: &Path) -> Option<PathBuf> {
 
 impl StreamResolver {
     pub fn new() -> Self {
+        Self::with_client(crate::stream_spool::build_stream_client())
+    }
+
+    pub fn with_client(http_client: reqwest::Client) -> Self {
         Self {
+            http_client,
             cache: Mutex::new(HashMap::new()),
             loudness_cache: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
             cookie_jar: Mutex::new(None),
             owned_temp_jar: Mutex::new(None),
             session_prefers_cookies: AtomicBool::new(false),
@@ -236,12 +287,18 @@ impl StreamResolver {
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
             .copied()
+            .flatten()
     }
 
-    pub fn cache_loudness(&self, id: VideoId, lufs: f32) {
-        if !lufs.is_finite() || !(-60.0..=10.0).contains(&lufs) {
-            return;
-        }
+    fn loudness_lookup(&self, id: &VideoId) -> Option<Option<f32>> {
+        self.loudness_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .copied()
+    }
+
+    fn insert_loudness_entry(&self, id: VideoId, value: Option<f32>) {
         let mut g = self
             .loudness_cache
             .lock()
@@ -252,14 +309,21 @@ impl StreamResolver {
         {
             g.remove(&evict);
         }
-        g.insert(id, lufs);
+        g.insert(id, value);
+    }
+
+    pub fn cache_loudness(&self, id: VideoId, lufs: f32) {
+        if !lufs.is_finite() || !(-60.0..=10.0).contains(&lufs) {
+            return;
+        }
+        self.insert_loudness_entry(id, Some(lufs));
     }
 
     /// Best-effort fetch of YouTube's precomputed integrated track loudness (LUFS).
     /// Returns `None` on network/API failure without affecting playback.
     pub async fn fetch_loudness_lufs(&self, id: &VideoId) -> Option<f32> {
-        if let Some(lufs) = self.cached_loudness(id) {
-            return Some(lufs);
+        if let Some(cached) = self.loudness_lookup(id) {
+            return cached;
         }
 
         let body = serde_json::json!({
@@ -274,10 +338,9 @@ impl StreamResolver {
             }
         });
 
-        let client = loudness_http_client();
         let resp = tokio::time::timeout(
             LOUDNESS_TIMEOUT,
-            client
+            self.http_client
                 .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .json(&body)
                 .send(),
@@ -290,14 +353,17 @@ impl StreamResolver {
             return None;
         }
 
-        let json: serde_json::Value = tokio::time::timeout(LOUDNESS_TIMEOUT, resp.json())
+        let parsed: PlayerLoudnessResp = tokio::time::timeout(LOUDNESS_TIMEOUT, resp.json())
             .await
             .ok()?
             .ok()?;
 
-        let lufs = parse_youtube_loudness_lufs(&json)?;
-        self.cache_loudness(id.clone(), lufs);
-        Some(lufs)
+        let lufs = parsed
+            .player_config
+            .and_then(|pc| pc.audio_config)
+            .and_then(AudioConfig::into_lufs);
+        self.insert_loudness_entry(id.clone(), lufs);
+        lufs
     }
 
     /// Point yt-dlp at cookies derived from the API's cookie file. The jar is written
@@ -393,44 +459,129 @@ impl StreamResolver {
         id: &VideoId,
         prefer_cookies: Option<bool>,
     ) -> Result<ResolvedStream, ResolveError> {
-        let now = now_unix();
-        if let Some(url) = self.cached_at(id, now) {
-            let loudness_db = match self.cached_loudness(id) {
-                Some(v) => Some(v),
-                None => {
-                    tokio::time::timeout(Duration::from_millis(500), self.fetch_loudness_lufs(id))
+        self.resolve_stream_with_options(id, prefer_cookies, true)
+            .await
+    }
+
+    /// Resolve a stream URL with explicit auth preference and optional loudness
+    /// lookup. Concurrent calls for the same `VideoId` coalesce onto a single
+    /// `yt-dlp` subprocess via single-flight deduplication.
+    pub async fn resolve_stream_with_options(
+        &self,
+        id: &VideoId,
+        prefer_cookies: Option<bool>,
+        need_loudness: bool,
+    ) -> Result<ResolvedStream, ResolveError> {
+        loop {
+            let now = now_unix();
+            if let Some(url) = self.cached_at(id, now) {
+                let loudness_db = if !need_loudness {
+                    self.cached_loudness(id)
+                } else {
+                    match self.loudness_lookup(id) {
+                        Some(v) => v,
+                        None => tokio::time::timeout(
+                            Duration::from_millis(500),
+                            self.fetch_loudness_lufs(id),
+                        )
                         .await
                         .ok()
-                        .flatten()
+                        .flatten(),
+                    }
+                };
+                return Ok(ResolvedStream { url, loudness_db });
+            }
+
+            // Single-flight: join an already-running resolve for the same track
+            // unless the caller explicitly requested an alternate cookie preference
+            // (e.g., retry after 403).
+            enum Flight {
+                Leader(broadcast::Sender<Result<ResolvedStream, ResolveError>>),
+                Follower(broadcast::Receiver<Result<ResolvedStream, ResolveError>>),
+            }
+            let flight = if prefer_cookies.is_some() {
+                None
+            } else {
+                let mut map = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(tx) = map.get(id) {
+                    Some(Flight::Follower(tx.subscribe()))
+                } else {
+                    let (tx, _) = broadcast::channel(1);
+                    map.insert(id.clone(), tx.clone());
+                    Some(Flight::Leader(tx))
                 }
             };
-            return Ok(ResolvedStream { url, loudness_db });
-        }
 
-        let ytdlp_fut = self.resolve_url_uncached(id, prefer_cookies);
-        let loud_fut = self.fetch_loudness_lufs(id);
-        tokio::pin!(ytdlp_fut);
-        tokio::pin!(loud_fut);
-
-        let mut loudness_db: Option<f32> = None;
-        let mut loud_done = false;
-
-        let (url, used_cookies) = loop {
-            tokio::select! {
-                res = &mut ytdlp_fut => {
-                    let pair = res?;
-                    if !loud_done
-                        && let Ok(lufs) = tokio::time::timeout(Duration::from_millis(400), &mut loud_fut).await
-                    {
-                        loudness_db = lufs;
-                    }
-                    break pair;
-                }
-                lufs = &mut loud_fut, if !loud_done => {
-                    loudness_db = lufs;
-                    loud_done = true;
+            if let Some(Flight::Follower(mut rx)) = flight {
+                match rx.recv().await {
+                    Ok(res) => return res,
+                    // Leader was cancelled (e.g., skipped); retry as leader.
+                    Err(_) => continue,
                 }
             }
+
+            let _guard = match &flight {
+                Some(Flight::Leader(_)) => Some(InFlightGuard {
+                    map: &self.in_flight,
+                    id: id.clone(),
+                }),
+                _ => None,
+            };
+
+            let res = self
+                .resolve_uncached_inner(id, prefer_cookies, need_loudness, now)
+                .await;
+
+            if let Some(Flight::Leader(tx)) = flight {
+                let _ = tx.send(res.clone());
+            }
+            return res;
+        }
+    }
+
+    async fn resolve_uncached_inner(
+        &self,
+        id: &VideoId,
+        prefer_cookies: Option<bool>,
+        need_loudness: bool,
+        now: i64,
+    ) -> Result<ResolvedStream, ResolveError> {
+        let pre_cached_loudness = if need_loudness {
+            self.loudness_lookup(id)
+        } else {
+            Some(self.cached_loudness(id))
+        };
+
+        let (url, used_cookies, loudness_db) = if let Some(known_loudness) = pre_cached_loudness {
+            let (url, used_cookies) = self.resolve_url_uncached(id, prefer_cookies).await?;
+            (url, used_cookies, known_loudness)
+        } else {
+            let ytdlp_fut = self.resolve_url_uncached(id, prefer_cookies);
+            let loud_fut = self.fetch_loudness_lufs(id);
+            tokio::pin!(ytdlp_fut);
+            tokio::pin!(loud_fut);
+
+            let mut loudness_db: Option<f32> = None;
+            let mut loud_done = false;
+
+            let (url, used_cookies) = loop {
+                tokio::select! {
+                    res = &mut ytdlp_fut => {
+                        let pair = res?;
+                        if !loud_done
+                            && let Ok(lufs) = tokio::time::timeout(Duration::from_millis(400), &mut loud_fut).await
+                        {
+                            loudness_db = lufs;
+                        }
+                        break pair;
+                    }
+                    lufs = &mut loud_fut, if !loud_done => {
+                        loudness_db = lufs;
+                        loud_done = true;
+                    }
+                }
+            };
+            (url, used_cookies, loudness_db)
         };
 
         self.insert_entry(id.clone(), url.clone(), now, used_cookies);
@@ -453,7 +604,11 @@ impl StreamResolver {
                 match Self::run_yt_dlp(id, Some(j)).await {
                     Ok(u) => Ok((u, true)),
                     Err(ResolveError::NotInstalled) => Err(ResolveError::NotInstalled),
-                    Err(_) => Ok((Self::run_yt_dlp(id, None).await?, false)),
+                    Err(_) => {
+                        let u = Self::run_yt_dlp(id, None).await?;
+                        self.session_prefers_cookies.store(false, Ordering::Relaxed);
+                        Ok((u, false))
+                    }
                 }
             } else {
                 Ok((Self::run_yt_dlp(id, None).await?, false))
@@ -483,6 +638,9 @@ impl StreamResolver {
         let url = format!("https://music.youtube.com/watch?v={id}");
         let mut cmd = tokio::process::Command::new("yt-dlp");
         cmd.kill_on_drop(true).args([
+            "--no-config",
+            "--socket-timeout",
+            "10",
             "-f",
             YTDLP_AUDIO_FORMAT,
             "--no-playlist",

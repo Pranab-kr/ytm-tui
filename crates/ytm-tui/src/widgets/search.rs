@@ -3,7 +3,9 @@
 use crate::{
     app::{AppState, Focus},
     theme::Theme,
-    util::text::{display_width, tail_to_width, truncate_to_width},
+    util::text::{
+        clamp_char_boundary, display_width, tail_slice, tail_to_width, truncate_to_width,
+    },
 };
 use ratatui::{
     Frame,
@@ -71,11 +73,7 @@ pub fn draw_input(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
 /// can be stale — the query is replaced from outside the field — and slicing a stale
 /// or mid-codepoint index panics, which in a TUI takes the session down.
 fn split_at_cursor(q: &str, cursor: usize) -> (&str, &str) {
-    let mut at = cursor.min(q.len());
-    while at > 0 && !q.is_char_boundary(at) {
-        at -= 1;
-    }
-    q.split_at(at)
+    q.split_at(clamp_char_boundary(q, cursor))
 }
 
 /// Shown when a query returned nothing, to distinguish it from "not searched
@@ -102,16 +100,50 @@ pub fn draw_filter(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     let w = area.width as usize;
     let budget = w.saturating_sub(FILTER_PROMPT.len() + 1);
 
-    let shown = tail_to_width(&s.filter, budget);
-    let shown_w = display_width(&shown);
     let mut spans = vec![Span::styled(
         FILTER_PROMPT,
         Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
     )];
-    spans.push(Span::styled(shown, Style::default().fg(t.fg_bright)));
-    if focused {
+
+    let used_text = if focused {
+        let cursor_at = match s.filter_cursor {
+            Some(c) => clamp_char_boundary(&s.filter, c),
+            None => s.filter.len(),
+        };
+        let (before, after) = s.filter.split_at(cursor_at);
+        let left_budget = budget.saturating_sub(1);
+        let left = tail_slice(before, left_budget);
+        let left_w = display_width(left);
+        let right_budget = left_budget.saturating_sub(left_w);
+        let right = truncate_to_width(after, right_budget);
+        let right_w = display_width(&right);
+        spans.push(Span::styled(
+            left.to_owned(),
+            Style::default().fg(t.fg_bright),
+        ));
         spans.push(Span::styled(CURSOR, Style::default().fg(t.accent)));
+        spans.push(Span::styled(right, Style::default().fg(t.fg_bright)));
+        left_w + 1 + right_w
+    } else {
+        let shown = tail_slice(&s.filter, budget);
+        let shown_w = display_width(shown);
+        spans.push(Span::styled(
+            shown.to_owned(),
+            Style::default().fg(t.fg_bright),
+        ));
+        shown_w
+    };
+
+    let mut used = FILTER_PROMPT.len() + used_text;
+    if s.is_filtering() {
+        let count_tag = format!("  {}/{}", s.list_len(), s.unfiltered_list_len());
+        let tag_w = display_width(&count_tag);
+        if used + tag_w <= w {
+            spans.push(Span::styled(count_tag, Style::default().fg(t.accent)));
+            used += tag_w;
+        }
     }
+
     // The way out, spelled out: Esc keeps the filter and leaves the field, and a
     // second Esc clears it. Discoverable beats memorable.
     let hint = if focused {
@@ -119,7 +151,6 @@ pub fn draw_filter(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
     } else {
         "  esc: clear filter"
     };
-    let used = display_width(FILTER_PROMPT) + shown_w + usize::from(focused);
     if used + display_width(hint) <= w {
         spans.push(Span::styled(hint, Style::default().fg(t.fg_dim)));
     }

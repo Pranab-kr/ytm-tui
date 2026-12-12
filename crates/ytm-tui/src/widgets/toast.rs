@@ -58,7 +58,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &AppState, t: &Theme) {
         let badge = if available < 22 { "" } else { badge };
         let pad = if available > 4 { " " } else { "" };
         let max_text = available - display_width(badge) - 2 * pad.len();
-        let text = truncate_to_width(&toast.text.replace(['\n', '\r', '\t'], " "), max_text);
+        let text = truncate_to_width(&toast.text, max_text);
         let width = (display_width(badge) + display_width(&text) + pad.len() * 2) as u16;
         let rect = Rect::new(
             area.x + (area.width - width) / 2,

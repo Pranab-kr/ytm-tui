@@ -16,7 +16,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
-directories.workspace = true
+futures.workspace = true
 unicode-script.workspace = true
 lipilekhika.workspace = true
 uroman.workspace = true
@@ -25,3 +25,4 @@ uroman.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 # Examples only: read OAuth credentials from config.toml instead of argv/env.
 toml.workspace = true
+directories.workspace = true
