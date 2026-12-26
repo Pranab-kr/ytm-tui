@@ -202,7 +202,15 @@ cargo test --locked --workspace
 
 ### Landing page
 
-Open [docs/index.html](docs/index.html) directly in a browser. The demo runs locally with original audio, generated artwork and sample lyrics. Keep the icon and fonts alongside the page in their original locations. To host the page with [GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site), select the `main` branch and the `/docs` folder as the publishing source.
+The [landing page](https://pranab-kr.github.io/ytm-tui/) uses React and Vite. The interactive demo plays original instrumental loops locally with sample lyrics. To develop the site with Node.js 22.12+ and npm, run the following commands.
+
+```bash
+cd site
+npm ci
+npm run dev
+```
+
+Edit the React components in [site/src](site/src) and static assets in [site/public](site/public). For releases, update the version in [site/src/release.js](site/src/release.js). Run `npm run build` from `site/` to regenerate [docs](docs), then `npm run preview` to check the production build. Commit both `site/` and the generated `docs/` changes. GitHub Pages publishes `/docs` from `main` after merge.
 
 ## Terms of service and privacy
 
