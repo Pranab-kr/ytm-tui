@@ -1,0 +1,241 @@
+.guide {
+  border-top: 1px solid var(--line);
+  padding: 80px 0;
+  letter-spacing: -0.01em;
+}
+.guide h2 {
+  font-size: clamp(34px, 3.4vw, 48px);
+  font-weight: 610;
+  line-height: 1.15;
+  letter-spacing: -0.055em;
+}
+.guide h3 {
+  font-size: 19px;
+  letter-spacing: -0.025em;
+  font-weight: 580;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.guide p {
+  color: var(--muted);
+  line-height: 1.65;
+}
+.guide a:not(.button) {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  text-decoration-color: var(--muted);
+  color: var(--fg);
+}
+.guide a:not(.button):hover {
+  color: var(--hot);
+}
+#install {
+  display: grid;
+  grid-template-columns: 31% minmax(0, 1fr);
+  gap: 10%;
+}
+.meta {
+  display: block;
+  color: var(--hot);
+  font: 500 13px var(--mono);
+  margin-bottom: 14px;
+}
+#install h2 {
+  margin-bottom: 20px;
+}
+.resources {
+  display: flex;
+  gap: 18px;
+  margin-top: 24px;
+  font-size: 14px;
+  flex-wrap: wrap;
+}
+.resources a,
+.platforms,
+.platforms button,
+.command,
+#shortcuts > div:first-child,
+dl > div {
+  display: flex;
+  align-items: center;
+}
+.resources a {
+  gap: 4px;
+}
+#install .resources a {
+  text-decoration: none;
+}
+.platforms {
+  border-bottom: 1px solid var(--line);
+  justify-content: space-between;
+}
+.platforms button {
+  justify-content: center;
+  padding: 12px 10px 16px;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 540;
+  border-bottom: 2px solid transparent;
+}
+.platforms button:hover {
+  color: var(--fg);
+}
+.platforms button[aria-pressed="true"] {
+  color: var(--hot);
+  border-color: var(--hot);
+}
+.setup ol {
+  margin: 30px 0;
+  padding-inline-start: 26px;
+}
+.setup li {
+  padding-left: 8px;
+  font-weight: 550;
+  margin-bottom: 24px;
+}
+.setup li::marker {
+  color: var(--hot);
+  font: 550 15px var(--mono);
+}
+.setup p {
+  font-size: 14px;
+  margin-top: 8px;
+  font-weight: 400;
+}
+.setup .primary {
+  display: flex;
+  width: fit-content;
+  font-size: 14px;
+  min-height: 43px;
+  margin: 14px 0;
+  padding-inline: 16px;
+}
+.setup select {
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px;
+  color: var(--fg);
+}
+.setup code {
+  font: 400 13px/1.7 var(--mono);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.command {
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 7px 8px 7px 16px;
+  gap: 10px;
+  margin-block: 12px;
+  position: relative;
+}
+.command code {
+  white-space: pre-wrap;
+  flex: 1;
+}
+.command button {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.command button:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+.command span:not(:empty) {
+  position: absolute;
+  right: 0;
+  bottom: 100%;
+  padding: 5px 12px;
+  background: var(--fg);
+  color: var(--bg);
+  border-radius: 7px;
+  font-size: 13px;
+}
+.first {
+  border-top: 1px solid var(--line);
+  padding-top: 23px;
+}
+#shortcuts > div:first-child {
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+#features {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5%;
+  margin-top: 48px;
+}
+#features svg {
+  color: var(--hot);
+}
+dl {
+  margin-top: 16px;
+}
+dl > div {
+  justify-content: space-between;
+  padding: 11px 0;
+  font-size: 15px;
+  color: var(--muted);
+}
+dl > div + div {
+  border-top: 1px solid var(--line);
+}
+dd {
+  display: flex;
+  gap: 6px;
+}
+@media (max-width: 1100px) {
+  #install {
+    gap: 5%;
+  }
+  .platforms button {
+    font-size: 14px;
+    padding-inline: 6px;
+  }
+}
+@media (max-width: 900px) {
+  #install,
+  #features {
+    grid-template-columns: 1fr;
+    gap: 32px;
+  }
+  .guide {
+    padding: 52px 0;
+  }
+}
+@media (max-width: 600px) {
+  .platforms {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    border: 0;
+  }
+  .platforms button {
+    border: 1px solid var(--line);
+    padding: 12px 4px;
+    border-radius: 8px;
+  }
+  .platforms button[aria-pressed="true"] {
+    background: var(--hover);
+  }
+  .command {
+    margin-left: -30px;
+    padding-left: 10px;
+  }
+  .setup code {
+    font-size: 12px;
+  }
+  .resources {
+    gap: 12px;
+    font-size: 13px;
+  }
+}

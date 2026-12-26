@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#090a0f" />
+    <meta
+      name="description"
+      content="A keyboard-first YouTube Music player for Windows and Linux. Try the interactive terminal, explore shortcuts and install ytm-tui."
+    />
+    <link rel="icon" href="./icon.svg" />
+    <link
+      rel="preload"
+      href="./fonts/geist-latin.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <title>ytm-tui — YouTube Music in your terminal</title>
+    <script>
+      try {
+        if (localStorage.getItem("ytm-tui-site-theme") === "light") {
+          document.documentElement.dataset.theme = "light";
+        }
+      } catch {
+        /* Use the default when storage is disabled. */
+      }
+    </script>
+  </head>
+  <body id="top">
+    <div id="root"></div>
+    <noscript>
+      <h1>ytm-tui — YouTube Music in your terminal</h1>
+      <p>
+        Enable JavaScript for the live demo or use the
+        <a href="https://github.com/Pranab-kr/ytm-tui#installation"
+          >installation guide</a
+        >
+        and
+        <a href="https://github.com/Pranab-kr/ytm-tui/releases/latest"
+          >release downloads</a
+        >.
+      </p>
+    </noscript>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
