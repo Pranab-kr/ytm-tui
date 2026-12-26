@@ -10,12 +10,18 @@ env:
 
 jobs:
   check:
-    name: Check (${{ matrix.os }})
+    name: ${{ matrix.task }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            task: Check
+          - os: windows-latest
+            task: Clippy
+          - os: windows-latest
+            task: Tests
 
     steps:
       - uses: actions/checkout@v7
@@ -30,12 +36,18 @@ jobs:
         run: rustup show active-toolchain
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Clippy and tests produce different artifacts. Keep the old cache for tests.
+          key: ${{ matrix.task == 'Clippy' && 'clippy' || '' }}
 
       - name: Format check
+        if: matrix.task != 'Tests'
         run: cargo fmt --all -- --check
 
       - name: Clippy
+        if: matrix.task != 'Tests'
         run: cargo clippy --locked --all-targets --workspace -- -D warnings
 
       - name: Tests
+        if: matrix.task != 'Clippy'
         run: cargo test --locked --workspace
