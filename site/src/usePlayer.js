@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { tracks } from "./tracks";
+import { tracks } from "./tracks.js";
 
 function makeLoop(audio, index) {
   const rate = 24000,
@@ -52,9 +52,7 @@ export function usePlayer() {
   const playing = Boolean(start);
   const analyser = useRef();
   const [error, setError] = useState(false);
-  const [volume, setVolume] = useState(0.8);
   const track = tracks[index];
-  const gain = useRef();
 
   useEffect(
     () => () => {
@@ -62,14 +60,6 @@ export function usePlayer() {
     },
     [],
   );
-  useEffect(() => {
-    if (gain.current)
-      gain.current.gain.setTargetAtTime(
-        volume,
-        audio.current.currentTime,
-        0.015,
-      );
-  }, [volume]);
 
   function toggle() {
     if (playing) {
@@ -84,12 +74,10 @@ export function usePlayer() {
       if (!audio.current) {
         const context = new AudioContext();
         audio.current = context;
-        gain.current = context.createGain();
-        gain.current.gain.value = volume;
+
         analyser.current = context.createAnalyser();
         analyser.current.fftSize = 1024;
         analyser.current.smoothingTimeConstant = 0.48;
-        gain.current.connect(analyser.current);
         analyser.current.connect(context.destination);
       }
       const context = audio.current;
@@ -108,13 +96,16 @@ export function usePlayer() {
     setStart(null);
     setError(true);
   }
-  function skip(by) {
-    const next = (index + by + tracks.length) % tracks.length;
+  function select(next) {
+    if (index === next) return;
     if (playing) play(next, 0);
     else {
       setIndex(next);
       setPosition(0);
     }
+  }
+  function skip(by) {
+    select((index + by + tracks.length) % tracks.length);
   }
   function seek(time) {
     if (time >= track.duration) return skip(1);
@@ -128,13 +119,13 @@ export function usePlayer() {
     const source = context.createBufferSource();
     source.buffer = cache.current.get(start.index);
     source.loop = true;
-    source.connect(gain.current);
+    source.connect(start.analyser);
     source.start(0, start.offset % source.buffer.duration);
     const id = setInterval(() => {
       const elapsed = context.currentTime - startTime.current;
       if (elapsed >= tracks[start.index].duration) advance();
       else setPosition(elapsed);
-    }, 150);
+    }, 100);
     return () => {
       clearInterval(id);
       source.stop();
@@ -151,8 +142,7 @@ export function usePlayer() {
     skip,
     seek,
     error,
-    volume,
-    setVolume,
+    select,
     analyser: start?.analyser,
   };
 }

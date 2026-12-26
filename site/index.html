@@ -1,47 +1,57 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#090a0f" />
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ytm-tui — YouTube Music in your terminal</title>
     <meta
       name="description"
-      content="A keyboard-first YouTube Music player for Windows and Linux. Try the interactive terminal, explore shortcuts and install ytm-tui."
+      content="An open-source YouTube Music player for the terminal. Browse the queue, follow synced lyrics and control playback from your keyboard."
     />
-    <link rel="icon" href="./icon.svg" />
-    <link
-      rel="preload"
-      href="./fonts/geist-latin.woff2"
-      as="font"
-      type="font/woff2"
-      crossorigin
-    />
-    <title>ytm-tui — YouTube Music in your terminal</title>
+    <meta name="theme-color" content="#fafafa" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <script>
-      try {
-        if (localStorage.getItem("ytm-tui-site-theme") === "light") {
-          document.documentElement.dataset.theme = "light";
-        }
-      } catch {
-        /* Use the default when storage is disabled. */
-      }
+      (() => {
+        const systemDark = matchMedia("(prefers-color-scheme: dark)");
+        const themeKey = "ytm-tui-site-theme";
+        let savedTheme;
+        try {
+          savedTheme = localStorage.getItem(themeKey);
+        } catch {}
+        const mode = savedTheme || (systemDark.matches ? "dark" : "light");
+        document.documentElement.dataset.siteTheme = mode;
+        document.querySelector('meta[name="theme-color"]').content =
+          mode === "dark" ? "#09090b" : "#fafafa";
+      })();
     </script>
+    <noscript>
+      <style>
+        #top .command button, #top #site-theme, #top .menu-toggle,
+        #top .links a[href="#demo"] { display: none }
+        #top .hero-inner { display: block; text-align: center }
+        #top .intro p { margin-inline: auto }
+        #top .actions { justify-content: center }
+        #top .details { margin-top: 0 }
+        @media (max-width: 700px) {
+          #top .navbar { flex-wrap: wrap; height: auto; padding-top: 10px }
+          #top .links {
+            display: flex;
+            position: static;
+            order: 1;
+            width: 100%;
+            justify-content: center;
+            padding: 0;
+            border: 0;
+            box-shadow: none;
+            background: none;
+          }
+        }
+      </style>
+    </noscript>
   </head>
   <body id="top">
     <div id="root"></div>
-    <noscript>
-      <h1>ytm-tui — YouTube Music in your terminal</h1>
-      <p>
-        Enable JavaScript for the live demo or use the
-        <a href="https://github.com/Pranab-kr/ytm-tui#installation"
-          >installation guide</a
-        >
-        and
-        <a href="https://github.com/Pranab-kr/ytm-tui/releases/latest"
-          >release downloads</a
-        >.
-      </p>
-    </noscript>
+    <noscript><!--fallback--></noscript>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

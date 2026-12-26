@@ -4,8 +4,10 @@ export const tracks = [
     artist: "Rin Yamada",
     album: "Paper Suns",
     duration: 222,
-    hot: "#ff7054",
+    hot: "#ff8058",
     selection: "#33201c",
+    vivid: "#ff5020",
+    deep: "#b93208",
     pitch: 0,
     lyrics: [
       "Where the river turns",
@@ -23,6 +25,8 @@ export const tracks = [
     duration: 256,
     hot: "#83b9e0",
     selection: "#213647",
+    vivid: "#489fe4",
+    deep: "#155f9d",
     pitch: -5,
     lyrics: [
       "Watch the tide roll in",
@@ -38,6 +42,8 @@ export const tracks = [
     duration: 194,
     hot: "#e8b25e",
     selection: "#403324",
+    vivid: "#eca62c",
+    deep: "#90530a",
     pitch: 3,
     lyrics: [
       "Dust across the light",
@@ -53,6 +59,8 @@ export const tracks = [
     duration: 238,
     hot: "#f1a394",
     selection: "#422d2b",
+    vivid: "#f27e70",
+    deep: "#a53739",
     pitch: -2,
     lyrics: [
       "Neon on the glass",
@@ -68,6 +76,8 @@ export const tracks = [
     duration: 285,
     hot: "#a3cbd8",
     selection: "#213639",
+    vivid: "#64bacd",
+    deep: "#176074",
     pitch: -7,
     lyrics: [
       "One last ride uptown",
@@ -83,6 +93,8 @@ export const tracks = [
     duration: 211,
     hot: "#ffab68",
     selection: "#462b20",
+    vivid: "#ff8a44",
+    deep: "#ab460e",
     pitch: 5,
     lyrics: [
       "Morning on the steps",
@@ -96,7 +108,6 @@ export const clock = (seconds) =>
   Math.floor(seconds / 60) +
   ":" +
   String(Math.floor(seconds % 60)).padStart(2, "0");
-
 export const palettes = {
   "Tokyo Night": [
     "#7aa2f7",
