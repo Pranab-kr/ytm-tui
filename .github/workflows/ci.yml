@@ -3,7 +3,16 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: &non-rust
+      - 'site/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'RELEASE_NOTES.md'
+      - 'packaging/aur/**'
+      - '.gitignore'
+      - '.gitattributes'
   pull_request:
+    paths-ignore: *non-rust
 
 env:
   CARGO_TERM_COLOR: always
