@@ -13,7 +13,8 @@ jobs:
     name: Check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: false
+      # Keep all PR diagnostics. Stop redundant work on a broken main push.
+      fail-fast: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       matrix:
         os: [ubuntu-latest, windows-latest]
 
