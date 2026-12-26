@@ -18,6 +18,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   build-linux:
     name: Build Linux (x86_64)
     runs-on: ubuntu-latest
@@ -34,10 +37,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run checks & build release
-        run: |
-          ./scripts/check.sh
-          cargo build --locked --release
+      - name: Build release
+        run: cargo build --locked --release
 
       - name: Package Linux tarball
         run: |
@@ -116,7 +117,7 @@ jobs:
       - name: Build & package Windows release
         shell: pwsh
         run: |
-          ./scripts/release-windows.ps1
+          ./scripts/release-windows.ps1 -SkipChecks
           if (!(Test-Path 'dist/*-setup.exe')) { throw 'Missing Windows installer' }
 
       - uses: actions/upload-artifact@v7
@@ -128,7 +129,7 @@ jobs:
     permissions:
       contents: write
     name: Publish GitHub Release
-    needs: [build-linux, build-windows]
+    needs: [checks, build-linux, build-windows]
     if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.publish)
     runs-on: ubuntu-latest
     steps:
